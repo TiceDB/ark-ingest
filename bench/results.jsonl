@@ -1,0 +1,1 @@
+{"label": "arkime-es-scan-t1", "rc": 0, "wall_s": 67.246, "user_s": 14.08, "sys_s": 2.52, "cpu_s": 16.6, "max_rss_mb": 3470.4, "input_mb": 35.0, "mb_per_s": 0.5, "es_cpu_s": 102.37, "es_rx_mb": 51.38, "es_docs": 483884, "es_store_bytes": 142620580, "es_index_time_ms": 99785, "es_index_ops": 483884, "es_indices": 1}
