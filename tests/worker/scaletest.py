@@ -214,9 +214,92 @@ def reference(cfg):
         want = {}
         for s in W.es_docs(PREFIX + 'ref').values():
             want.setdefault(s['node'], []).append(s)
+        want = {node: content_hashes(docs) for node, docs in want.items()}
+        json.dump(want, open(f'{WORK}/reference.json', 'w'))
         return want
     finally:
         ref.cleanup()
+
+
+def content_hashes(docs):
+    import hashlib
+    return sorted(hashlib.sha1(x.encode()).hexdigest() for x in W.norm_content(dict(enumerate(docs))))
+
+
+def cached_reference(cfg):
+    if os.path.exists(f'{WORK}/reference.json'):
+        return json.load(open(f'{WORK}/reference.json'))
+    return reference(cfg)
+
+
+def checks(url, n, want, res, get, files, rnd):
+    ok = True
+    fl = files()
+    bad = [(f['file_id'], f['interface'], f['status'], f.get('error')) for f in fl if f['status'] not in ('done', 'skipped_duplicate')]
+    ok &= W.check('scale/ledger', not bad and len(fl) == n + len(SMALL), f'{len(fl)} files, bad={bad[:5]}')
+    dl = k('exec', 'deploy/ark-pg', '--', 'psql', '-U', 'arkingest', '-d', 'arkingest', '-Atc',
+           'SELECT count(*), COALESCE(sum(count),0) FROM deadletters').stdout.strip()
+    ok &= W.check('scale/deadletters', dl == '0|0', f'deadletters rows|docs = {dl}')
+    got = W.es_docs(PREFIX)  # asserts no _id in two indices
+    lost = extra = 0
+    per_if = {}
+    for iface in SMALL + STD:
+        node = f'if-{iface}'
+        a = want.get(node, [])
+        b = content_hashes([s for s in got.values() if s['node'] == node])
+        x, y = W.diff_multisets(a, b, n=1)
+        lost, extra = lost + x, extra + y
+        per_if[node] = len(b)
+    ids_ok = len(got) == sum(per_if.values())
+    ok &= W.check('scale/docs', lost == 0 and extra == 0 and ids_ok,
+                  f'docs={len(got)} reference={res["reference_docs"]} lost={lost} extra={extra}')
+    res['docs'] = len(got)
+    # viewer
+    vport = W.free_port()
+    vpf = subprocess.Popen(['kubectl', '--kubeconfig', KUBE, '--context', CTX, '-n', NS, 'port-forward', 'svc/ark-ingest-viewer',
+                            f'{vport}:8005'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    wait(lambda: subprocess.run(['curl', '-s', '-o', '/dev/null', f'http://127.0.0.1:{vport}/'], capture_output=True).returncode == 0,
+         120, 'viewer port-forward', every=1)
+    try:
+        vok = 0
+        sample = rnd.sample(SMALL, 5) + rnd.sample(STD, 5)
+        for iface in sample:
+            r = requests.get(f'http://127.0.0.1:{vport}/api/sessions', params={'date': -1, 'length': 1, 'expression': f'node == if-{iface}'},
+                             auth=HTTPDigestAuth('admin', 'admin'), timeout=60)
+            j = r.json()
+            good = r.ok and j.get('recordsFiltered') == per_if[f'if-{iface}']
+            if good and j.get('data'):
+                pr = requests.get(f'http://127.0.0.1:{vport}/api/sessions/pcap/sessions.pcap', params={'ids': j['data'][0]['id'], 'date': -1},
+                                  auth=HTTPDigestAuth('admin', 'admin'), timeout=60)
+                good = pr.ok and len(pr.content) > 40
+            vok += good
+        ok &= W.check('scale/viewer', vok == len(sample), f'{vok}/{len(sample)} sampled interfaces: session count + pcap OK')
+    finally:
+        vpf.terminate()
+    logs = k('logs', '-l', 'app.kubernetes.io/component=worker', '--tail=-1', '--prefix', '--max-log-requests', '10').stdout
+    res['worker_log'] = {'restored': logs.count('restored'), 'batch_complete': logs.count('batch complete'), 'fenced': logs.count('fenced')}
+    return ok
+
+
+def cmd_check():
+    """Only the final checks, against the running cluster (e.g. after the runner was interrupted)."""
+    cfg = k('get', 'cm', 'ark-ingest-ingest', '-o', 'jsonpath={.data.config\\.ini}').stdout
+    cfg = '\n'.join(l for l in cfg.splitlines() if not l.startswith(('elasticsearch=', 'prefix=', 'pcapDir=', 'deadLetterDir=')))
+    want = cached_reference(cfg)
+    res = {'reference_docs': sum(len(v) for v in want.values())}
+    cport = W.free_port()
+    cpf = subprocess.Popen(['kubectl', '--kubeconfig', KUBE, '--context', CTX, '-n', NS, 'port-forward', 'svc/ark-ingest-coordinator',
+                            f'{cport}:8090'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    url = f'http://127.0.0.1:{cport}'
+    try:
+        wait(lambda: subprocess.run(['curl', '-sf', '-o', '/dev/null', f'{url}/healthz'], capture_output=True).returncode == 0, 120, 'pf', every=1)
+        get = lambda path, key=None: requests.get(f'{url}{path}', timeout=60).json()[key] if key else requests.get(f'{url}{path}', timeout=60).json()
+        files = lambda: get('/v1/files?limit=10000', 'files')
+        ok = checks(url, 2 * len(SMALL + STD), want, res, get, files, random.Random(5))
+    finally:
+        cpf.terminate()
+    W.log('check result:', json.dumps(res)[:2000])
+    sys.exit(0 if ok else 1)
 
 
 def cmd_run():
@@ -224,24 +307,38 @@ def cmd_run():
     ev = lambda name, **kw: (res['events'].append(dict(name=name, t=round(time.time() - T0, 1), **kw)), W.log(name, kw))
     cfg = k('get', 'cm', 'ark-ingest-ingest', '-o', 'jsonpath={.data.config\\.ini}').stdout
     cfg = '\n'.join(l for l in cfg.splitlines() if not l.startswith(('elasticsearch=', 'prefix=', 'pcapDir=', 'deadLetterDir=')))
+    if os.path.exists(f'{WORK}/reference.json'):
+        os.remove(f'{WORK}/reference.json')
     want = reference(cfg)
     res['reference_docs'] = sum(len(v) for v in want.values())
     cport = W.free_port()
     cpf = subprocess.Popen(['kubectl', '--kubeconfig', KUBE, '--context', CTX, '-n', NS, 'port-forward', 'svc/ark-ingest-coordinator',
                             f'{cport}:8090'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    time.sleep(3)
     url = f'http://127.0.0.1:{cport}'
+    wait(lambda: subprocess.run(['curl', '-sf', '-o', '/dev/null', f'{url}/healthz'], capture_output=True).returncode == 0,
+         120, 'coordinator port-forward', every=1)
     pods = PodWatch()
     global T0
     T0 = time.time()
     pods.start()
     ok = True
     try:
-        st = lambda: requests.get(f'{url}/v1/status', timeout=30).json()
-        files = lambda: requests.get(f'{url}/v1/files?limit=10000', timeout=60).json()['files']
+        def get(path, key=None):
+            for _ in range(60):  # the coordinator may answer 5xx while Postgres is briefly unreachable
+                try:
+                    r = requests.get(f'{url}{path}', timeout=60)
+                    if r.ok:
+                        return r.json()[key] if key else r.json()
+                    W.log('coordinator', r.status_code, r.text[:200])
+                except requests.RequestException as e:
+                    W.log('coordinator', e)
+                time.sleep(5)
+            raise RuntimeError(f'coordinator {path} keeps failing')
+        st = lambda: get('/v1/status')
+        files = lambda: get('/v1/files?limit=10000', 'files')
 
         def streams_idle(ifaces):
-            js = requests.get(f'{url}/v1/interfaces', timeout=60).json()['interfaces']
+            js = get('/v1/interfaces', 'interfaces')
             m = {i['id']: i['stream'] for i in js}
             return all(m.get(i, {}).get('state') == 'finalized' and not m[i].get('lease_owner')
                        and not m[i].get('finalize_requested') and m[i].get('backlog_files') == 0 for i in ifaces)
@@ -254,14 +351,15 @@ def cmd_run():
                 place(iface, p, os.path.basename(p))
                 n += 1
         ev('phase1 files placed', files=n)
-        wait(lambda: len([f for f in files() if f['status'] != 'skipped_duplicate']) >= n, 600, 'registration')
-        ev('phase1 registered')
+        # random force-kills of worker pods (both classes) while the scanner registers and workers ingest
         kills = []
         rnd = random.Random(11)
+        time.sleep(15)
         while len(kills) < 6:
             s = st()
             busy = sum(v['files'] for v in s['backlog'].values())
-            if busy == 0 and len(kills) >= 2:
+            registered = sum(v['files'] for v in s['files_by_status'].values())
+            if busy == 0 and registered >= n:
                 break
             cand = [l.split()[0] for l in k('get', 'pod', '-l', 'app.kubernetes.io/component=worker', '--no-headers',
                                              '--field-selector=status.phase=Running').stdout.splitlines()]
@@ -269,8 +367,10 @@ def cmd_run():
                 v = rnd.choice(cand)
                 k('delete', 'pod', v, '--grace-period=0', '--force')
                 kills.append(v)
-                ev('killed pod', pod=v, backlog_files=busy)
-            time.sleep(rnd.uniform(8, 20))
+                ev('killed pod', pod=v, backlog_files=busy, registered=registered)
+            time.sleep(rnd.uniform(4, 10))
+        wait(lambda: len([f for f in files() if f['status'] != 'skipped_duplicate']) >= n, 600, 'registration')
+        ev('phase1 registered')
         res['kills'] = kills
         dt = wait(lambda: all(f['status'] in ('done', 'skipped_duplicate') for f in files()), 3600, 'phase1 files done')
         ev('phase1 files done')
@@ -293,50 +393,7 @@ def cmd_run():
         ev('phase2 finalized')
         wait(lambda: pods.counts().get('small', (1, 1))[0] == 0, 900, 'small -> 0 again')
         ev('small scaled to 0 again')
-        # ---- checks
-        fl = files()
-        bad = [(f['file_id'], f['interface'], f['status'], f.get('error')) for f in fl if f['status'] not in ('done', 'skipped_duplicate')]
-        ok &= W.check('scale/ledger', not bad and len(fl) == n + len(SMALL), f'{len(fl)} files, bad={bad[:5]}')
-        dl = k('exec', 'deploy/ark-pg', '--', 'psql', '-U', 'arkingest', '-d', 'arkingest', '-Atc',
-               'SELECT count(*), COALESCE(sum(count),0) FROM deadletters').stdout.strip()
-        ok &= W.check('scale/deadletters', dl == '0|0', f'deadletters rows|docs = {dl}')
-        got = W.es_docs(PREFIX)  # asserts no _id in two indices
-        lost = extra = 0
-        per_if = {}
-        for iface in SMALL + STD:
-            node = f'if-{iface}'
-            a = W.norm_content({i: s for i, s in enumerate(want.get(node, []))})
-            b = W.norm_content({i: s for i, s in got.items() if s['node'] == node})
-            x, y = W.diff_multisets(a, b, n=1)
-            lost, extra = lost + x, extra + y
-            per_if[node] = len(b)
-        ids_ok = len(got) == sum(per_if.values())
-        ok &= W.check('scale/docs', lost == 0 and extra == 0 and ids_ok,
-                      f'docs={len(got)} reference={res["reference_docs"]} lost={lost} extra={extra}')
-        res['docs'] = len(got)
-        # viewer
-        vport = W.free_port()
-        vpf = subprocess.Popen(['kubectl', '--kubeconfig', KUBE, '--context', CTX, '-n', NS, 'port-forward', 'svc/ark-ingest-viewer',
-                                f'{vport}:8005'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        time.sleep(3)
-        try:
-            vok = 0
-            sample = rnd.sample(SMALL, 5) + rnd.sample(STD, 5)
-            for iface in sample:
-                r = requests.get(f'http://127.0.0.1:{vport}/api/sessions', params={'date': -1, 'length': 1, 'expression': f'node == if-{iface}'},
-                                 auth=HTTPDigestAuth('admin', 'admin'), timeout=60)
-                j = r.json()
-                good = r.ok and j.get('recordsFiltered') == per_if[f'if-{iface}']
-                if good and j.get('data'):
-                    pr = requests.get(f'http://127.0.0.1:{vport}/api/sessions/pcap/sessions.pcap', params={'ids': j['data'][0]['id'], 'date': -1},
-                                      auth=HTTPDigestAuth('admin', 'admin'), timeout=60)
-                    good = pr.ok and len(pr.content) > 40
-                vok += good
-            ok &= W.check('scale/viewer', vok == len(sample), f'{vok}/{len(sample)} sampled interfaces: session count + pcap OK')
-        finally:
-            vpf.terminate()
-        logs = k('logs', '-l', 'app.kubernetes.io/component=worker', '--tail=-1', '--prefix', '--max-log-requests', '10').stdout
-        res['worker_log'] = {'restored': logs.count('restored'), 'batch_complete': logs.count('batch complete'), 'fenced': logs.count('fenced')}
+        ok &= checks(url, n, want, res, get, files, rnd)
     finally:
         pods.stop = True
         cpf.terminate()
@@ -355,4 +412,4 @@ def cmd_run():
 T0 = time.time()
 
 if __name__ == '__main__':
-    {'data': cmd_data, 'up': cmd_up, 'run': cmd_run, 'down': cmd_down}[sys.argv[1]]()
+    {'data': cmd_data, 'up': cmd_up, 'run': cmd_run, 'check': cmd_check, 'down': cmd_down}[sys.argv[1]]()
