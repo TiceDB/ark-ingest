@@ -1,0 +1,433 @@
+//! X.509 certificate info (parsers/certs.c): the `cert` OBJECT field.
+//!
+//! Exposes Arkime's named functions as plain functions:
+//! * `process_server_certificate` = "tls_process_server_certificate" (TLS Certificate handshake body)
+//! * `process_single_certificate` = "tls_process_single_certificate" (one raw DER cert, for isakmp/opcua)
+//!
+//! "tls_process_certificate_wInfo" (only provided by the closed ja4plus plugin) is not called.
+//! The internal `cert.alt` rules field (`arkime_field_by_exp_add_internal`) is not ported (no rules engine).
+
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use sha1::{Digest, Sha1};
+
+use super::ParserInit;
+use super::util::asn1::{self, get_tlv};
+use super::util::bsb::Bsb;
+use super::util::oids::oid_short_name;
+use crate::field::{flags, FieldId, FieldObject, FieldType};
+use crate::json::js0n_str;
+use crate::session::Session;
+
+const MAX_CERTS: usize = 100;
+
+static CERTS_FIELD: OnceLock<FieldId> = OnceLock::new();
+static ENABLED: AtomicBool = AtomicBool::new(false);
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct CStr {
+    s: Vec<u8>,
+    utf8: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+struct CertName {
+    common_name: Vec<CStr>,
+    org_name: Vec<CStr>,
+    org_unit: Vec<CStr>,
+}
+
+/// `ArkimeCertsInfo_t`
+#[derive(Clone, Debug, Default)]
+pub struct CertsInfo {
+    not_before: u64,
+    not_after: u64,
+    issuer: CertName,
+    subject: CertName,
+    alt: Vec<CStr>,
+    serial: Vec<u8>,
+    hash: String,
+    is_ca: bool,
+    public_algorithm: Option<&'static str>,
+    curve: Option<&'static str>,
+}
+
+/// g_strndup: at most `n` bytes, stopping at NUL.
+fn strndup(v: &[u8]) -> Vec<u8> {
+    crate::field::c_strndup(v)
+}
+
+/// g_utf8_validate(value, len): valid UTF-8 without NUL bytes.
+fn utf8_validate(v: &[u8]) -> bool {
+    !v.contains(&0) && std::str::from_utf8(v).is_ok()
+}
+
+fn ascii_strdown(v: &[u8]) -> Vec<u8> {
+    strndup(v).to_ascii_lowercase()
+}
+
+impl CertsInfo {
+    fn save_list(out: &mut Vec<u8>, name: &str, l: &[CStr]) {
+        if l.is_empty() {
+            return;
+        }
+        out.extend_from_slice(format!("\"{name}\":[").as_bytes());
+        for s in l {
+            js0n_str(out, &s.s, s.utf8);
+            out.push(b',');
+        }
+        out.pop();
+        out.extend_from_slice(b"],");
+    }
+
+    fn save_impl(&self, out: &mut Vec<u8>, first_packet_sec: i64) {
+        out.push(b'{');
+        out.extend_from_slice(format!("\"hash\":\"{}\",", self.hash).as_bytes());
+        if let Some(p) = self.public_algorithm {
+            out.extend_from_slice(format!("\"publicAlgorithm\":\"{p}\",").as_bytes());
+        }
+        if let Some(c) = self.curve {
+            out.extend_from_slice(format!("\"curve\":\"{c}\",").as_bytes());
+        }
+        Self::save_list(out, "issuerCN", &self.issuer.common_name);
+        Self::save_list(out, "issuerON", &self.issuer.org_name);
+        Self::save_list(out, "issuerOU", &self.issuer.org_unit);
+        Self::save_list(out, "subjectCN", &self.subject.common_name);
+        Self::save_list(out, "subjectON", &self.subject.org_name);
+        Self::save_list(out, "subjectOU", &self.subject.org_unit);
+        out.extend_from_slice(b"\"serial\":\"");
+        for b in &self.serial {
+            out.extend_from_slice(format!("{b:02x}").as_bytes());
+        }
+        out.extend_from_slice(b"\",");
+        if !self.alt.is_empty() {
+            out.extend_from_slice(format!("\"altCnt\":{},", self.alt.len()).as_bytes());
+        }
+        Self::save_list(out, "alt", &self.alt);
+        let nb = self.not_before as i64;
+        let na = self.not_after as i64;
+        out.extend_from_slice(format!("\"notBefore\":{},", nb.wrapping_mul(1000)).as_bytes());
+        out.extend_from_slice(format!("\"notAfter\":{},", na.wrapping_mul(1000)).as_bytes());
+        let fp = first_packet_sec as u64;
+        if self.not_after < fp {
+            out.extend_from_slice(b"\"remainingDays\":0,\"remainingSeconds\":0,");
+        } else {
+            let r = self.not_after.wrapping_sub(fp);
+            out.extend_from_slice(format!("\"remainingDays\":{},", (r / 86400) as i64).as_bytes());
+            out.extend_from_slice(format!("\"remainingSeconds\":{},", r as i64).as_bytes());
+        }
+        let v = na.wrapping_sub(nb);
+        out.extend_from_slice(format!("\"validDays\":{},", v / 86400).as_bytes());
+        out.extend_from_slice(format!("\"validSeconds\":{}", v).as_bytes());
+        out.push(b'}');
+    }
+}
+
+impl FieldObject for CertsInfo {
+    /// certinfo_cmp: serial, list counts and issuer/subject strings.
+    fn key(&self) -> Vec<u8> {
+        let mut k = Vec::with_capacity(64);
+        let mut push = |v: &[u8]| {
+            k.extend_from_slice(&(v.len() as u32).to_le_bytes());
+            k.extend_from_slice(v);
+        };
+        push(&self.serial);
+        for l in [
+            &self.issuer.common_name,
+            &self.issuer.org_name,
+            &self.issuer.org_unit,
+            &self.subject.common_name,
+            &self.subject.org_name,
+            &self.subject.org_unit,
+        ] {
+            push(&(l.len() as u32).to_le_bytes());
+            for s in l {
+                push(&s.s);
+            }
+        }
+        k
+    }
+
+    fn save(&self, out: &mut Vec<u8>) {
+        self.save_impl(out, 0)
+    }
+
+    fn save_session(&self, out: &mut Vec<u8>, first_packet_sec: i64) {
+        self.save_impl(out, first_packet_sec)
+    }
+
+    /// certinfo_hash
+    fn hash32(&self) -> u32 {
+        let c = |n: usize| n as u32;
+        let base = (c(self.issuer.common_name.len()) << 18)
+            | (c(self.issuer.org_name.len()) << 12)
+            | (c(self.subject.common_name.len()) << 6)
+            | c(self.subject.org_name.len());
+        if self.serial.is_empty() {
+            return base;
+        }
+        ((self.serial[0] as u32) << 28) | ((self.serial[self.serial.len() - 1] as u32) << 24) | base
+    }
+}
+
+fn key_usage(ci: &mut CertsInfo, b: &mut Bsb) {
+    while b.remaining() >= 2 {
+        if let Some(t) = get_tlv(b)
+            && t.tag == 4
+            && t.value.len() >= 4
+            && t.value[0] == 3
+        {
+            ci.is_ca = t.value[3] & 0x04 != 0;
+        }
+    }
+}
+
+fn alt_names(s: &mut Session, ci: &mut CertsInfo, b: &mut Bsb, last_oid: &mut String, depth: u32) {
+    if depth > 20 {
+        return;
+    }
+    while b.remaining() >= 2 {
+        let Some(t) = get_tlv(b) else { return };
+        if t.pc != 0 {
+            alt_names(s, ci, &mut Bsb::new(t.value), last_oid, depth + 1);
+        } else if t.tag == 6 {
+            *last_oid = asn1::decode_oid(t.value, 100);
+            if last_oid == "2.5.29.15" {
+                key_usage(ci, b);
+            }
+            if last_oid != "2.5.29.17" {
+                last_oid.clear();
+            }
+        } else if !last_oid.is_empty() && t.tag == 4 {
+            alt_names(s, ci, &mut Bsb::new(t.value), last_oid, depth + 1);
+            return;
+        } else if !last_oid.is_empty() && t.tag == 2 {
+            if utf8_validate(t.value) {
+                ci.alt.push(CStr { s: ascii_strdown(t.value), utf8: true });
+            } else {
+                s.add_tag("bad-altname");
+            }
+        }
+    }
+    last_oid.clear();
+}
+
+fn process_depth(cn: &mut CertName, b: &mut Bsb, depth: u32) {
+    let mut last_oid = String::new();
+    if depth > 20 {
+        return;
+    }
+    while b.remaining() > 0 {
+        let Some(t) = get_tlv(b) else { return };
+        if t.pc != 0 {
+            process_depth(cn, &mut Bsb::new(t.value), depth + 1);
+        } else if t.tag == 6 {
+            last_oid = asn1::decode_oid(t.value, 1000);
+        } else if !last_oid.is_empty() && (t.tag == 20 || t.tag == 19 || t.tag == 12) {
+            match last_oid.as_str() {
+                "2.5.4.3" => {
+                    let utf8 = t.tag == 12 && utf8_validate(t.value);
+                    let v = if utf8 {
+                        // validated above, so from_utf8 succeeds
+                        std::str::from_utf8(t.value).map(|x| x.to_lowercase().into_bytes()).unwrap_or_default()
+                    } else {
+                        ascii_strdown(t.value)
+                    };
+                    cn.common_name.push(CStr { s: v, utf8 });
+                }
+                "2.5.4.10" => cn.org_name.push(CStr { s: strndup(t.value), utf8: t.tag == 12 }),
+                "2.5.4.11" => cn.org_unit.push(CStr { s: strndup(t.value), utf8: t.tag == 12 }),
+                _ => {}
+            }
+        }
+    }
+}
+
+fn process_publickey(ci: &mut CertsInfo, data: &[u8]) {
+    let mut b = Bsb::new(data);
+    let outer = get_tlv(&mut b);
+    let mut tb = match outer {
+        Some(t) => Bsb::new(t.value),
+        None => Bsb::error(),
+    };
+    let v = get_tlv(&mut tb);
+    let Some(v) = v.filter(|_| b.not_error() && tb.not_error()) else {
+        ci.public_algorithm = Some("corrupt");
+        return;
+    };
+    let oid = asn1::decode_oid(v.value, 1000);
+    let sn = oid_short_name(&oid);
+    ci.public_algorithm = Some(sn.unwrap_or("unknown"));
+    if sn == Some("id-ecPublicKey") {
+        let c = get_tlv(&mut tb);
+        match c {
+            Some(c) if tb.not_error() && c.value.len() <= 12 => {
+                let oid = asn1::decode_oid(c.value, 1000);
+                ci.curve = Some(oid_short_name(&oid).unwrap_or("unknown"));
+            }
+            _ => ci.curve = Some("corrupt"),
+        }
+    }
+}
+
+fn field() -> FieldId {
+    CERTS_FIELD.get().copied().unwrap_or(FieldId::NONE)
+}
+
+/// `certinfo_process_single_cert`: Err(badreason) for an undecodable certificate.
+fn process_single_cert(s: &mut Session, data: &[u8]) -> Result<(), u32> {
+    let cf = field();
+    if s.field_count(cf) >= MAX_CERTS {
+        s.add_tag("cert:max-certs");
+        return Ok(());
+    }
+    let mut ci = CertsInfo::default();
+    let digest = Sha1::digest(data);
+    let mut h = String::with_capacity(60);
+    for (i, d) in digest.iter().enumerate() {
+        if i > 0 {
+            h.push(':');
+        }
+        h.push_str(&format!("{d:02x}"));
+    }
+    ci.hash = h;
+
+    let mut b = Bsb::new(data);
+    let t = get_tlv(&mut b).ok_or(1u32)?; // Certificate
+    b = Bsb::new(t.value);
+    let t = get_tlv(&mut b).ok_or(2u32)?; // signedCertificate
+    b = Bsb::new(t.value);
+    let mut t = get_tlv(&mut b).ok_or(3u32)?; // serialNumber or version
+    if t.pc != 0 {
+        t = get_tlv(&mut b).ok_or(4u32)?;
+    }
+    ci.serial = t.value[..t.value.len().min(256)].to_vec();
+    get_tlv(&mut b).ok_or(5u32)?; // signature
+    let t = get_tlv(&mut b).ok_or(6u32)?; // issuer
+    process_depth(&mut ci.issuer, &mut Bsb::new(t.value), 0);
+    let t = get_tlv(&mut b).ok_or(7u32)?; // validity
+    let mut tb = Bsb::new(t.value);
+    let t = get_tlv(&mut tb).ok_or(7u32)?;
+    ci.not_before = asn1::parse_time(s, t.tag, t.value);
+    let t = get_tlv(&mut tb).ok_or(7u32)?;
+    ci.not_after = asn1::parse_time(s, t.tag, t.value);
+    let t = get_tlv(&mut b).ok_or(8u32)?; // subject
+    process_depth(&mut ci.subject, &mut Bsb::new(t.value), 0);
+    let t = get_tlv(&mut b).ok_or(9u32)?; // subjectPublicKeyInfo
+    process_publickey(&mut ci, t.value);
+    if b.remaining() > 0 {
+        let t = get_tlv(&mut b).ok_or(10u32)?; // extensions
+        let mut last_oid = String::new();
+        alt_names(s, &mut ci, &mut Bsb::new(t.value), &mut last_oid, 0);
+    }
+
+    let same1 = |a: &[CStr], b: &[CStr]| a.len() == 1 && b.len() == 1 && a[0].s == b[0].s;
+    if s.field(cf).is_none()
+        && !ci.is_ca
+        && (same1(&ci.subject.org_name, &ci.issuer.org_name)
+            || (ci.subject.org_name.is_empty() && ci.issuer.org_name.is_empty()))
+        && same1(&ci.subject.common_name, &ci.issuer.common_name)
+    {
+        s.add_tag("cert:self-signed");
+    }
+    if ci.is_ca {
+        s.add_tag("cert:certificate-authority");
+    }
+    let len = (data.len() as u32).wrapping_mul(3).wrapping_add(300);
+    s.add_object(cf, Box::new(ci), len);
+    Ok(())
+}
+
+/// Named func "tls_process_server_certificate": TLS Certificate handshake body (3 byte list length + certs).
+pub fn process_server_certificate(s: &mut Session, data: &[u8]) {
+    if !ENABLED.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut b = Bsb::new(data);
+    b.skip(3);
+    while b.remaining() > 3 {
+        let c = b.work();
+        let clen = (b.remaining() - 3).min(((c[0] as usize) << 16) | ((c[1] as usize) << 8) | c[2] as usize);
+        if process_single_cert(s, &c[3..3 + clen]).is_err() {
+            break;
+        }
+        b.skip(clen as i64 + 3);
+    }
+}
+
+/// Named func "tls_process_single_certificate": one raw DER certificate (ISAKMP, OPC UA, ...).
+pub fn process_single_certificate(s: &mut Session, data: &[u8]) {
+    if !ENABLED.load(Ordering::Relaxed) || data.len() < 10 {
+        return;
+    }
+    let _ = process_single_cert(s, data);
+}
+
+pub fn init(c: &mut ParserInit) {
+    let r = &mut *c.fields;
+    // arkime_field_object_register("cert", ...)
+    let cf = r.define("cert", "notreal", "cert", "cert", "cert", "Certificates info", FieldType::Object, flags::CNT | flags::NODB);
+    let _ = CERTS_FIELD.set(cf);
+    let fake = flags::FAKE;
+    r.define("cert", "integer", "cert.cnt", "Cert Cnt", "certCnt", "Count of certificates", FieldType::Int, fake);
+    r.define("cert", "lotermfield", "cert.alt", "Alt Name", "cert.alt", "Certificate alternative names", FieldType::Int, flags::CNT | fake);
+    r.define("cert", "lotermfield", "cert.serial", "Serial Number", "cert.serial", "Serial Number", FieldType::Int, fake);
+    r.define("cert", "lotermfield", "cert.issuer.cn", "Issuer CN", "cert.issuerCN", "Issuer's common name", FieldType::Int, fake);
+    r.define("cert", "lotermfield", "cert.subject.cn", "Subject CN", "cert.subjectCN", "Subject's common name", FieldType::Int, fake);
+    r.define("cert", "termfield", "cert.issuer.on", "Issuer ON", "cert.issuerON", "Issuer's organization name", FieldType::Int, fake);
+    r.define("cert", "termfield", "cert.subject.on", "Subject ON", "cert.subjectON", "Subject's organization name", FieldType::Int, fake);
+    r.define("cert", "termfield", "cert.issuer.ou", "Issuer Org Unit", "cert.issuerOU", "Issuer's organizational unit", FieldType::Int, fake);
+    r.define("cert", "termfield", "cert.subject.ou", "Subject Org Unit", "cert.subjectOU", "Subject's organizational unit", FieldType::Int, fake);
+    r.define("cert", "lotermfield", "cert.hash", "Hash", "cert.hash", "SHA1 hash of entire certificate", FieldType::Int, fake);
+    r.define("cert", "date", "cert.notbefore", "Not Before", "cert.notBefore", "Certificate is not valid before this date", FieldType::Int, fake);
+    r.define("cert", "date", "cert.notafter", "Not After", "cert.notAfter", "Certificate is not valid after this date", FieldType::Int, fake);
+    r.define("cert", "integer", "cert.validfor", "Days Valid For", "cert.validDays", "Certificate is valid for this many days total", FieldType::Int, fake);
+    r.define("cert", "integer", "cert.remainingDays", "Days remaining", "cert.remainingDays", "Certificate is still valid for this many days", FieldType::Int, fake);
+    r.define("cert", "integer", "cert.validforSeconds", "Seconds Valid For", "cert.validSeconds", "Certificate is valid for this many seconds total", FieldType::Int, fake);
+    r.define("cert", "integer", "cert.remainingSeconds", "Seconds remaining", "cert.remainingSeconds", "Certificate is still valid for this many seconds", FieldType::Int, fake);
+    r.define("cert", "termfield", "cert.curve", "Curve", "cert.curve", "Curve Algorithm", FieldType::Int, fake);
+    r.define("cert", "termfield", "cert.publicAlgorithm", "Public Algorithm", "cert.publicAlgorithm", "Public Key Algorithm", FieldType::Int, fake);
+    ENABLED.store(true, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hash_order_and_key() {
+        let mut a = CertsInfo { serial: vec![0x2e, 0xfb], ..Default::default() };
+        a.issuer.common_name.push(CStr { s: b"x".to_vec(), utf8: false });
+        assert_eq!(a.hash32(), (0x2e << 28) | (0xfbu32 << 24) | (1 << 18));
+        let b = a.clone();
+        assert_eq!(a.key(), b.key());
+        let mut c = a.clone();
+        c.alt.push(CStr { s: b"alt".to_vec(), utf8: true });
+        assert_eq!(a.key(), c.key()); // alt names don't take part in the compare
+        c.subject.org_unit.push(CStr { s: b"o".to_vec(), utf8: false });
+        assert_ne!(a.key(), c.key());
+    }
+
+    #[test]
+    fn garbage_does_not_panic() {
+        let mut x: u32 = 0x1234_5678;
+        for len in 0..300usize {
+            let mut d = vec![0u8; len];
+            for v in d.iter_mut() {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                *v = x as u8;
+            }
+            if len > 2 {
+                d[0] = 0x30;
+                d[1] = 0x82;
+            }
+            let mut ci = CertsInfo::default();
+            process_publickey(&mut ci, &d);
+            let mut cn = CertName::default();
+            process_depth(&mut cn, &mut Bsb::new(&d), 0);
+        }
+    }
+}

@@ -415,6 +415,7 @@ pub fn save_session(cfg: &Config, s: &mut Session, final_: bool) -> Option<Doc> 
     }
     push(&mut out, "],");
 
+    let fps = s.first_packet.sec;
     let mut in_group: Option<&str> = None;
     for &pos in &reg.sorted {
         if pos >= s.fields.len() || s.fields[pos].is_none() {
@@ -595,8 +596,14 @@ pub fn save_session(cfg: &Config, s: &mut Session, final_: bool) -> Option<Doc> 
             FieldVal::Object(m) => {
                 push(&mut out, &format!("\"{db}Cnt\":{},", m.len()));
                 push(&mut out, &format!("\"{db}\":["));
-                for o in m.values() {
-                    o.save(&mut out);
+                let mut objs: Vec<&Box<dyn crate::field::FieldObject>> = m.values().collect();
+                // Arkime HASH_FORALL_POP_HEAD2 order over a 13-bucket hash (stable sort keeps insertion order).
+                objs.sort_by_key(|o| {
+                    let h = o.hash32();
+                    (h % 13, std::cmp::Reverse(h))
+                });
+                for o in objs {
+                    o.save_session(&mut out, fps);
                     out.push(b',');
                 }
                 rewind(&mut out);
