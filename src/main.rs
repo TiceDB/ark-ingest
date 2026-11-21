@@ -360,6 +360,8 @@ fn run_output(cfg: Config, files: &[String], mode: Mode, stats_json: Option<&str
     };
     drop(es_sink);
     engine.release_writers();
+    // the storage (and the writers it handed out) holds a client reference for the files docs
+    drop(storage);
     if let Some(c) = es {
         match Arc::try_unwrap(c) {
             Ok(c) => {
