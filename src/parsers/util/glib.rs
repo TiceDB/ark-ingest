@@ -307,6 +307,94 @@ pub fn convert_to_utf8(input: &[u8], charset: &str) -> Option<Vec<u8>> {
     Some(s.into_owned().into_bytes())
 }
 
+/// glibc `inet_aton` on a C string (decimal/octal/hex parts, 1-4 part forms, trailing whitespace
+/// and anything after it ignored). Returns the address in network byte order.
+pub fn inet_aton(s: &[u8]) -> Option<[u8; 4]> {
+    let s = crate::field::c_strndup(s);
+    let at = |i: usize| s.get(i).copied().unwrap_or(0);
+    let mut parts: Vec<u64> = Vec::new();
+    let mut i = 0usize;
+    let mut c = at(i);
+    let mut val: u64;
+    let mut digit;
+    loop {
+        if !c.is_ascii_digit() {
+            return None;
+        }
+        val = 0;
+        let mut base = 10u64;
+        digit = false;
+        if c == b'0' {
+            i += 1;
+            c = at(i);
+            if c == b'x' || c == b'X' {
+                base = 16;
+                i += 1;
+                c = at(i);
+            } else {
+                base = 8;
+                digit = true;
+            }
+        }
+        loop {
+            if c.is_ascii_digit() {
+                if base == 8 && (c == b'8' || c == b'9') {
+                    return None;
+                }
+                val = val * base + (c - b'0') as u64;
+            } else if base == 16 && c.is_ascii_hexdigit() {
+                val = (val << 4) | (c.to_ascii_lowercase() - b'a' + 10) as u64;
+            } else {
+                break;
+            }
+            if val > 0xffff_ffff {
+                return None;
+            }
+            i += 1;
+            c = at(i);
+            digit = true;
+        }
+        if c == b'.' {
+            if parts.len() > 2 || val > 0xff {
+                return None;
+            }
+            parts.push(val);
+            i += 1;
+            c = at(i);
+        } else {
+            break;
+        }
+    }
+    if c != 0 && !(c.is_ascii() && matches!(c, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')) {
+        return None;
+    }
+    if !digit {
+        return None;
+    }
+    let v: u64 = match parts.len() {
+        0 => val,
+        1 => {
+            if val > 0xffffff {
+                return None;
+            }
+            val | (parts[0] << 24)
+        }
+        2 => {
+            if val > 0xffff {
+                return None;
+            }
+            val | (parts[0] << 24) | (parts[1] << 16)
+        }
+        _ => {
+            if val > 0xff {
+                return None;
+            }
+            val | (parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8)
+        }
+    };
+    Some((v as u32).to_be_bytes())
+}
+
 /// glibc `inet_ntop(AF_INET6, ..)` (RFC 4291 zero compression, `::a.b.c.d` for v4-compatible/mapped).
 pub fn inet_ntop6(a: &[u8; 16]) -> String {
     let w: Vec<u16> = (0..8).map(|i| u16::from_be_bytes([a[2 * i], a[2 * i + 1]])).collect();
