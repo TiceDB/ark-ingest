@@ -531,7 +531,7 @@ pub struct Session {
     /// Opaque per-session state owned by an extension (the Python host); dropped with the session.
     pub ext: Option<Box<dyn std::any::Any + Send>>,
     /// Pending `Session::replace_current_parser` request of the parser currently running.
-    pub parser_replace: Option<crate::parsers::ParserReplace>,
+    pub parser_replace: Option<Box<crate::parsers::ParserReplace>>,
 }
 
 impl Session {

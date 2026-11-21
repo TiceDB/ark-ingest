@@ -202,14 +202,17 @@ pub enum IdMode {
     Deterministic,
 }
 
+/// Input-file provenance table shared by the dispatcher (appends) and the shards (reads).
+pub type Provenance = std::sync::Arc<std::sync::RwLock<Vec<[u8; 32]>>>;
+
 /// Per-shard document context: id generation and save accounting.
 #[derive(Default)]
 pub struct DocCtx {
     pub id_mode: IdMode,
     /// Interface/node identity mixed into deterministic ids.
     pub node: String,
-    /// Per stream file index: 32-byte provenance (content fingerprint of the input file).
-    pub provenance: Vec<[u8; 32]>,
+    /// Per stream file index: 32-byte provenance (content fingerprint of the input file), shared by shards.
+    pub provenance: Provenance,
     /// Skip sessions without recorded packet positions (Arkime's non-dryrun rule).
     pub require_pos: bool,
     rand_seed: [u8; 32],
@@ -233,6 +236,24 @@ impl DocCtx {
         }
         let pid = (std::process::id() & 0xffff) as u16;
         DocCtx { id_mode, node: node.to_string(), require_pos, rand_seed: seed, pid: pid.to_le_bytes(), ..Default::default() }
+    }
+
+    /// Context for shard `k`: same settings and provenance table, own random stream, zero counters.
+    pub fn for_shard(&self, k: usize) -> DocCtx {
+        let mut seed = self.rand_seed;
+        seed[0] ^= k as u8;
+        seed[1] ^= (k >> 8) as u8;
+        DocCtx {
+            id_mode: self.id_mode,
+            node: self.node.clone(),
+            provenance: self.provenance.clone(),
+            require_pos: self.require_pos,
+            rand_seed: seed,
+            rand_ctr: 0,
+            pid: self.pid,
+            saved: 0,
+            saved_bytes: 0,
+        }
     }
 
     fn make_id(&mut self, suffix: &str, s: &Session) -> String {
@@ -259,7 +280,7 @@ impl DocCtx {
                 h.update(key);
                 h.update(&s.first_packet.sec.to_le_bytes());
                 h.update(&s.first_packet.usec.to_le_bytes());
-                let prov = self.provenance.get(s.first_file_idx as usize).copied().unwrap_or([0; 32]);
+                let prov = self.provenance.read().map(|v| v.get(s.first_file_idx as usize).copied()).ok().flatten().unwrap_or([0; 32]);
                 h.update(&prov);
                 h.update(&s.first_file_pos.to_le_bytes());
                 h.update(&s.segments.to_le_bytes());
@@ -742,9 +763,9 @@ mod tests {
             s
         };
         let mut a = DocCtx::new(IdMode::Deterministic, "node1", true);
-        a.provenance.push([7; 32]);
+        a.provenance.write().unwrap().push([7; 32]);
         let mut b = DocCtx::new(IdMode::Deterministic, "node1", true);
-        b.provenance.push([7; 32]);
+        b.provenance.write().unwrap().push([7; 32]);
         let (s1, mut s2) = (mk(), mk());
         let id = a.make_id("231114", &s1);
         assert_eq!(id, b.make_id("231114", &s2));

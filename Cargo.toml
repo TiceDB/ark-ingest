@@ -21,6 +21,7 @@ zstd = "0.14.4"
 es-sink = { path = "crates/es-sink" }
 blake3 = "1.8.7"
 libc = "0.2.191"
+crossbeam-channel = "0.5.15"
 hashbrown = { version = "0.17.1", default-features = false, features = ["inline-more"] }
 pyo3 = { version = "0.30", optional = true, default-features = false, features = ["macros"] }
 

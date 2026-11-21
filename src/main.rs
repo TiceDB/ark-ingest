@@ -191,8 +191,11 @@ fn run_output(cfg: Config, files: &[String], mode: Mode, stats_json: Option<&str
     }
 
     let table = Arc::new(Mutex::new(FilesTable::default()));
-    engine.shard.writer = Some(Box::new(InplaceWriter::new(table.clone(), es.clone())));
-    engine.shard.doc_ctx = DocCtx::new(id_mode, &node, true);
+    {
+        let (table, es) = (table.clone(), es.clone());
+        let wf: ark_ingest::engine::WriterFactory = Arc::new(move || Box::new(InplaceWriter::new(table.clone(), es.clone())));
+        engine.set_output(Some(wf), DocCtx::new(id_mode, &node, true));
+    }
 
     let live = Arc::new(LiveCounters::default());
     {
@@ -221,7 +224,7 @@ fn run_output(cfg: Config, files: &[String], mode: Mode, stats_json: Option<&str
         } else {
             esout::quick_fingerprint(&abs).unwrap_or_else(|_| esout::path_fingerprint(&abs, size))
         };
-        engine.shard.doc_ctx.provenance.push(prov);
+        engine.add_provenance(prov);
         {
             let mut t = table.lock().unwrap();
             if t.files.len() <= idx {
@@ -277,7 +280,7 @@ fn run_output(cfg: Config, files: &[String], mode: Mode, stats_json: Option<&str
         None
     };
     drop(es_sink);
-    engine.shard.writer = None;
+    engine.release_writers();
     if let Some(c) = es {
         match Arc::try_unwrap(c) {
             Ok(c) => {
@@ -306,13 +309,13 @@ fn run_output(cfg: Config, files: &[String], mode: Mode, stats_json: Option<&str
         // fragments merged into a reassembled datagram (counted once in sessions) or dropped by frag limits
         discards.push(("ip_fragments_merged_or_dropped".into(), frag_other - frags_pending));
     }
-    let shard = &engine.shard.stats;
+    let shard = &engine.shard_totals();
     if d.emitted > shard.packets_in_sessions {
         discards.push(("no_session".into(), d.emitted - shard.packets_in_sessions));
     }
     let sum_disc: u64 = discards.iter().map(|x| x.1).sum();
     let balanced = engine.totals.packets_read == shard.packets_in_sessions + sum_disc;
-    let docs_built = engine.shard.doc_ctx.saved;
+    let docs_built = shard.saved;
     let (ok, dup, dead) = match &sink_stats {
         Some(s) => (s.docs_ok, s.dup, s.dead_lettered),
         None => (0, 0, 0),
@@ -364,7 +367,7 @@ fn run_output(cfg: Config, files: &[String], mode: Mode, stats_json: Option<&str
             "discards": dj,
             "balanced": balanced,
             "docs_built": docs_built,
-            "doc_bytes": engine.shard.doc_ctx.saved_bytes,
+            "doc_bytes": shard.saved_bytes,
             "docs_ok": ok,
             "docs_dup": dup,
             "docs_dead_lettered": dead,
@@ -390,14 +393,15 @@ fn publish_counters(live: &LiveCounters, e: &Engine, scan: bool) {
     let r = Ordering::Relaxed;
     live.packets.store(e.totals.packets_read, r);
     live.bytes.store(e.totals.bytes_read, r);
-    live.written_bytes.store(e.shard.stats.written_bytes, r);
-    live.sessions.store(e.shard.doc_ctx.saved, r);
-    live.session_bytes.store(e.shard.doc_ctx.saved_bytes, r);
+    let t = e.shard_totals();
+    live.written_bytes.store(t.written_bytes, r);
+    live.sessions.store(t.saved, r);
+    live.session_bytes.store(t.saved_bytes, r);
     live.frags_dropped.store(e.decoder.stats.dropped_frags, r);
     if scan {
-        live.monitoring.store(e.shard.session_count() as u64, r);
+        live.monitoring.store(t.sessions, r);
         live.frags.store(e.decoder.frags_pending(), r);
-        for (a, c) in live.ses.iter().zip(e.shard.ses_counts()) {
+        for (a, c) in live.ses.iter().zip(t.ses) {
             a.store(c as u64, r);
         }
     }
