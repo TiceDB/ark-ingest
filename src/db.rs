@@ -287,7 +287,7 @@ pub fn save_session(cfg: &Config, ctx: &mut DocCtx, s: &mut Session, final_: boo
     if s.stop_spi {
         return None;
     }
-    if ctx.require_pos && s.file_pos.is_empty() {
+    if ctx.require_pos && s.pos.is_empty() {
         return None;
     }
     if s.packets[0] + s.packets[1] < s.min_saving as u32 {
@@ -450,13 +450,14 @@ pub fn save_session(cfg: &Config, ctx: &mut DocCtx, s: &mut Session, final_: boo
     if let RootId::Id(r) = &s.root_id {
         push(&mut out, &format!("\"rootId\":\"{r}\","));
     }
+    let (file_pos, file_len, file_num) = s.pos.decode(cfg.enable_packet_len);
     push(&mut out, "\"packetPos\":[");
     if cfg.gap_packet_pos {
         let (mut last, mut lastgap) = (0i64, 0i64);
         // The viewer does not reset its last gap on a file marker, so the first value after a
         // marker must never be the "same gap" 0 (cannot happen for real offsets, which are >= 24).
         let mut after_marker = false;
-        for (i, &fpos) in s.file_pos.iter().enumerate() {
+        for (i, &fpos) in file_pos.iter().enumerate() {
             if i != 0 {
                 out.push(b',');
             }
@@ -477,7 +478,7 @@ pub fn save_session(cfg: &Config, ctx: &mut DocCtx, s: &mut Session, final_: boo
             }
         }
     } else {
-        for (i, fpos) in s.file_pos.iter().enumerate() {
+        for (i, fpos) in file_pos.iter().enumerate() {
             if i != 0 {
                 out.push(b',');
             }
@@ -487,7 +488,7 @@ pub fn save_session(cfg: &Config, ctx: &mut DocCtx, s: &mut Session, final_: boo
     push(&mut out, "],");
     if cfg.enable_packet_len {
         push(&mut out, "\"packetLen\":[");
-        for (i, l) in s.file_len.iter().enumerate() {
+        for (i, l) in file_len.iter().enumerate() {
             if i != 0 {
                 out.push(b',');
             }
@@ -496,7 +497,7 @@ pub fn save_session(cfg: &Config, ctx: &mut DocCtx, s: &mut Session, final_: boo
         push(&mut out, "],");
     }
     push(&mut out, "\"fileId\":[");
-    for (i, n) in s.file_num.iter().enumerate() {
+    for (i, n) in file_num.iter().enumerate() {
         if i != 0 {
             out.push(b',');
         }
@@ -505,10 +506,13 @@ pub fn save_session(cfg: &Config, ctx: &mut DocCtx, s: &mut Session, final_: boo
     push(&mut out, "],");
 
     let mut in_group: Option<&str> = None;
-    for &pos in &reg.sorted {
-        if pos >= s.fields.len() || s.fields[pos].is_none() {
-            continue;
-        }
+    // the session's fields in emission (db name) order
+    let mut order: Vec<(u32, usize)> = s.fields.iter().enumerate().map(|(k, f)| (reg.rank[f.pos()], k)).collect();
+    order.sort_unstable();
+    let mut drop_pos: Vec<usize> = Vec::new();
+    for &(_, k) in &order {
+        let f = &s.fields.entries()[k];
+        let pos = f.pos();
         let info = &reg.infos[pos];
         let fl = info.flags;
         if fl & (flags::DISABLED | flags::NOSAVE) != 0 {
@@ -529,7 +533,6 @@ pub fn save_session(cfg: &Config, ctx: &mut DocCtx, s: &mut Session, final_: boo
         let db = info.db_field.as_str();
         let utf8 = fl & flags::FORCE_UTF8 != 0;
         let cnt = fl & flags::CNT != 0;
-        let f = s.fields[pos].as_ref().unwrap();
         match &f.val {
             FieldVal::Int(i) => push(&mut out, &format!("\"{db}\":{i},")),
             FieldVal::Str(v) => {
@@ -693,15 +696,16 @@ pub fn save_session(cfg: &Config, ctx: &mut DocCtx, s: &mut Session, final_: boo
             }
         }
         // Objects are always consumed by a save.
-        if free_field || matches!(f.val, FieldVal::Object(_)) {
-            if free_field {
-                s.fields[pos] = None;
-            } else if let Some(Some(f)) = s.fields.get_mut(pos)
-                && let FieldVal::Object(m) = &mut f.val
-            {
-                m.clear();
-            }
+        if free_field {
+            drop_pos.push(pos);
+        } else if matches!(f.val, FieldVal::Object(_))
+            && let FieldVal::Object(m) = &mut s.fields.entries_mut()[k].make_mut().val
+        {
+            m.clear();
         }
+    }
+    if !drop_pos.is_empty() {
+        s.fields.retain(|f| !drop_pos.contains(&f.pos()));
     }
     if in_group.is_some() {
         rewind(&mut out);

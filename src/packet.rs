@@ -120,12 +120,14 @@ pub struct Packet {
     /// Which input file (index into the -r list) the packet came from.
     pub file_idx: u32,
     pub dlt: u32,
+    /// Position of the packet in the stream's dispatch order (assigned by the engine).
+    pub seq: u64,
 }
 
 impl Packet {
     pub fn new(buf: Vec<u8>, ts_sec: i64, ts_usec: i64, file_pos: u64, file_idx: u32, dlt: u32) -> Packet {
         let m = Meta { pktlen: buf.len().min(0xffff) as u16, ..Default::default() };
-        Packet { buf, m, ts_sec, ts_usec, file_pos, file_idx, dlt }
+        Packet { buf, m, ts_sec, ts_usec, file_pos, file_idx, dlt, seq: 0 }
     }
 
     /// Byte at `i`, 0 when out of range (C would read uninitialised memory).

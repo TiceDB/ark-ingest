@@ -18,7 +18,10 @@ fn mem_report(e: &Engine) {
     let n = f.sessions.max(1) as f64;
     let tags: Vec<String> = mem::TAG_NAMES.iter().zip(mem::heap_by_tag()).map(|(n, v)| format!("{n}={v}")).collect();
     println!(
-        "mem: sessions_at_eof={} heap_start={} heap_eof={} heap_peak={} rss_start={} rss_eof={} rss_peak={} heap_per_session={:.1} rss_per_session={:.1} tags={{{}}}",
+        "mem: slot={}B session={}B interned={} sessions_at_eof={} heap_start={} heap_eof={} heap_peak={} rss_start={} rss_eof={} rss_peak={} heap_per_session={:.1} rss_per_session={:.1} tags={{{}}}",
+        ark_ingest::shard::layout_sizes().0,
+        ark_ingest::shard::layout_sizes().1,
+        field::interned(),
         f.sessions,
         s.heap,
         f.heap,
