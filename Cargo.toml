@@ -33,4 +33,4 @@ python = ["dep:pyo3"]
 
 [workspace]
 members = [".", "crates/es-sink", "crates/arkime-pcap"]
-exclude = ["crates/coordinator"]
+exclude = ["crates/coordinator", "crates/spooler"]

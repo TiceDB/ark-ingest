@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod field;
+pub mod flows;
 pub mod geo;
 pub mod json;
 pub mod reader;

@@ -229,6 +229,10 @@ const KNOWN_KEYS: &[&str] = &[
     "pcapWriteMethod", "pcapStorage", "rewriteNodeDir", "rewriteFsync", "simpleCompression", "simpleZstdLevel",
     "simpleGzipLevel", "simpleCompressionBlockSize", "simpleEncoding", "simpleKEKId", "simpleDEKEncoding",
     "maxFileSizeG", "maxFileTimeM",
+    // flow sources (src/flows)
+    "flowCollectorPorts", "flowFormats", "flowCombine", "flowCombineTimeout", "flowDedup", "flowMaxPending",
+    "flowScaleSampling", "sflowIdleTimeout", "sflowActiveTimeout", "flowMaxOrphanBytes", "flowTags",
+    "flowExporterTag",
     // rules, field ops, WISE (src/rules.rs, src/ipconf.rs, src/wise.rs)
     "rulesFiles", "dontSaveBPFs", "minPacketsSaveBPFs", "overrideIpsFiles", "packetDropIpsFiles", "wiseURL",
     "wiseHost", "wisePort", "wiseMaxConns", "wiseMaxRequests", "wiseMaxCache", "wiseCacheSecs",

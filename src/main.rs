@@ -11,7 +11,7 @@ use ark_ingest::field;
 
 fn usage() -> ! {
     eprintln!(
-        "usage: ark-ingest [--tests | --dryrun] -c <arkime.ini> [-n <node>] [--stats-json <path>] [-o key=value ...] -r <file> [-r <file> ...]\n\
+        "usage: ark-ingest [--tests | --dryrun] [--flows netflow|ipfix|sflow|nfcapd|auto] -c <arkime.ini> [-n <node>] [--stats-json <path>] [-o key=value ...] -r <file> [-r <file> ...]\n\
          \n  default mode writes to Elasticsearch (config `elasticsearch`, `prefix`);\n\
          \x20 --tests   Arkime --tests JSON on stderr\n\
          \x20 --dryrun  build every document exactly like ES mode, send nothing"
@@ -41,6 +41,7 @@ fn main() {
     let mut tags: Vec<String> = Vec::new();
     let mut ops: Vec<String> = Vec::new();
     let mut overrides: Vec<String> = Vec::new();
+    let mut flows: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
@@ -56,6 +57,7 @@ fn main() {
             "-r" | "--pcapfile" => files.push(val()),
             "-o" | "--option" => overrides.push(val()),
             "--stats-json" => stats_json = Some(val()),
+            "--flows" => flows = Some(val()),
             "-t" | "--tag" | "--tags" => tags.push(val()),
             "--op" => ops.push(val()),
             // accepted for command-line compatibility with capture
@@ -74,6 +76,11 @@ fn main() {
     }
     let mut text = std::fs::read_to_string(&cfg_path).unwrap_or_else(|e| die(format!("can't read {cfg_path}: {e}")));
     // `-o key=value` overrides everything (like Arkime): appended to the node section, which wins.
+    if let Some(f) = &flows
+        && f != "auto"
+    {
+        overrides.insert(0, format!("flowFormats={}", f.replace(',', ";")));
+    }
     if !overrides.is_empty() {
         text.push_str(&format!("\n[{node}]\n"));
         for o in &overrides {
@@ -88,6 +95,15 @@ fn main() {
     cfg.extra_tags.extend(tags);
     cfg.extra_ops.extend(ops);
 
+    if flows.is_some() {
+        use ark_ingest::flows::cli::{run, OutMode};
+        let m = match mode {
+            Mode::Tests => OutMode::Tests,
+            Mode::Dryrun => OutMode::Dryrun,
+            Mode::Es => OutMode::Es,
+        };
+        exit(run(cfg, &files, m, stats_json.as_deref()));
+    }
     if mode == Mode::Tests {
         run_tests(cfg, &files);
         return;
@@ -97,6 +113,7 @@ fn main() {
 
 fn run_tests(cfg: Config, files: &[String]) {
     let mut engine = Engine::new(cfg).unwrap_or_else(|e| die(e));
+    install_flow_tap(&mut engine);
     // Documents go to stderr in Arkime's --tests format; diagnostics are buffered to stdout.
     let stderr = std::io::BufWriter::with_capacity(1 << 20, std::io::stderr());
     let mut sink = TestsSink::new(stderr);
@@ -158,6 +175,7 @@ fn run_output(cfg: Config, files: &[String], mode: Mode, stats_json: Option<&str
     let table = Arc::new(Mutex::new(FilesTable::default()));
     let storage = Storage::new(&cfg, table.clone(), es.clone()).unwrap_or_else(|e| die(e));
     let mut engine = Engine::new(cfg).unwrap_or_else(|e| die(e));
+    install_flow_tap(&mut engine);
     if let Some(c) = &es {
         let existing = field::preloaded().cloned().unwrap_or_default();
         match c.register_fields(&existing) {
@@ -314,7 +332,11 @@ fn run_output(cfg: Config, files: &[String], mode: Mode, stats_json: Option<&str
     }
     let sum_disc: u64 = discards.iter().map(|x| x.1).sum();
     let balanced = engine.totals.packets_read == shard.packets_in_sessions + sum_disc;
-    let docs_built = engine.shard.doc_ctx.saved;
+    let tap_docs = engine.tap.as_ref().map(|t| t.docs().0).unwrap_or(0);
+    if let Some(t) = &engine.tap {
+        eprintln!("INFO - {}", t.summary());
+    }
+    let docs_built = engine.shard.doc_ctx.saved + tap_docs;
     let (ok, dup, dead) = match &sink_stats {
         Some(s) => (s.docs_ok, s.dup, s.dead_lettered),
         None => (0, 0, 0),
@@ -386,6 +408,13 @@ fn run_output(cfg: Config, files: &[String], mode: Mode, stats_json: Option<&str
         }
     }
     rc
+}
+
+/// Flow export decoding inside pcap mode, only when `flowCollectorPorts` is configured.
+fn install_flow_tap(engine: &mut Engine) {
+    if let Some(t) = ark_ingest::flows::tap::FlowTap::from_config(&engine.cfg) {
+        engine.tap = Some(Box::new(t));
+    }
 }
 
 fn publish_counters(live: &LiveCounters, e: &Engine, scan: bool) {
