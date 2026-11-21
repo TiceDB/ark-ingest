@@ -304,12 +304,16 @@ pub struct HeartbeatRequest {
     #[serde(rename = "gen")]
     pub generation: i64,
     pub worker_id: Option<String>,
+    /// Progress checkpoint written during the lease (input positions inside the leased files). Stored
+    /// as the stream's (or re-parse job's) checkpoint so that a lease that expires resumes from it.
+    pub checkpoint_ref: Option<String>,
 }
 
 pub async fn heartbeat(st: &AppState, stream: &str, req: &HeartbeatRequest) -> Result<Value> {
-    let c = st.pool.get().await?;
+    let mut c = st.pool.get().await?;
     let ttl = st.cfg.leases.ttl_seconds as f64;
-    let n = c
+    let tx = c.transaction().await?;
+    let n = tx
         .execute(
             "UPDATE streams SET lease_expires = now() + make_interval(secs => $3)
              WHERE interface_id = $1 AND lease_gen = $2 AND lease_owner IS NOT NULL
@@ -320,7 +324,55 @@ pub async fn heartbeat(st: &AppState, stream: &str, req: &HeartbeatRequest) -> R
     if n == 0 {
         return Err(stale(st, stream, req.generation));
     }
+    if let Some(r) = &req.checkpoint_ref {
+        let s = lock_stream(&tx, stream).await?;
+        if s.kind.as_deref() == Some("reparse") {
+            tx.execute(
+                "UPDATE jobs SET progress = progress || jsonb_build_object('checkpoint_ref', $2::text) WHERE id = $1",
+                &[&s.reparse_job, r],
+            )
+            .await?;
+        } else {
+            tx.execute("UPDATE streams SET checkpoint_ref = $2, updated_at = now() WHERE interface_id = $1", &[&stream, r])
+                .await?;
+        }
+    }
+    tx.commit().await?;
     Ok(json!({"ok": true, "ttl_seconds": st.cfg.leases.ttl_seconds}))
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileNumRequest {
+    #[serde(rename = "gen")]
+    pub generation: i64,
+    pub worker_id: Option<String>,
+    pub file_id: i64,
+    /// Arkime file number the worker allocated (`<prefix>sequence fn-<node>`).
+    pub num: i64,
+}
+
+/// Record the Arkime file number of a leased file as soon as it is allocated, so that a replay after a
+/// crash reuses it (files `_id` and session `fileId` stay stable). The first number stored wins; the
+/// stored number is returned.
+pub async fn set_file_num(st: &AppState, stream: &str, req: &FileNumRequest) -> Result<Value> {
+    let mut c = st.pool.get().await?;
+    let tx = c.transaction().await?;
+    let s = lock_stream(&tx, stream).await?;
+    if s.owner.is_none() || s.generation != req.generation || req.worker_id.as_ref().is_some_and(|w| Some(w) != s.owner.as_ref()) {
+        return Err(stale(st, stream, req.generation));
+    }
+    let r = tx
+        .query_opt(
+            "UPDATE files_ledger SET arkime_file_num = COALESCE(arkime_file_num, $3), updated_at = now()
+             WHERE id = $1 AND interface_id = $2 AND status = 'processing' AND lease_gen = $4
+             RETURNING arkime_file_num",
+            &[&req.file_id, &stream, &req.num, &req.generation],
+        )
+        .await?
+        .ok_or_else(|| Error::BadRequest(format!("file {} is not part of this lease", req.file_id)))?;
+    tx.commit().await?;
+    Ok(json!({"ok": true, "num": r.get::<_, Option<i64>>(0)}))
 }
 
 fn stale(st: &AppState, stream: &str, generation: i64) -> Error {
