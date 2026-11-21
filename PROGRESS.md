@@ -13,15 +13,26 @@
   SCTP, ESP (trackESP), ARP, ES-IS, IS-IS, OSPF, IGMP, PIM, LLDP, XID, DHCP/DHCPv6.
 - Fields/documents: registry, all value types, JSON byte format, GEO/ASN/RIR, OUI, community_id, index rotation.
 - Parser framework + ports: `misc`, `gtp` (control classifier), `bgp`, `dhcp`.
+- Telecom group: `sip`, `stun`, `diameter`, `m3ua` (+ `tcap` sccp/tcap sub-parser, `camel`), `radius`, `pana`, `snmp`,
+  `isakmp`, `ntp`, `ptp`, `nfs`, `rpc`, `tftp` (all their field groups 100% on the corpus).
 - TLS group: `tls` (JA3/JA3S/JA4/JA4_r, SNI, record merging), `certs` (cert object), `dtls`, `quic` (gQUIC CHLO, fbzero,
   IETF Initial decryption), `ssh` (HASSH), `openvpn`. Remaining tls/cert/ssh diffs come from sessions where an unported
-  parser hands TLS to the classifier (http CONNECT, socks, smtp STARTTLS, adb) or a single cert (isakmp, opcua:
-  call `certs::process_single_certificate`).
+  parser hands TLS to the classifier (http CONNECT, socks, smtp STARTTLS, adb) or a single cert (opcua).
 - Windows group: `smb`, `dcerpc` (+ "dcerpc" sub-parser registry of interface UUIDs), `krb5`, `ldap`, `rdp` (+ rdpudp),
   `tds`, `mysql`, `postgresql`, `oracle`; shared helpers `parsers/util/asn1.rs` (BER + `Bsb` cursor + parse_time)
   and `parsers/util/ntlm.rs` (NTLMSSP decode, base64 variant, UCS-2/UTF-16LE conversion).
 - CLI `--tests` output, multiple `-r` files as one stream; `scripts/parity.sh`.
 - Tests: reader, JSON escaping, session ids, decode, gmtime; fuzz-style garbled/truncated corpus test; multi-file stream test.
+
+## ES output (done)
+- `ark-ingest -c X -n N -r F...` writes to ES like capture: template version check (>= 83), fields load +
+  registration, `fn-<node>` sequence (seeded at 100), in-place files docs (refresh before sessions, reliable
+  close update), session bulk through `crates/es-sink` (`create`, 409 = dup), stats every 2 s + dstats.
+- `--dryrun` builds identical docs and discards them; `--stats-json <path>` + final accounting line
+  (`packets_read = packets_in_sessions + Σ discards`, docs ok/dup/dead-lettered; exit 4 on dead letters).
+- e2e (stock viewer, 10 pcaps/19 sessions): upstream vs ark-ingest 0 hard differences, also with gap0;
+  remaining soft diffs are protocol values of unported parsers. Re-ingest of the same pcaps: 19/19 dup,
+  doc count unchanged. bench scan.pcap ES mode: exactly 500000 docs.
 
 ## Parity (198 corpus pcaps, 905 golden sessions)
 - Overall: 904/905 sessions matched, 0 extra; field values 45605/54135 = 84.24%; 32/198 files identical.
@@ -41,4 +52,4 @@ ptp 8, rdp 8 (+ protocol 1208, tags 164, user 70 values spread over these).
 ## Next
 - Port protocol parsers against `src/parsers` (see ARCHITECTURE.md), starting with http, tls/certs, dns, smtp.
 - Shared parser helpers: ASN.1 BER, NTLM decode, basic magic sniffing.
-- Multi-shard threading, ES sink, ledger/checkpoints (later phases of PLAN.md).
+- Multi-shard threading, ledger/checkpoints, rewrite mode for pcapng/compressed inputs (later phases of PLAN.md).

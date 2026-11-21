@@ -5,7 +5,7 @@
 use std::sync::OnceLock;
 
 use super::tls::{alpn_to_ja4alpn, build_ja4, is_grease};
-use super::util::bsb::Bsb;
+use super::util::asn1::Bsb;
 use super::{certs, Parser, ParserBuf, ParserInit, ParserRc};
 use crate::field::{flags, FieldId, FieldType};
 use crate::session::Session;

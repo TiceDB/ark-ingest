@@ -10,7 +10,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use md5::{Digest, Md5};
 use sha2::Sha256;
 
-use super::util::bsb::{hex_lower, Bsb, BsbOut};
+use super::util::asn1::Bsb;
+use super::util::bsb::{hex_lower, BsbOut};
 use super::util::tls_cipher::cipher_name;
 use super::{certs, Parser, ParserBuf, ParserInit, ParserRc};
 use crate::field::{flags, FieldId, FieldType};
@@ -654,6 +655,8 @@ pub fn init(c: &mut ParserInit) {
     }
     let _ = FIELDS.set(F { host, ver, cipher, ja3, ja3s, src_id, dst_id, ja3_str, ja3s_str, ja4, ja4_raw, ja4_raw_on, ja3_strings });
     c.tcp("tls", "", 0, b"\x16\x03", classify);
+    c.add_named_func("tls_process_client_hello", process_client_hello);
+    c.add_named_func("tls_process_server_hello", process_server_hello);
     ENABLED.store(true, Ordering::Relaxed);
 }
 

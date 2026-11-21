@@ -1,7 +1,7 @@
 //! OpenVPN (parsers/openvpn.c): HARD_RESET_CLIENT_V2 classification (UDP and TCP framing) and
 //! extraction of the inner TLS handshake from P_CONTROL_V1 records, handed to the TLS/cert parsers.
 
-use super::util::bsb::Bsb;
+use super::util::asn1::Bsb;
 use super::{certs, tls, Parser, ParserBuf, ParserInit, ParserRc};
 use crate::session::Session;
 

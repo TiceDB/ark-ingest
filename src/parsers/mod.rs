@@ -242,6 +242,13 @@ pub const PORT_SCTP: u32 = 0x30;
 /// Generic sub-parser callback signature (`arkime_parsers_register_sub`).
 pub type SubParserFn = fn(&mut Session, &'static str, &[u8], usize);
 
+/// Sub-parser that returns a parser result (`ArkimeParserFunc` registered with `arkime_parsers_register_sub`
+/// whose return value the caller propagates, e.g. m3ua -> tcap -> camel).
+pub type SubParserRcFn = fn(&mut Session, &'static str, &[u8], usize) -> ParserRc;
+
+/// `ArkimeParsersNamedFunc`: cross-parser hook called by name (`arkime_parsers_call_named_func`).
+pub type NamedFn = fn(&mut Session, &[u8]);
+
 /// Priority-queue callback (`ArkimePQ_cb`): fired once `timeout` seconds of packet time after the last upsert.
 pub type PqFn = fn(&mut Session, u64);
 
@@ -259,6 +266,10 @@ pub struct Classifiers {
     sctp_proto: HashMap<u32, ClassHead>,
     /// parser name -> key -> (callback, uw)
     pub subs: HashMap<String, HashMap<Vec<u8>, (SubParserFn, &'static str)>>,
+    /// parser name -> key -> (callback returning ParserRc, uw)
+    pub subs_rc: HashMap<String, HashMap<Vec<u8>, (SubParserRcFn, &'static str)>>,
+    /// named function -> callbacks (`arkime_parsers_add_named_func`)
+    pub named: HashMap<String, Vec<NamedFn>>,
 }
 
 /// Registration context handed to each parser's `init`.
@@ -325,6 +336,14 @@ impl ParserInit<'_> {
     pub fn register_sub(&mut self, parser: &str, key: &[u8], f: SubParserFn, uw: &'static str) {
         self.classifiers.subs.entry(parser.to_string()).or_default().insert(key.to_vec(), (f, uw));
     }
+    /// `arkime_parsers_register_sub` for sub-parsers whose return value the caller propagates.
+    pub fn register_sub_rc(&mut self, parser: &str, key: &[u8], f: SubParserRcFn, uw: &'static str) {
+        self.classifiers.subs_rc.entry(parser.to_string()).or_default().insert(key.to_vec(), (f, uw));
+    }
+    /// `arkime_parsers_add_named_func`
+    pub fn add_named_func(&mut self, name: &str, f: NamedFn) {
+        self.classifiers.named.entry(name.to_string()).or_default().push(f);
+    }
 }
 
 static CLASSIFIERS: OnceLock<Classifiers> = OnceLock::new();
@@ -340,6 +359,20 @@ fn cls() -> &'static Classifiers {
 /// Sub-parser table registered for `parser` (e.g. "http" path prefixes).
 pub fn subs(parser: &str) -> Option<&'static HashMap<Vec<u8>, (SubParserFn, &'static str)>> {
     cls().subs.get(parser)
+}
+
+/// Sub-parser lookup for `register_sub_rc` tables.
+pub fn sub_rc(parser: &str, key: &[u8]) -> Option<(SubParserRcFn, &'static str)> {
+    cls().subs_rc.get(parser).and_then(|t| t.get(key)).copied()
+}
+
+/// `arkime_parsers_call_named_func`: run every callback registered under `name` (no-op when none).
+pub fn call_named_func(name: &str, s: &mut Session, data: &[u8]) {
+    if let Some(v) = cls().named.get(name) {
+        for f in v {
+            f(s, data);
+        }
+    }
 }
 
 pub fn pqs() -> &'static [(u32, PqFn)] {
@@ -536,23 +569,38 @@ macro_rules! register_parsers {
 
 register_parsers! {
     bgp,
+    camel,
     certs,
     dcerpc,
     dhcp,
+    diameter,
     dtls,
     gtp,
+    isakmp,
     krb5,
     ldap,
+    m3ua,
     misc,
     mysql,
+    nfs,
+    ntp,
     openvpn,
     oracle,
+    pana,
     postgresql,
+    ptp,
     quic,
+    radius,
     rdp,
+    rpc,
+    sip,
     smb,
+    snmp,
     ssh,
+    stun,
+    tcap,
     tds,
+    tftp,
     tls,
 }
 

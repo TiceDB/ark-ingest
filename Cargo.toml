@@ -18,3 +18,10 @@ serde_json = "1.0.154"
 sha1 = "0.11.0"
 sha2 = "0.11"
 zstd = "0.14.4"
+es-sink = { path = "crates/es-sink" }
+blake3 = "1.8.7"
+libc = "0.2.191"
+
+[workspace]
+members = [".", "crates/es-sink"]
+exclude = ["crates/arkime-pcap", "crates/coordinator"]

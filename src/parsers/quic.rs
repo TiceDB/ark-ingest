@@ -11,7 +11,7 @@ use aes_gcm::{Aes128Gcm, Nonce, Tag};
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 
-use super::util::bsb::Bsb;
+use super::util::asn1::Bsb;
 use super::{tls, Parser, ParserBuf, ParserInit, ParserRc};
 use crate::field::{flags, FieldId, FieldType};
 use crate::session::Session;
