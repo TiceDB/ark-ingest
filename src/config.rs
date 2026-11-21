@@ -208,6 +208,9 @@ impl RawConfig {
 
 /// Keys this implementation understands (everything else warns once at startup).
 const KNOWN_KEYS: &[&str] = &[
+    // ark-ingest worker (src/worker)
+    "checkpointDir", "checkpointEvery", "checkpointEveryBytes", "fileBoundaryPolicy", "drafts", "draftAfter",
+    "lateFilePolicy", "lateSlackSeconds", "dedupOverlap", "indexMode", "indexGroup",
     "elasticsearch", "pcapDir", "geoLite2ASN", "geoLite2Country", "rirFile", "ouiFile", "parsersDir",
     "pluginsDir", "smtpIpHeaders", "parseQSValue", "parseCookieValue", "icmpTimeout", "supportSha256",
     "maxStreams", "sessionIdTracking", "trackESP", "parseSMTPHeaderAll", "parseHTTPHeaderRequestAll",
