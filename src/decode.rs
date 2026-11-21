@@ -1204,3 +1204,111 @@ impl Decoder {
         Rc::DoProcess
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dec() -> Decoder {
+        let cfg = Config::from_text("[default]\nsaveUnknownPackets=all;corrupt\n", "test").unwrap();
+        Decoder::new(Arc::new(cfg))
+    }
+
+    fn eth(ethertype: u16, payload: &[u8]) -> Vec<u8> {
+        let mut v = vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+        v.extend_from_slice(&ethertype.to_be_bytes());
+        v.extend_from_slice(payload);
+        v
+    }
+
+    fn ip4(proto: u8, id: u16, frag: u16, payload: &[u8]) -> Vec<u8> {
+        let mut v = vec![0x45, 0, 0, 0, (id >> 8) as u8, id as u8, (frag >> 8) as u8, frag as u8, 64, proto, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2];
+        let l = (20 + payload.len()) as u16;
+        v[2..4].copy_from_slice(&l.to_be_bytes());
+        v.extend_from_slice(payload);
+        v
+    }
+
+    fn tcp() -> Vec<u8> {
+        let mut t = vec![0u8; 20];
+        t[0..2].copy_from_slice(&1234u16.to_be_bytes());
+        t[2..4].copy_from_slice(&80u16.to_be_bytes());
+        t[12] = 0x50;
+        t[13] = 0x02;
+        t
+    }
+
+    fn run(d: &mut Decoder, buf: Vec<u8>, dlt: u32) -> Vec<Packet> {
+        let mut out = Vec::new();
+        d.batch(Packet::new(buf, 1, 0, 24, 0, dlt), &mut out);
+        out
+    }
+
+    #[test]
+    fn ether_ipv4_tcp() {
+        let mut d = dec();
+        let out = run(&mut d, eth(0x0800, &ip4(6, 1, 0, &tcp())), DLT_EN10MB);
+        assert_eq!(out.len(), 1);
+        let m = out[0].m;
+        assert_eq!(m.mprotocol, MProto::Tcp);
+        assert_eq!(m.ip_offset, 14);
+        assert_eq!(m.payload_offset, 34);
+        assert_eq!(m.payload_len, 20);
+        assert_eq!(m.ip_protocol, 6);
+    }
+
+    #[test]
+    fn vlan_tag() {
+        let mut d = dec();
+        let mut inner = vec![0x00, 0x64];
+        inner.extend_from_slice(&0x0800u16.to_be_bytes());
+        inner.extend_from_slice(&ip4(6, 1, 0, &tcp()));
+        let out = run(&mut d, eth(0x8100, &inner), DLT_EN10MB);
+        assert_eq!(out[0].m.vlan, 100);
+        assert!(out[0].m.vlan_copy);
+        assert_eq!(out[0].m.ip_offset, 18);
+    }
+
+    #[test]
+    fn corrupt_and_unknown() {
+        let mut d = dec();
+        // truncated ip header -> corrupt-ether session
+        let out = run(&mut d, eth(0x0800, &[0x45, 0, 0, 40]), DLT_EN10MB);
+        assert_eq!(out[0].m.mprotocol, MProto::CorruptEther);
+        // unknown ethertype saved
+        let out = run(&mut d, eth(0x1234, &[1, 2, 3, 4]), DLT_EN10MB);
+        assert_eq!(out[0].m.mprotocol, MProto::UnknownEther);
+        // unknown ip protocol saved
+        let out = run(&mut d, eth(0x0800, &ip4(99, 1, 0, &[1, 2, 3, 4])), DLT_EN10MB);
+        assert_eq!(out[0].m.mprotocol, MProto::UnknownIp);
+    }
+
+    #[test]
+    fn ipv4_defrag() {
+        let mut d = dec();
+        let mut payload = tcp();
+        payload.extend_from_slice(&[0xaa; 12]); // 32 bytes total
+        let f1 = ip4(6, 7, 0x2000, &payload[..16]);
+        let f2 = ip4(6, 7, 2, &payload[16..]);
+        // second fragment first
+        assert!(run(&mut d, eth(0x0800, &f2), DLT_EN10MB).is_empty());
+        let out = run(&mut d, eth(0x0800, &f1), DLT_EN10MB);
+        assert_eq!(out.len(), 1);
+        assert!(out[0].m.wasfrag);
+        assert_eq!(out[0].m.mprotocol, MProto::Tcp);
+        assert_eq!(out[0].m.payload_len, 32);
+        assert_eq!(&out[0].buf[34 + 20..], &[0xaa; 12]);
+    }
+
+    #[test]
+    fn raw_ipv6_udp() {
+        let mut d = dec();
+        let mut v = vec![0x60, 0, 0, 0, 0, 12, 17, 64];
+        v.extend_from_slice(&[0u8; 32]);
+        v.extend_from_slice(&[0, 53, 0, 53, 0, 12, 0, 0, 1, 2, 3, 4]);
+        let out = run(&mut d, v, DLT_RAW);
+        assert_eq!(out[0].m.mprotocol, MProto::Udp);
+        assert!(out[0].m.v6);
+        assert_eq!(out[0].m.payload_offset, 40);
+    }
+}

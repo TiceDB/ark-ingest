@@ -19,6 +19,16 @@ pub trait DocSink {
     fn doc(&mut self, d: Doc);
 }
 
+/// Collects documents in memory (tests, embedding).
+#[derive(Default)]
+pub struct VecSink(pub Vec<Doc>);
+
+impl DocSink for VecSink {
+    fn doc(&mut self, d: Doc) {
+        self.0.push(d);
+    }
+}
+
 /// Arkime `--tests` output on a writer (stderr in the CLI).
 pub struct TestsSink<W: Write> {
     w: W,
@@ -118,11 +128,7 @@ impl Engine {
     /// Process a whole file as part of the current stream (sessions continue across files).
     pub fn file(&mut self, path: &str, file_idx: u32, sink: &mut dyn DocSink) -> Result<(), String> {
         let mut r = PcapReader::open(path).map_err(|e| format!("{path}: {e}"))?;
-        r.read_truncated_packets = self.cfg.read_truncated_packets;
-        while let Some(rec) = r.next_record() {
-            let p = Packet::new(rec.data, rec.ts_sec, rec.ts_usec, rec.pos, file_idx, rec.dlt);
-            self.packet(p, sink);
-        }
+        self.stream(&mut r, file_idx, sink);
         let st = &r.stats;
         if let Some(e) = &st.error {
             eprintln!("WARNING - {path}: {e}");
@@ -131,6 +137,15 @@ impl Engine {
             eprintln!("WARNING - {path}: dropped {} bytes of truncated tail", st.truncated_tail_bytes);
         }
         Ok(())
+    }
+
+    /// Process every record of an already opened reader.
+    pub fn stream(&mut self, r: &mut PcapReader, file_idx: u32, sink: &mut dyn DocSink) {
+        r.read_truncated_packets = self.cfg.read_truncated_packets;
+        while let Some(rec) = r.next_record() {
+            let p = Packet::new(rec.data, rec.ts_sec, rec.ts_usec, rec.pos, file_idx, rec.dlt);
+            self.packet(p, sink);
+        }
     }
 
     /// End of stream: save all sessions.
