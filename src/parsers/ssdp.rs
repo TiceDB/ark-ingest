@@ -110,3 +110,24 @@ pub fn init(c: &mut ParserInit) {
     c.udp("ssdp", "", 0, b"HTTP/1.", classify);
     let _ = F.set([server, ua, st, nt, usn, loc]);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parsers::util::testutil;
+
+    #[test]
+    fn crafted_and_fuzz() {
+        let d = b"M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nST:  ssdp:all \r\nUSER-AGENT: x/1\r\n\r\n";
+        let mut s = testutil::session();
+        classify(&mut s, d, 0, "");
+        assert!(s.has_protocol("ssdp"));
+        let f = F.get().unwrap();
+        assert!(s.has_string(f[2], b"ssdp:all"));
+        assert!(s.has_string(f[1], b"x/1"));
+        testutil::fuzz_seed(d, |s, d| {
+            classify(s, d, 0, "");
+            extract(s, d);
+        });
+    }
+}

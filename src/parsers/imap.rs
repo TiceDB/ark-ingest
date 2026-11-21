@@ -231,3 +231,33 @@ pub fn init(c: &mut ParserInit) {
     c.tcp("imap", "", 0, b"* OK ", classify);
     let _ = F.set(Fields { src, dst, subject, folder });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parsers::util::testutil;
+    use crate::parsers::Parser;
+
+    #[test]
+    fn corpus() {
+        testutil::assert_pcap("imap", &["\"folder\":[\"INBOX\"]"]);
+    }
+
+    #[test]
+    fn crafted_and_fuzz() {
+        let mut s = testutil::session();
+        classify(&mut s, b"* OK IMAP4rev1 ready\r\n", 1, "");
+        assert!(s.has_protocol("imap"));
+        s.process_data(b"a1 SELECT \"Sent\"\r\n", 0);
+        s.process_data(b"* 1 FETCH (BODY[HEADER] {10}\r\nFrom: \"x\" <X@y.com>\r\nSubject: hello\r\n\r\n)\r\n", 1);
+        assert!(s.has_string(f().folder, b"Sent"));
+        assert!(s.has_string(f().src, b"x@y.com"));
+        assert!(s.has_string(f().subject, b"hello"));
+        testutil::fuzz_seed(b"* 1 FETCH x\r\nFrom: a@b\r\n", |s, d| {
+            let mut p = Imap::default();
+            let _ = p.parse(s, d, 0);
+            let _ = p.parse(s, d, 1);
+            classify(s, d, 0, "");
+        });
+    }
+}

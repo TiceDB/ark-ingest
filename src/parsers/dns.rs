@@ -1302,6 +1302,40 @@ pub fn init(c: &mut ParserInit) {
 mod tests {
     use super::*;
 
+    use crate::parsers::util::testutil;
+
+    #[test]
+    fn corpus() {
+        testutil::assert_pcap("dns-mx", &["\"dnsCnt\":", "\"type\":\"MX\""]);
+        testutil::assert_pcap("dns-punycode", &["\"puny"]);
+    }
+
+    #[test]
+    fn crafted_and_fuzz() {
+        // response: id 0x1234, QR|RD|RA, 1 question example.com A, 1 answer A 1.2.3.4 (compressed name)
+        let msg: &[u8] = b"\x12\x34\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x01\x02\x03\x04";
+        let mut s = testutil::session();
+        dns_parser(&mut s, 0, msg);
+        assert!(s.has_protocol("dns"));
+        let fld = s.field(f().dns).unwrap();
+        let mut out = Vec::new();
+        if let FieldVal::Object(m) = &fld.val {
+            m.values().next().unwrap().save(&mut out);
+        }
+        let j = String::from_utf8(out).unwrap();
+        assert!(j.contains("\"queryHost\":\"example.com\""), "{j}");
+        assert!(j.contains("\"ip\":[\"1.2.3.4\"]"), "{j}");
+        testutil::fuzz_seed(msg, |s, d| {
+            dns_parser(s, 0, d);
+            dns_parser(s, 2, d);
+            let mut t = DnsTcp { pb: ParserBuf::default() };
+            let mut framed = vec![(d.len() >> 8) as u8, d.len() as u8];
+            framed.extend_from_slice(d);
+            let _ = super::super::Parser::parse(&mut t, s, &framed, 0);
+            let _ = super::super::Parser::parse(&mut t, s, d, 1);
+        });
+    }
+
     #[test]
     fn hash_matches_fnv() {
         let q = Query {

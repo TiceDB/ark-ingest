@@ -1148,6 +1148,34 @@ pub fn init(c: &mut ParserInit) {
 mod tests {
     use super::*;
 
+    use crate::parsers::util::testutil;
+    use crate::parsers::Parser;
+
+    #[test]
+    fn corpus() {
+        testutil::assert_pcap("smtp-zip", &["\"bodyMagic\":[\"application/zip\"]", "\"md5\":[\"40be8f5100e9beabab293c9d7bacaff0\"]"]);
+        testutil::assert_pcap("smtp-subject-gb2312-b", &["\"subject\":"]);
+    }
+
+    #[test]
+    fn crafted_and_fuzz() {
+        let client: &[u8] = b"EHLO me.example\r\nMAIL FROM:<A@B.com>\r\nRCPT TO:<c@d.com>\r\nDATA\r\nSubject: =?utf-8?B?aGk=?=\r\nContent-Type: multipart/mixed; boundary=\"XX\"\r\n\r\n--XX\r\nContent-Transfer-Encoding: base64\r\n\r\nUEsDBAoAAAAAAA==\r\n--XX--\r\n.\r\nQUIT\r\n";
+        let mut s = testutil::session();
+        classify(&mut s, client, 0, "");
+        assert!(s.has_protocol("smtp"));
+        s.process_data(b"220 x SMTP\r\n", 1);
+        s.process_data(client, 0);
+        assert!(s.has_string(f().src, b"a@b.com"));
+        assert!(s.has_string(f().sub, b"hi"));
+        assert!(s.has_string(f().magic, b"application/zip"));
+        testutil::fuzz_seed(client, |s, d| {
+            let mut p = Smtp::new();
+            let _ = p.parse(s, d, 0);
+            let _ = p.parse(s, d, 1);
+            add_encoded(s, f().sub, d);
+        });
+    }
+
     #[test]
     fn helpers() {
         assert_eq!(remove_matching(b"  <a@b>", b'<', b'>'), b"a@b");

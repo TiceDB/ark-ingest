@@ -182,3 +182,33 @@ pub fn init(c: &mut ParserInit) {
     c.port("nbns", "", 137, PORT_UDP, classify);
     let _ = F.set(Fields { name, query_type, query_host, host, ip });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parsers::util::testutil;
+
+    #[test]
+    fn corpus() {
+        testutil::assert_pcap("nbns", &["\"nbns\":{"]);
+    }
+
+    #[test]
+    fn crafted_and_fuzz() {
+        // query for "WORKGROUP" (NB)
+        let mut q = b"\x80\x01\x01\x10\x00\x01\x00\x00\x00\x00\x00\x00\x20".to_vec();
+        let name = b"WORKGROUP      \x00";
+        for c in name {
+            q.push(b'A' + (c >> 4));
+            q.push(b'A' + (c & 0xf));
+        }
+        q.extend_from_slice(b"\x00\x00\x20\x00\x01");
+        let mut s = testutil::session();
+        classify(&mut s, &q, 0, "");
+        s.process_data(&q, 0);
+        let fl = F.get().unwrap();
+        assert!(s.has_string(fl.query_host, b"WORKGROUP"));
+        assert!(s.has_string(fl.query_type, b"NB"));
+        testutil::fuzz_seed(&q, |s, d| nbns_parser(s, d));
+    }
+}

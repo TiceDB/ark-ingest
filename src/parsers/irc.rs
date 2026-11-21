@@ -93,3 +93,32 @@ pub fn init(c: &mut ParserInit) {
     c.tcp("irc", "", 0, b"CAP REQ ", classify);
     let _ = F.set((nick, chan));
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parsers::util::testutil;
+    use crate::parsers::Parser;
+
+    #[test]
+    fn corpus() {
+        testutil::assert_pcap("irc", &["\"irc\":{"]);
+    }
+
+    #[test]
+    fn crafted_and_fuzz() {
+        let mut s = testutil::session();
+        let d = b"NICK bob\r\nUSER bob 0 * :Bob\r\nJOIN #rust\r\n";
+        classify(&mut s, d, 0, "");
+        assert!(s.has_protocol("irc"));
+        s.process_data(d, 0);
+        let (nick, chan) = *F.get().unwrap();
+        assert!(s.has_string(nick, b"bob"));
+        assert!(s.has_string(chan, b"#rust"));
+        testutil::fuzz_seed(d, |s, d| {
+            let mut p = Irc::default();
+            let _ = p.parse(s, d, 0);
+            let _ = p.parse(s, d, 0);
+        });
+    }
+}

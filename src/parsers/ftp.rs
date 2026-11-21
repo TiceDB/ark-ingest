@@ -189,3 +189,32 @@ pub fn init(c: &mut ParserInit) {
     c.tcp("ftp", "", 0, b"220-", classify);
     let _ = F.set(Fields { command, filename, response_code, banner });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parsers::util::testutil;
+    use crate::parsers::Parser;
+
+    #[test]
+    fn corpus() {
+        testutil::assert_pcap("ftp", &["\"ftp\":{"]);
+    }
+
+    #[test]
+    fn crafted_and_fuzz() {
+        let mut s = testutil::session();
+        classify(&mut s, b"220 Welcome FTP\r\n", 1, "");
+        assert!(s.has_protocol("ftp"));
+        s.process_data(b"220 Welcome FTP\r\n", 1);
+        s.process_data(b"USER Anon\r\nRETR a.txt\r\n", 0);
+        assert!(s.has_string(field::registry().user, b"anon"));
+        assert!(s.has_string(f().filename, b"a.txt"));
+        assert!(s.has_string(f().banner, b"Welcome FTP"));
+        testutil::fuzz_seed(b"USER x\r\n220-hi\r\n", |s, d| {
+            let mut p = Ftp { server_which: 1, ..Default::default() };
+            let _ = p.parse(s, d, 0);
+            let _ = p.parse(s, d, 1);
+        });
+    }
+}
