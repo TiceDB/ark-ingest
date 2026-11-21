@@ -51,3 +51,12 @@ or where Arkime behaviour looks like a bug that we currently *match*.
 * synchrophasor.c: the UDP parser unregisters on the first datagram that is shorter than 16 bytes or lacks the 0xAA sync.
 * opcua.c: SenderCertificate parsing needs the certs parser to register "tls_process_single_certificate" via
   `add_named_func` (until then `cert` fields from OPN messages are missing).
+* http.c: `magicMode` both/libmagic/libmagicnotext fall back to the built-in basic table (libmagic is not linked); `none` disables.
+* http.c: header names are truncated to 39 bytes (`char header[40]`) before lookup/tagging; a header line without a colon is
+  appended to the next header's name (http_parser only calls on_header_field again).
+* http.c: `g_base64_decode_inplace` does not NUL terminate, so a Basic credential without ':' keeps trailing base64 text.
+* http.c: Digest auth skips only 5 bytes of "digest" (`str += 5`); harmless because it then searches for "username".
+* http.c: the final-save EOF flush runs both http_parsers with `http->which` left at the last direction parsed, so an
+  EOF-terminated body's md5 may be attributed to the wrong side.
+* http.c: X-Forwarded-For parts are passed to `inet_aton` unstripped, so "a, b" drops `b` (leading space).
+* http2.c: HPACK is a Rust reimplementation of nghttp2's inflater (same error/stickiness semantics, header-by-header processing).

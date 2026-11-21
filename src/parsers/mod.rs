@@ -37,6 +37,10 @@ pub trait Parser: Send {
     fn free(&mut self, _s: &mut Session) {}
 }
 
+/// A parser asking (from inside its `parse`) to be replaced in its own slot (`arkime_parsers_replace`),
+/// or with `None` to be unregistered while still reporting consumed bytes.
+pub type ParserReplace = Option<(&'static str, Box<dyn Parser>)>;
+
 pub struct ParserSlot {
     pub name: &'static str,
     pub parser: Option<Box<dyn Parser>>,
@@ -73,6 +77,12 @@ impl Session {
         }
     }
 
+    /// Called from inside `Parser::parse`: once `parse` returns, the calling parser is freed and its slot is
+    /// taken by `new` (`arkime_parsers_replace`), or deactivated when `new` is None.
+    pub fn replace_current_parser(&mut self, new: ParserReplace) {
+        self.parser_replace = Some(new);
+    }
+
     /// Mutable access to a registered parser of a concrete type (for cross-parser hooks).
     pub fn parser_mut(&mut self, name: &str) -> Option<&mut Box<dyn Parser>> {
         self.parsers.iter_mut().find(|s| s.active && s.name == name).and_then(|s| s.parser.as_mut())
@@ -92,6 +102,28 @@ impl Session {
                 continue;
             };
             let rc = p.parse(self, data, which);
+            if let Some(r) = self.parser_replace.take() {
+                p.free(self);
+                match r {
+                    Some((name, np)) => {
+                        self.parsers[i].name = name;
+                        self.parsers[i].parser = Some(np);
+                    }
+                    None => self.parsers[i].active = false,
+                }
+                let consumed = match rc {
+                    ParserRc::Consumed(n) => n,
+                    _ => 0,
+                };
+                if consumed > 0 {
+                    self.consumed[which & 1] = self.consumed[which & 1].wrapping_add(consumed as u8);
+                }
+                if consumed >= len {
+                    break;
+                }
+                i += 1;
+                continue;
+            }
             let consumed = match rc {
                 ParserRc::Unregister => {
                     p.free(self);
@@ -434,6 +466,7 @@ pub fn classify_sctp(s: &mut Session, proto: u32, data: &[u8], which: usize) {
 }
 
 /// `ArkimeParserBuf_t`: per-direction reassembly buffer for framed protocols.
+#[derive(Clone)]
 pub struct ParserBuf {
     pub buf: [Vec<u8>; 2],
     pub skipping: [usize; 2],
@@ -567,6 +600,7 @@ macro_rules! register_parsers {
     };
 }
 
+
 register_parsers! {
     adb,
     bacnet,
@@ -579,6 +613,8 @@ register_parsers! {
     dnp3,
     enip,
     gtp,
+    http,
+    http2,
     isakmp,
     krb5,
     ldap,
@@ -601,11 +637,13 @@ register_parsers! {
     sip,
     smb,
     snmp,
+    socks,
     stun,
     synchrophasor,
     tcap,
     tds,
     tftp,
+    websocket,
 }
 
 /// Initialise every enabled parser (respecting `disableParsers`).

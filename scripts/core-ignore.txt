@@ -1,1 +1,1 @@
-bgp,cert,dns,email,ftp,http,irc,nbns,ntlm,quic,rdp,socks,ssdp,ssh,tls,websocket,protocol,tags,user
+bgp,cert,dns,email,ftp,irc,nbns,ntlm,quic,rdp,ssdp,ssh,tls,protocol,tags,user
