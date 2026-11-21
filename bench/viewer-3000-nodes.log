@@ -1,0 +1,25 @@
+21:15:54 populating 3000 nodes
+21:16:37   dstats: 500 nodes, 180000 docs
+21:17:27   dstats: 1000 nodes, 360000 docs
+21:18:02   dstats: 1500 nodes, 540000 docs
+21:18:33   dstats: 2000 nodes, 720000 docs
+21:19:01   dstats: 2500 nodes, 900000 docs
+21:19:31   dstats: 3000 nodes, 1080000 docs
+21:19:53 populated {'stats': 3000, 'dstats': 1080000, 'files': 72000, 'sessions3-*': 30000}
+21:20:04 stats (Capture Stats, length 200)               245 ms       248 KiB  recordsTotal=3000 filtered=3000 rows=200
+21:20:04 stats hide=old                                   46 ms        84 KiB  filtered=68
+21:20:05 stats length 5000 (all)                         321 ms      3714 KiB  rows=3000 with retention=0
+21:20:05 dstats one node 60s/24h                          50 ms         3 KiB  points=1440
+21:20:06 dstats Total 60s/24h                             32 ms         0 KiB  nonzero points={}
+21:20:06 dstats Total 600s/10d                            25 ms         0 KiB  sum={}
+21:20:11 Capture Graphs page (200 x dstats, 6 par.)     5663 ms
+21:20:32 dstats Total 60s/24h (window 100000)           6656 ms        12 KiB  nonzero points=1396 sum=100534046077
+21:20:48 dstats Total 600s/10d (window 100000)          6118 ms        13 KiB  sum=100389459353
+21:20:49   expected Total 60s/24h sum=350072657176 over 348452 docs
+21:20:49 esstats (ES Nodes)                               24 ms         1 KiB  es nodes=1
+21:20:49 parliament                                       54 ms       367 KiB  nodes=1000
+21:20:49 sessions 24h length 50                           50 ms        24 KiB  recordsFiltered=29870
+21:20:49 sessions 24h one node                            47 ms         5 KiB  recordsFiltered=10
+21:20:50 spiview node field 24h                           48 ms         4 KiB  node values=100
+21:20:50 sessions 24h node wildcard                       63 ms        24 KiB  recordsFiltered=998
+21:20:50 viewer log: 24 error lines ERROR - GET /api/dstats { } ResponseError: search_phase_execution_exception ERROR - GET /api/dstats {
