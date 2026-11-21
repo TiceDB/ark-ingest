@@ -1,0 +1,112 @@
+---
+# Extra rules for the ark-ingest parity goldens: every `when` upstream runs, match kinds, pseudo-field ops.
+version: 1
+rules:
+  - name: "after classify http www"
+    when: "afterClassify"
+    fields:
+      protocols: http
+      host.http,startsWith: www.
+    ops:
+      tags: "rule-ac-http-www"
+
+  - name: "middle save 10/8"
+    when: "beforeMiddleSave"
+    fields:
+      ip.dst: 10.0.0.0/8
+    ops:
+      tags: "rule-mid-10"
+
+  - name: "both save high udp"
+    when: "beforeBothSave"
+    fields:
+      protocols: udp
+      port.dst: 1000-65535
+    ops:
+      tags: "rule-both-udp-high"
+
+  - name: "fieldSet host contains example"
+    when: "fieldSet"
+    fields:
+      host.http,contains: example
+    ops:
+      tags: "rule-fs-example"
+      asset: "Rule-Asset"
+
+  - name: "fieldSet host endsWith"
+    when: "fieldSet"
+    fields:
+      host.http,endsWith: .test
+      protocols: http
+    ops:
+      tags: "rule-fs-dottest"
+
+  - name: "fieldSet statuscode"
+    when: "fieldSet"
+    fields:
+      http.statuscode:
+        - 404
+        - 500-599
+    ops:
+      tags: "rule-fs-status"
+
+  - name: "session setup dns"
+    when: "sessionSetup"
+    fields:
+      port.dst: 53
+    ops:
+      tags: "rule-ss-dns"
+
+  - name: "min packets ntp"
+    when: "sessionSetup"
+    bpf: "udp port 123"
+    ops:
+      _minPacketsBeforeSavingSPI: 3
+
+  - name: "max pcap 80"
+    when: "sessionSetup"
+    bpf: "tcp port 8080"
+    ops:
+      _maxPacketsToSave: 4
+
+  - name: "max packets 443"
+    when: "sessionSetup"
+    bpf: "tcp port 443"
+    ops:
+      _maxPackets: "<30"
+
+  - name: "close now smtp"
+    when: "sessionSetup"
+    bpf: "tcp dst port 25"
+    ops:
+      _closeNow: 1
+
+  - name: "v6 not tcp"
+    when: "beforeFinalSave"
+    fields:
+      ip.src: ipv6
+      "!protocols":
+        - tcp
+    ops:
+      tags: "rule-v6-not-tcp"
+
+  - name: "many uris"
+    when: "beforeFinalSave"
+    fields:
+      http.uri.cnt: 2-100
+    ops:
+      tags: "rule-many-uris"
+
+  - name: "dont save mdns"
+    when: "sessionSetup"
+    bpf: "udp port 5353"
+    ops:
+      _dontSaveSPI: 1
+
+  - name: "not port"
+    when: "beforeFinalSave"
+    fields:
+      protocols: tls
+      "!port.dst": 443
+    ops:
+      tags: "rule-tls-not-443"

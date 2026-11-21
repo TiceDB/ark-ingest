@@ -165,6 +165,8 @@ struct Snap {
     mprotocol: u8,
     u8s: [u8; 8],
     flags: u8,
+    wise_token: u64,
+    str_uw: Vec<(u32, Vec<u8>, String)>,
 }
 
 fn mproto_from(b: u8) -> MProto {
@@ -278,9 +280,16 @@ pub fn encode(s: &Session) -> Result<Vec<u8>, Unspillable> {
         want_tcpq,
         ext,
         parser_replace,
+        wise_token,
+        wise_outstanding,
+        str_uw,
     } = s;
     if ext.is_some() {
         return Err(Unspillable::Ext);
+    }
+    if *wise_outstanding > 0 {
+        // a WISE answer is in flight for this session
+        return Err(Unspillable::Busy);
     }
     if !pq_ops.is_empty() || parser_replace.is_some() {
         return Err(Unspillable::Busy);
@@ -361,6 +370,8 @@ pub fn encode(s: &Session) -> Result<Vec<u8>, Unspillable> {
         first_bytes: *first_bytes,
         first_bytes_len: *first_bytes_len,
         mprotocol: *mprotocol as u8,
+        wise_token: *wise_token,
+        str_uw: str_uw.iter().map(|(p, v, u)| (*p, v.clone(), u.to_string())).collect(),
         u8s: [*ip_protocol, *ip_tos, *tcp_flags, *min_saving, *out_of_order, *acked_unseen_segment, *syn_set, *close_validated],
         flags,
     };
@@ -441,6 +452,8 @@ pub fn decode(b: &[u8]) -> Option<Session> {
     s.v6 = f(5);
     s.pending_close = f(6);
     s.want_tcpq = f(7);
+    s.wise_token = snap.wise_token;
+    s.str_uw = snap.str_uw.into_iter().map(|(p, v, u)| (p, v, static_name(&u))).collect();
     Some(s)
 }
 

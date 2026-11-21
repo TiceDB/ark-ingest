@@ -105,6 +105,11 @@ pub fn init_globals(cfg: &Config) -> Result<(), String> {
     crate::python::install_hooks();
     let g = GeoDb::load(&cfg.geo_country, &cfg.geo_asn, cfg.rir_file.as_deref(), cfg.oui_file.as_deref())?;
     geo::install(g);
+    // plugins (WISE bootstraps its fields), extraOps/override/packet-drop tables, rules, then the remap table
+    crate::wise::init(cfg)?;
+    crate::ipconf::init(cfg, &cfg.extra_ops)?;
+    crate::rules::init(cfg)?;
+    crate::fieldops::load_remap(cfg);
     Ok(())
 }
 
@@ -168,7 +173,19 @@ struct Worker {
 
 const BATCH: usize = 256;
 
+
+/// Observer of decoded packets that may emit its own documents (flow export decoding, `src/flows`).
+pub trait PacketTap {
+    fn packet(&mut self, p: &Packet, sink: &mut dyn DocSink);
+    fn finish(&mut self, sink: &mut dyn DocSink);
+    /// Documents emitted and their JSON bytes.
+    fn docs(&self) -> (u64, u64);
+    fn summary(&self) -> String;
+}
+
 pub struct Engine {
+    /// Optional packet observer (None unless configured, e.g. `flowCollectorPorts`).
+    pub tap: Option<Box<dyn PacketTap>>,
     pub cfg: Arc<Config>,
     pub decoder: Decoder,
     pending: Vec<Packet>,
@@ -298,6 +315,7 @@ impl Engine {
             stuck_until: None,
             over_budget_admits: 0,
             blocked_ms: 0,
+            tap: None,
         };
         if n == 1 {
             let mut sh = Box::new(Shard::new(cfg));
@@ -482,6 +500,9 @@ impl Engine {
         self.decoder.batch(p, &mut self.pending);
         let pend = std::mem::take(&mut self.pending);
         for mut p in pend {
+            if let Some(t) = &mut self.tap {
+                t.packet(&p, sink);
+            }
             self.seq += 1;
             p.seq = self.seq;
             if let Some(w) = self.main_writer.as_mut() {
@@ -603,6 +624,9 @@ impl Engine {
                     let _ = j.join();
                 }
             }
+        }
+        if let Some(t) = &mut self.tap {
+            t.finish(sink);
         }
         self.run_tick();
     }
