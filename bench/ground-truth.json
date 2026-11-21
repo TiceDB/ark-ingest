@@ -1,0 +1,65 @@
+{
+  "scan.pcap": {
+    "sessions": 500000,
+    "network_packets": 500000,
+    "network_bytes": 27000000,
+    "protocols": {
+      "tcp": 500000
+    },
+    "rootId_docs": 0,
+    "pcap_packets": 500000,
+    "log_warnings": [
+      "main.c:301 parse_args(): WARNING - gethostname doesn't return a fully qualified name and getdomainname failed (benign)"
+    ],
+    "log_errors": [],
+    "status": "ok"
+  },
+  "scan5.pcap": {
+    "status": "FAILED: capture killed with SIGKILL (exit 137), apparently OOM, on 2 runs at the same point (~1,138,452 packets read, ~926,952 open sessions, ~11s in; available memory fell below 700 MB). No session docs were emitted, so there is no ground truth.",
+    "pcap_packets": 2500000,
+    "sessions": null,
+    "network_packets": null,
+    "network_bytes": null,
+    "protocols": null,
+    "rootId_docs": null,
+    "log_warnings": [
+      "main.c:301 parse_args(): WARNING - gethostname doesn't return a fully qualified name and getdomainname failed (benign)"
+    ],
+    "log_errors": []
+  },
+  "mixed.pcap": {
+    "sessions": 369164,
+    "network_packets": 1160884,
+    "network_bytes": 462244302,
+    "protocols": {
+      "tcp": 319164,
+      "dns": 50000,
+      "udp": 50000,
+      "http": 20000,
+      "tls": 10000
+    },
+    "rootId_docs": 178328,
+    "pcap_packets": 1160884,
+    "log_warnings": [
+      "main.c:301 parse_args(): WARNING - gethostname doesn't return a fully qualified name and getdomainname failed (benign)"
+    ],
+    "log_errors": [],
+    "status": "ok"
+  },
+  "bulk.pcap": {
+    "sessions": 48,
+    "network_packets": 456252,
+    "network_bytes": 653788384,
+    "protocols": {
+      "tcp": 48,
+      "http": 48
+    },
+    "rootId_docs": 48,
+    "pcap_packets": 456252,
+    "log_warnings": [
+      "main.c:301 parse_args(): WARNING - gethostname doesn't return a fully qualified name and getdomainname failed (benign)"
+    ],
+    "log_errors": [],
+    "status": "ok"
+  }
+}
