@@ -1,12 +1,5 @@
 # Minimal Postgres for the coordinator (test only: emptyDir storage, static password).
-apiVersion: v1
-kind: Secret
-metadata:
-  name: ark-pg
-type: Opaque
-stringData:
-  pgUrl: postgres://arkingest:arkingest@ark-pg:5432/arkingest
----
+# up.sh creates the Secret "ark-pg" (key pgUrl) with the FQDN DSN - KEDA resolves it from its own namespace.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
