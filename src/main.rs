@@ -7,6 +7,30 @@ use ark_ingest::db::{DocCtx, IdMode};
 use ark_ingest::engine::{Engine, TestsSink};
 use ark_ingest::esout::{self, DryrunSink, EsClient, EsDocSink, EsOptions, FilesTable, InplaceWriter, InputFile, LiveCounters, StatsThread};
 use ark_ingest::field;
+use ark_ingest::mem;
+
+#[global_allocator]
+static ALLOC: mem::Tracking = mem::Tracking;
+
+/// `--mem-report`: one line with heap/RSS numbers and bytes per open session at end of input.
+fn mem_report(e: &Engine) {
+    let (s, f) = (e.mem_start, e.mem_eof);
+    let n = f.sessions.max(1) as f64;
+    let tags: Vec<String> = mem::TAG_NAMES.iter().zip(mem::heap_by_tag()).map(|(n, v)| format!("{n}={v}")).collect();
+    println!(
+        "mem: sessions_at_eof={} heap_start={} heap_eof={} heap_peak={} rss_start={} rss_eof={} rss_peak={} heap_per_session={:.1} rss_per_session={:.1} tags={{{}}}",
+        f.sessions,
+        s.heap,
+        f.heap,
+        mem::heap_peak(),
+        s.rss,
+        f.rss,
+        mem::rss_peak(),
+        (f.heap - s.heap) as f64 / n,
+        (f.rss as f64 - s.rss as f64) / n,
+        tags.join(",")
+    );
+}
 
 fn usage() -> ! {
     eprintln!(
@@ -31,12 +55,14 @@ fn die(msg: impl std::fmt::Display) -> ! {
 }
 
 fn main() {
+    mem::mark_enabled();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut cfg_path = None;
     let mut node = "test".to_string();
     let mut files = Vec::new();
     let mut mode = Mode::Es;
     let mut stats_json: Option<String> = None;
+    let mut mem_rep = false;
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
@@ -51,6 +77,7 @@ fn main() {
             "-n" | "--node" => node = val(),
             "-r" | "--pcapfile" => files.push(val()),
             "--stats-json" => stats_json = Some(val()),
+            "--mem-report" => mem_rep = true,
             // accepted for command-line compatibility with capture
             "--flush" | "--insecure" | "-q" | "--quiet" => {}
             "-h" | "--help" => usage(),
@@ -69,13 +96,13 @@ fn main() {
     let cfg = Config::from_text(&text, &node).unwrap_or_else(|e| die(e));
 
     if mode == Mode::Tests {
-        run_tests(cfg, &files);
+        run_tests(cfg, &files, mem_rep);
         return;
     }
-    exit(run_output(cfg, &files, mode, stats_json.as_deref()));
+    exit(run_output(cfg, &files, mode, stats_json.as_deref(), mem_rep));
 }
 
-fn run_tests(cfg: Config, files: &[String]) {
+fn run_tests(cfg: Config, files: &[String], mem_rep: bool) {
     let mut engine = Engine::new(cfg).unwrap_or_else(|e| die(e));
     // Documents go to stderr in Arkime's --tests format; diagnostics are buffered to stdout.
     let stderr = std::io::BufWriter::with_capacity(1 << 20, std::io::stderr());
@@ -87,6 +114,9 @@ fn run_tests(cfg: Config, files: &[String]) {
     }
     engine.finish(&mut sink);
     sink.finish();
+    if mem_rep {
+        mem_report(&engine);
+    }
 }
 
 const RC_NAMES: [&str; 11] = [
@@ -104,7 +134,7 @@ const RC_NAMES: [&str; 11] = [
 ];
 
 /// ES and dry-run modes. Returns the process exit code.
-fn run_output(cfg: Config, files: &[String], mode: Mode, stats_json: Option<&str>) -> i32 {
+fn run_output(cfg: Config, files: &[String], mode: Mode, stats_json: Option<&str>, mem_rep: bool) -> i32 {
     let t0 = std::time::Instant::now();
     let id_mode = match cfg.raw.str("idMode", Some("deterministic")).unwrap_or_default().as_str() {
         "deterministic" => IdMode::Deterministic,
@@ -206,6 +236,9 @@ fn run_output(cfg: Config, files: &[String], mode: Mode, stats_json: Option<&str
         None => engine.finish(&mut dry_sink),
     }
     publish_counters(&live, &engine, true);
+    if mem_rep {
+        mem_report(&engine);
+    }
 
     // ---- drain: every doc acknowledged (or dead-lettered) before the final stats/refresh
     let sink_stats = if let Some(c) = &es {

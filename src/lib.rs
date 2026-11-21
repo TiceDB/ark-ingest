@@ -4,6 +4,7 @@ pub mod config;
 pub mod field;
 pub mod geo;
 pub mod json;
+pub mod mem;
 pub mod reader;
 pub mod corefields;
 pub mod db;

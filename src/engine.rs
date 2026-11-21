@@ -120,6 +120,23 @@ pub struct Engine {
     pub totals: StreamTotals,
     /// Called every few thousand packets and at the end of each file (stats publishing).
     pub tick: Option<Box<dyn FnMut(&Engine)>>,
+    /// Memory snapshot after init and at end of input (before the final flush).
+    pub mem_start: MemSnap,
+    pub mem_eof: MemSnap,
+}
+
+/// Heap/RSS/open sessions at one point in time.
+#[derive(Default, Debug, Clone, Copy)]
+pub struct MemSnap {
+    pub heap: i64,
+    pub rss: u64,
+    pub sessions: usize,
+}
+
+impl MemSnap {
+    pub fn take(sessions: usize) -> MemSnap {
+        MemSnap { heap: crate::mem::heap(), rss: crate::mem::rss(), sessions }
+    }
 }
 
 impl Engine {
@@ -133,6 +150,8 @@ impl Engine {
             pending: Vec::new(),
             totals: StreamTotals::default(),
             tick: None,
+            mem_start: MemSnap::take(0),
+            mem_eof: MemSnap::default(),
         })
     }
 
@@ -199,6 +218,7 @@ impl Engine {
 
     /// End of stream: save all sessions.
     pub fn finish(&mut self, sink: &mut dyn DocSink) {
+        self.mem_eof = MemSnap::take(self.shard.session_count());
         self.shard.flush();
         self.drain(sink);
         self.run_tick();
