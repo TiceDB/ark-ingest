@@ -603,11 +603,11 @@ impl HttpCallbacks for Cb<'_> {
         let w = h.which;
         if h.in_body & (1 << w) != 0 {
             let d = std::mem::take(&mut h.md5[w]).finalize();
-            self.s.add_str(f.md5, &hex(&d));
+            self.s.add_string_uw(f.md5, hex(&d).as_bytes(), h.magic[w]);
             if let Some(sh) = h.sha256[w].as_mut() {
                 // g_checksum_get_string closes the checksum; it is reset at the next message begin
                 let d = sh.clone().finalize();
-                self.s.add_str(f.sha256, &hex(&d));
+                self.s.add_string_uw(f.sha256, hex(&d).as_bytes(), h.magic[w]);
             }
         }
     }
