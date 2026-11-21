@@ -264,3 +264,57 @@ Parity tooling: `oracle/rules/gen.sh golden|ours` (upstream `--tests` with `orac
 `oracle/wise/gen.sh golden|golden-base|ours` (upstream needs ES mode: capture `--tests` implies dryRun, which
 disables wise.so), `oracle/delta.py` (compares the *feature delta* per session, independent of base differences),
 `oracle/wise/robustness-test.sh` (outage + slow/flaky server).
+
+## Lease worker (`src/worker/`, `ark-ingest worker`; PLAN §4.3, §4.6.4, §4.8, §4.10)
+
+```
+ main thread: lease loop ── POST /v1/lease (capacity = --streams - active) ──▶ coordinator
+      │ one thread per lease                         ▲ heartbeat every min(10 s, ttl/6) {gen[, checkpoint_ref]}
+      ▼                                              │ 409 => fenced: stop writing, drop the lease
+ stream::run_lease: restore checkpoint ─▶ for each overlap group: Merge (k-way by ts) ─▶ Engine ─▶ WSink ─▶ es-sink
+                                          periodic progress checkpoint (checkpointEvery s / checkpointEveryBytes)
+                    end of batch: hold (batch checkpoint, state waiting) | finalize (close all, finalized)
+                    wait until every doc is acked ─▶ POST complete {files[accounting, blake3_full, file num], checkpoint_ref}
+```
+
+* **Modules**: `coord.rs` (lease API client, retries transport/5xx, 409 = stale), `input.rs` (readers that hash
+  the raw bytes for `blake3_full`, k-way merge by (timestamp, input order) with exact-duplicate detection
+  across inputs = `duplicate_overlap`), `ckptfile.rs` (checkpoint files), `stream.rs` (one lease),
+  `metrics.rs` (`/metrics`, `arkworker_*`), `mod.rs` (CLI, lease loop, SIGTERM).
+* **Per lease** a fresh `Engine` with the lease's node (`[<node>]` section: `prefix=<es_prefix>`,
+  `autoGenerateId=false`, grouped index mode when the lease names a group), `idMode=deterministic`, bulk
+  `create` (`index` for re-parse leases), its own `EsClient` (stats/dstats thread per node). Global state
+  (fields, parsers, geo, WISE, rules, Python, memory budget) is initialised once per process.
+* **File numbers** are allocated before a file is read: the lease's `arkime_file_num`, else a new
+  `fn-<node>` sequence number recorded at once with `POST /v1/lease/{stream}/filenum` (first one wins),
+  so a replay after a crash reuses it; the files doc is created with `_create` (kept on replay) at the
+  file's first packet and updated at its end.
+* **Checkpoint contents** (`EngineState` + `WState` + session parts): dispatcher sequence/clock, totals,
+  decoder fragment table and counters, per input file provenance, every shard's scalars (counters,
+  clock) and open sessions (`spill::encode` bodies + slot bookkeeping: idle/closing/long-open queue
+  positions, timer entries), the files table, draft ids, max packet time, and — for progress checkpoints —
+  per leased file the records consumed / done + its `complete` result, the partially read group's
+  accounting start and merge dedup state. Shards export on their own threads (`Msg::Call`) into
+  `<ref>.p<k>` parts; restore routes each session by its fingerprint, so the shard count may change
+  (queue order is kept per old shard; `maxStreams` is per shard, so changing the shard count with
+  `maxStreams` binding changes output regardless of checkpoints). Outstanding WISE answers are waited for
+  before an export; sessions that cannot be serialised (Python state) are saved at the checkpoint.
+* **Resume**: a progress checkpoint is used only when its files are whole overlap groups at the head of the
+  new lease (else its `base_ref`, the batch checkpoint the interrupted lease started from). Done files
+  are reported from the stored results without reading; the partial group re-reads its inputs from the
+  start, skipping the recorded number of records (works for gz/zst/pcapng; the hash covers the whole file).
+* **Accounting** per file (per group for overlap groups) from counter snapshots taken at barriers
+  (`Engine::sync`): `packets_read = packets_in_sessions + Σ discards` holds by construction
+  (fragments held for reassembly across a file boundary are `ip_fragments_held`, ±).
+* **Late files** (`late` in the lease): `lateFilePolicy=separate` runs the group on a mini-stream engine
+  with tag `late-data`, closed at the end of the group; `reparse-window` hands the files back (`queued`)
+  and asks `POST /v1/reparse` for their window after the complete. **Re-parse leases** delete the node's
+  documents overlapping the job window (`_delete_by_query`) before the first batch and write with `index`.
+* **File boundary**: `fileBoundaryPolicy=hold` (default) keeps sessions open in the checkpoint; `midsave`
+  mid-saves every open session at the end of each batch. `drafts=true`: at the end of each batch every
+  session whose first packet is `draftAfter` seconds (packet time) before the stream clock gets a draft
+  document (tag `ingest-draft`, `index` op, `_id` of its next save); the final save overwrites it, or
+  deletes it after the final doc is acked when the index changed. Draft ids are kept in the checkpoint.
+* **SIGTERM / budget**: input stops at the next 4096-packet tick, a progress checkpoint is written, docs
+  are acked and the lease is released (`shutdown` / `budget_exhausted`, the latter once per stream and
+  process, when the engine had to admit input over budget because nothing was spillable).

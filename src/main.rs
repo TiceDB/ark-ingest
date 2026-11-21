@@ -48,7 +48,7 @@ fn mem_report(e: &Engine) {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: ark-ingest [--tests | --dryrun] [--flows netflow|ipfix|sflow|nfcapd|auto] -c <arkime.ini> [-n <node>] [--stats-json <path>] [-o key=value ...] -r <file> [-r <file> ...]\n\
+        "usage: ark-ingest worker ... (lease-driven worker, `ark-ingest worker --help`)\n       ark-ingest [--tests | --dryrun] [--flows netflow|ipfix|sflow|nfcapd|auto] -c <arkime.ini> [-n <node>] [--stats-json <path>] [-o key=value ...] -r <file> [-r <file> ...]\n\
          \n  default mode writes to Elasticsearch (config `elasticsearch`, `prefix`);\n\
          \x20 --tests   Arkime --tests JSON on stderr\n\
          \x20 --dryrun  build every document exactly like ES mode, send nothing\n\
@@ -74,6 +74,9 @@ fn die(msg: impl std::fmt::Display) -> ! {
 fn main() {
     mem::mark_enabled();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(|s| s.as_str()) == Some("worker") {
+        exit(ark_ingest::worker::main(&args[1..]));
+    }
     let mut cfg_path = None;
     let mut node = "test".to_string();
     let mut files = Vec::new();

@@ -1,0 +1,601 @@
+#!/usr/bin/env python3
+"""Worker integration tests (PLAN §5 Phase 6 DoD) against the local Postgres + ES with a real
+coordinator and `ark-ingest worker` processes.
+
+  wtest.py [--keep] [--only split,chaos,...] [--kills N]
+
+Every test uses its own Postgres schema (wk_<name>) and its own ES prefix (initialised with db.pl,
+deleted by exact index name afterwards unless --keep). Data and logs: /var/tmp/ark-wtest/.
+"""
+import argparse, glob, hashlib, json, os, random, shutil, signal, socket, subprocess, sys, time
+import requests
+
+REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+BIN = os.environ.get('ARK_INGEST', f'{REPO}/target/release/ark-ingest')
+COORD = os.environ.get('ARK_COORDINATOR', f'{REPO}/crates/coordinator/target/release/ark-coordinator')
+ES = os.environ.get('ES_URL', 'http://localhost:9200')
+PG = os.environ.get('PG_URL', 'postgres://arkingest:arkingest@localhost/arkingest')
+ARKIME = os.environ.get('ARKIME_DIR', '/home/ubuntu/arkime')
+WORK = os.environ.get('WTEST_DIR', '/var/tmp/ark-wtest')
+DATA = f'{WORK}/data'
+MK = f'{REPO}/tests/worker/mkdata.py'
+KEEP = False
+RESULTS = {}
+
+
+def log(*a):
+    print(time.strftime('%H:%M:%S'), *a, flush=True)
+
+
+def free_port():
+    s = socket.socket()
+    s.bind(('127.0.0.1', 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+
+def sh(*cmd, **kw):
+    return subprocess.run(cmd, check=True, **kw)
+
+
+# ----------------------------------------------------------------------------------- ES
+
+def es_prefix_init(prefix):
+    """db.pl init for <prefix>_ (wipes that prefix only)."""
+    es_prefix_delete(prefix)
+    subprocess.run(f'cd {ARKIME}/db && echo INIT | perl db.pl --prefix {prefix} {ES} init', shell=True, check=True,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def es_prefix_delete(prefix):
+    assert prefix.isalnum() and prefix.islower()
+    r = requests.get(f'{ES}/_cat/indices/{prefix}_*?h=index&expand_wildcards=all')
+    for idx in r.text.split():
+        if idx.startswith(prefix + '_'):
+            requests.delete(f'{ES}/{idx}')
+    r = requests.get(f'{ES}/_cat/templates/{prefix}_*?h=name')
+    for t in r.text.split():
+        if t.startswith(prefix + '_'):
+            if requests.delete(f'{ES}/_index_template/{t}').status_code != 200:
+                requests.delete(f'{ES}/_template/{t}')
+
+
+def es_docs(prefix, node=None):
+    """All session docs: {_id: _source}."""
+    requests.post(f'{ES}/{prefix}_sessions3-*/_refresh')
+    q = {'query': {'term': {'node': node}}} if node else {'query': {'match_all': {}}}
+    q['size'] = 5000
+    q['sort'] = ['_doc']
+    r = requests.post(f'{ES}/{prefix}_sessions3-*/_search?scroll=2m', json=q).json()
+    out = {}
+    while True:
+        hits = r.get('hits', {}).get('hits', [])
+        if not hits:
+            break
+        for h in hits:
+            assert h['_id'] not in out, f"duplicate _id {h['_id']} in two indices"
+            out[h['_id']] = h['_source']
+        r = requests.post(f'{ES}/_search/scroll', json={'scroll': '2m', 'scroll_id': r['_scroll_id']}).json()
+    return out
+
+
+def es_files(prefix):
+    requests.post(f'{ES}/{prefix}_files/_refresh')
+    r = requests.post(f'{ES}/{prefix}_files/_search', json={'size': 10000}).json()
+    return {(h['_source']['node'], h['_source']['num']): h['_source'] for h in r.get('hits', {}).get('hits', [])}
+
+
+def norm_full(docs, files):
+    """_id -> canonical _source: @timestamp blanked, fileId numbers replaced by file basenames."""
+    out = {}
+    for i, s in docs.items():
+        s = dict(s)
+        s.pop('@timestamp', None)
+        s['fileId'] = [os.path.basename(files.get((s.get('node'), n), {}).get('name', f'?{n}')) for n in s.get('fileId', [])]
+        out[i] = json.dumps(s, sort_keys=True)
+    return out
+
+
+def norm_content(docs, drop=('fileId', 'packetPos', 'node', 'rootId')):
+    """Multiset of session contents, independent of ids, file numbers and positions."""
+    out = []
+    for s in docs.values():
+        s = dict(s)
+        s.pop('@timestamp', None)
+        for k in drop:
+            s.pop(k, None)
+        out.append(json.dumps(s, sort_keys=True))
+    return sorted(out)
+
+
+def diff_multisets(a, b, n=2):
+    from collections import Counter
+    ca, cb = Counter(a), Counter(b)
+    oa = list((ca - cb).elements())
+    ob = list((cb - ca).elements())
+    for x in oa[:n]:
+        log('  only in A:', x[:700])
+    for x in ob[:n]:
+        log('  only in B:', x[:700])
+    return len(oa), len(ob)
+
+
+# ----------------------------------------------------------------------------------- env
+
+class Env:
+    """A coordinator (own Postgres schema, own ES prefix) plus workers."""
+
+    def __init__(self, name, prefix, ttl=4, maxwait=None, init_es=True, extra_cfg='', coord_extra=None):
+        self.name, self.prefix = name, prefix
+        self.dir = f'{WORK}/{name}'
+        shutil.rmtree(self.dir, ignore_errors=True)
+        for d in ('ckpt', 'spill', 'logs', 'dead', 'in'):
+            os.makedirs(f'{self.dir}/{d}', exist_ok=True)
+        self.schema = f'wk_{name}'
+        subprocess.run(['psql', PG, '-qc', f'DROP SCHEMA IF EXISTS "{self.schema}" CASCADE'], check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if init_es:
+            es_prefix_init(prefix)
+        self.port = free_port()
+        self.url = f'http://127.0.0.1:{self.port}'
+        mw = maxwait or {'defaultSeconds': 3600, 'minSeconds': 900}
+        cfg = {
+            'listen': f'127.0.0.1:{self.port}',
+            'database': {'url': PG, 'schema': self.schema, 'maxConnections': 16},
+            'leases': {'ttlSeconds': ttl},
+            'scanner': {'enabled': False},
+            'maxWait': dict({'checkIntervalSeconds': 1}, **mw),
+            'elasticsearch': {'url': ES, 'prefix': prefix + '_'},
+            'jobs': {'pollSeconds': 1},
+        }
+        cfg.update(coord_extra or {})
+        with open(f'{self.dir}/coordinator.yaml', 'w') as f:
+            json.dump(cfg, f)
+        base = open(f'{REPO}/oracle/compare.ini').read()
+        with open(f'{self.dir}/worker.ini', 'w') as f:
+            f.write(base)
+            f.write(f'\n[default]\nelasticsearch={ES}\nprefix={prefix}\nenablePacketLen=false\n'
+                    f'deadLetterDir={self.dir}/dead\nstatsInterval=5\n{extra_cfg}\n')
+        self.coord = None
+        self.workers = {}
+        self.start_coordinator()
+
+    def start_coordinator(self):
+        logf = open(f'{self.dir}/logs/coordinator.log', 'a')
+        self.coord = subprocess.Popen([COORD, '--config', f'{self.dir}/coordinator.yaml', 'serve'], stdout=logf, stderr=logf)
+        for _ in range(100):
+            try:
+                if requests.get(f'{self.url}/healthz', timeout=1).ok:
+                    return
+            except requests.RequestException:
+                pass
+            time.sleep(0.1)
+        raise RuntimeError('coordinator did not start')
+
+    def submit(self, iface, path, final=False, sequence=None):
+        b = {'interface': iface, 'path': os.path.abspath(path)}
+        if final:
+            b['final'] = True
+        if sequence is not None:
+            b['sequence'] = sequence
+        r = requests.post(f'{self.url}/v1/files', json=b)
+        assert r.status_code in (200, 201), r.text
+        return r.json()
+
+    def start_worker(self, wid, *opts, streams=1):
+        logf = open(f'{self.dir}/logs/{wid}.log', 'a')
+        cmd = [BIN, 'worker', '-c', f'{self.dir}/worker.ini', '--coordinator', self.url, '--worker-id', wid,
+               '--class', 'standard', '--checkpoint-dir', f'{self.dir}/ckpt', '--spill-dir', f'{self.dir}/spill/{wid}',
+               '--streams', str(streams), '--no-metrics', *opts]
+        p = subprocess.Popen(cmd, stdout=logf, stderr=logf)
+        self.workers[wid] = p
+        return p
+
+    def kill(self, wid, sig=signal.SIGKILL):
+        p = self.workers.get(wid)
+        if p and p.poll() is None:
+            p.send_signal(sig)
+            p.wait()
+
+    def files(self, iface=None):
+        q = f'?interface={iface}&limit=10000' if iface else '?limit=10000'
+        return requests.get(f'{self.url}/v1/files{q}').json()['files']
+
+    def interface(self, iface):
+        return requests.get(f'{self.url}/v1/interfaces/{iface}').json()
+
+    def idle(self, ifaces):
+        """Every file terminal and every stream finalized, no lease held."""
+        for f in self.files():
+            if f['status'] in ('registered', 'queued', 'processing'):
+                return False
+        for i in ifaces:
+            s = self.interface(i).get('stream', {})
+            if s.get('lease_owner') or s.get('state') != 'finalized' or s.get('finalize_requested'):
+                return False
+        return True
+
+    def wait_idle(self, ifaces, timeout=600, while_fn=None):
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            if self.idle(ifaces):
+                return True
+            if while_fn:
+                while_fn()
+            time.sleep(0.5)
+        raise RuntimeError(f'{self.name}: not idle after {timeout}s: ' + json.dumps(
+            [(f['id'], f['status']) for f in self.files() if f['status'] not in ('done', 'skipped_duplicate')])[:2000])
+
+    def stop(self):
+        for w in list(self.workers):
+            self.kill(w, signal.SIGTERM)
+        if self.coord:
+            self.coord.terminate()
+            self.coord.wait()
+
+    def deadletters(self):
+        n = 0
+        for p in glob.glob(f'{self.dir}/dead/*'):
+            n += sum(1 for _ in open(p))
+        return n
+
+    def cleanup(self):
+        self.stop()
+        if not KEEP:
+            es_prefix_delete(self.prefix)
+            subprocess.run(['psql', PG, '-qc', f'DROP SCHEMA IF EXISTS "{self.schema}" CASCADE'],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def ledger_ok(env, allowed=('done', 'skipped_duplicate')):
+    bad = [(f['id'], f['status'], f.get('error')) for f in env.files() if f['status'] not in allowed]
+    return bad
+
+
+def run_single(env, iface, paths, final=True, worker_opts=(), timeout=600):
+    """Submit files in order (last one final), run one worker until idle."""
+    for i, p in enumerate(paths):
+        env.submit(iface, p, final=final and i == len(paths) - 1)
+    w = env.start_worker(f'w-{iface}', *worker_opts)
+    env.wait_idle([iface], timeout=timeout)
+    env.kill(f'w-{iface}', signal.SIGTERM)
+    return w
+
+
+def data(name, *mk):
+    path = f'{DATA}/{name}'
+    if not os.path.exists(path):
+        sh(sys.executable, MK, *mk)
+    return path
+
+
+def check(name, ok, msg=''):
+    RESULTS[name] = (ok, msg)
+    log(('PASS' if ok else 'FAIL'), name, msg)
+    return ok
+
+
+# ----------------------------------------------------------------------------------- tests
+
+def inputs():
+    os.makedirs(DATA, exist_ok=True)
+    mash = data('mash.pcap', 'mash', f'{DATA}/mash.pcap')
+    mixed = data('mixed20.pcap', 'slice', '/home/ubuntu/bench-data/mixed.pcap', f'{DATA}/mixed20.pcap', '20')
+    return mash, mixed
+
+
+def test_split():
+    """a. split invariance: 2..10 hourly-style files of one interface == one unsplit file."""
+    mash, mixed = inputs()
+    env = Env('split', 'wksplit')
+    try:
+        ok = True
+        for src, tag in ((mash, 'mash'), (mixed, 'mixed')):
+            run_single(env, f'{tag}-whole', [src])
+            want = norm_content(es_docs('wksplit', f'if-{tag}-whole'))
+            for n in (2, 3, 5, 10):
+                d = f'{env.dir}/in/{tag}{n}'
+                os.makedirs(d, exist_ok=True)
+                sh(sys.executable, MK, 'split', src, f'{d}/part', str(n))
+                parts = sorted(glob.glob(f'{d}/part*.pcap'))
+                # one file per lease: every boundary goes through a checkpoint and a new lease
+                run_single(env, f'{tag}-split{n}', parts, worker_opts=('--max-files', '1'))
+                got = norm_content(es_docs('wksplit', f'if-{tag}-split{n}'))
+                a, b = diff_multisets(want, got)
+                ok &= check(f'split/{tag}/{n}', a == 0 and b == 0 and len(want) > 0, f'{len(want)} sessions, only-whole={a} only-split={b}')
+        bad = ledger_ok(env)
+        ok &= check('split/ledger', not bad and env.deadletters() == 0, f'bad={bad} dead={env.deadletters()}')
+        return ok
+    finally:
+        env.cleanup()
+
+
+def chaos_files(env, mash, mixed):
+    d = f'{DATA}/chaos'
+    if not os.path.exists(f'{d}/m03.pcap'):
+        os.makedirs(d, exist_ok=True)
+        sh(sys.executable, MK, 'split', mixed, f'{d}/m', '4')
+        sh(sys.executable, MK, 'split', mash, f'{d}/c', '3')
+    return sorted(glob.glob(f'{d}/m*.pcap')), sorted(glob.glob(f'{d}/c*.pcap'))
+
+
+def test_chaos(kills=24):
+    """b. kill -9 the worker at random points; final ES state == clean run; no dead letters; ledger done."""
+    mash, mixed = inputs()
+    clean = Env('chaosclean', 'wkclean')
+    env = Env('chaos', 'wkchaos', ttl=3)
+    try:
+        mfiles, cfiles = chaos_files(env, mash, mixed)
+        streams = [('cm', mfiles), ('cc', cfiles)]
+        for iface, files in streams:
+            for i, p in enumerate(files):
+                clean.submit(iface, p, final=i == len(files) - 1)
+        clean.start_worker('clean', '--max-files', '1', streams=2)
+        clean.wait_idle([s for s, _ in streams])
+        want = norm_full(es_docs('wkclean'), es_files('wkclean'))
+        log(f'chaos: clean run has {len(want)} docs')
+
+        for iface, files in streams:
+            for i, p in enumerate(files):
+                env.submit(iface, p, final=i == len(files) - 1)
+        rnd = random.Random(42)
+        n = 0
+        opts = ('--max-files', '1', '-o', 'checkpointEvery=0.7')
+        logp = f'{env.dir}/logs/chaos.log'
+        phases = {'checkpoint': 0, 'complete': 0, 'random': 0}
+        while not env.idle([s for s, _ in streams]):
+            env.start_worker('chaos', *opts, streams=2)
+            if n >= kills:
+                env.wait_idle([s for s, _ in streams], timeout=900)
+                break
+            # kill either at a random time or right when a phase starts
+            mode = rnd.choice(['random', 'random', 'checkpoint', 'complete'])
+            t0 = time.time()
+            size0 = os.path.getsize(logp)
+            killed = False
+            while time.time() - t0 < 20 and env.workers['chaos'].poll() is None:
+                if mode == 'random' and time.time() - t0 > rnd.uniform(0.3, 4.0):
+                    killed = True
+                elif mode != 'random':
+                    with open(logp) as f:
+                        f.seek(size0)
+                        txt = f.read()
+                    key = 'checkpoint ' if mode == 'checkpoint' else 'lease completed'
+                    if key in txt or ('INFO - ' in txt and mode == 'complete' and 'batch complete' in txt):
+                        time.sleep(rnd.uniform(0, 0.05))
+                        killed = True
+                if killed:
+                    env.kill('chaos')
+                    n += 1
+                    phases[mode] += 1
+                    break
+                time.sleep(0.02)
+            if not killed:
+                env.kill('chaos')
+                n += 1
+                phases['random'] += 1
+            time.sleep(rnd.uniform(0, 1.0))
+        env.wait_idle([s for s, _ in streams], timeout=900)
+        got = norm_full(es_docs('wkchaos'), es_files('wkchaos'))
+        same_ids = set(want) == set(got)
+        diff_src = [i for i in want if i in got and want[i] != got[i]]
+        for i in diff_src[:2]:
+            log('  want', want[i][:600])
+            log('  got ', got[i][:600])
+        bad = ledger_ok(env, allowed=('done',))
+        ok = check('chaos/state', same_ids and not diff_src,
+                   f'kills={n} {phases} docs want={len(want)} got={len(got)} missing={len(set(want) - set(got))} extra={len(set(got) - set(want))} differing={len(diff_src)}')
+        ok &= check('chaos/ledger', not bad and env.deadletters() == 0 and clean.deadletters() == 0, f'bad={bad} dead={env.deadletters()}')
+        return ok
+    finally:
+        env.cleanup()
+        clean.cleanup()
+
+
+def test_dups():
+    """c. re-submitting every file (same path and a copied path) -> skipped_duplicate, zero new docs."""
+    mash, mixed = inputs()
+    env = Env('dups', 'wkdups')
+    try:
+        d = f'{env.dir}/in'
+        sh(sys.executable, MK, 'split', mash, f'{d}/p', '3')
+        parts = sorted(glob.glob(f'{d}/p*.pcap'))
+        run_single(env, 'dup', parts)
+        before = es_docs('wkdups')
+        res = []
+        for p in parts:
+            res.append(env.submit('dup', p))
+            cp = p.replace('.pcap', '-copy.pcap')
+            shutil.copy(p, cp)
+            res.append(env.submit('dup', cp))
+            res.append(env.submit('dup2', cp))  # same content, other interface (dupScope=global)
+        w = env.start_worker('w-dup2')
+        time.sleep(3)
+        env.wait_idle(['dup'], timeout=120)
+        after = es_docs('wkdups')
+        sts = sorted(set(r['status'] for r in res))
+        ok = check('dups', len(after) == len(before) and set(after) == set(before) and all(s in ('skipped_duplicate', 'done') for s in sts),
+                   f'docs before={len(before)} after={len(after)} statuses={sts}')
+        return ok
+    finally:
+        env.cleanup()
+
+
+def test_overlap():
+    """d. two producers covering the same time range, interleaved -> equals the merged original;
+    plus exact duplicates across producers are dropped (duplicate_overlap)."""
+    mash, mixed = inputs()
+    env = Env('overlap', 'wkover', coord_extra={'registration': {'dupScope': 'interface'}})
+    try:
+        ok = True
+        for src, tag in ((mash, 'mash'), (mixed, 'mixed')):
+            run_single(env, f'{tag}-orig', [src])
+            want = norm_content(es_docs('wkover', f'if-{tag}-orig'))
+            a, b = f'{env.dir}/in/{tag}-a.pcap', f'{env.dir}/in/{tag}-b.pcap'
+            sh(sys.executable, MK, 'interleave', src, a, b)
+            env.submit(f'{tag}-ovl', a)
+            env.submit(f'{tag}-ovl', b, final=True)
+            env.start_worker(f'w-{tag}-ovl')
+            env.wait_idle([f'{tag}-ovl'])
+            got = norm_content(es_docs('wkover', f'if-{tag}-ovl'))
+            x, y = diff_multisets(want, got)
+            ok &= check(f'overlap/{tag}', x == 0 and y == 0, f'{len(want)} sessions, only-orig={x} only-merged={y}')
+            # exact duplicates: B = every other record of A
+            a2, b2 = f'{env.dir}/in/{tag}-full.pcap', f'{env.dir}/in/{tag}-half.pcap'
+            sh(sys.executable, MK, 'dupe', src, a2, b2)
+            env.submit(f'{tag}-dupe', a2)
+            env.submit(f'{tag}-dupe', b2, final=True)
+            env.start_worker(f'w-{tag}-dupe')
+            env.wait_idle([f'{tag}-dupe'])
+            got2 = norm_content(es_docs('wkover', f'if-{tag}-dupe'))
+            x, y = diff_multisets(want, got2)
+            dups = sum((f.get('accounting') or {}).get('duplicate_overlap', 0) for f in env.files(f'{tag}-dupe'))
+            ok &= check(f'overlap/{tag}-duplicates', x == 0 and y == 0 and dups > 0, f'only-orig={x} only-merged={y} duplicate_overlap={dups}')
+        bad = ledger_ok(env)
+        ok &= check('overlap/ledger', not bad, f'bad={bad}')
+        return ok
+    finally:
+        env.cleanup()
+
+
+def test_finalize():
+    """e. max-wait finalization (no final file) and final:true manifests."""
+    mash, mixed = inputs()
+    env = Env('final', 'wkfinal', maxwait={'defaultSeconds': 4, 'minSeconds': 1, 'maxSeconds': 10})
+    try:
+        d = f'{env.dir}/in'
+        sh(sys.executable, MK, 'split', mash, f'{d}/p', '3')
+        parts = sorted(glob.glob(f'{d}/p*.pcap'))
+        run_single(env, 'ref', [mash])
+        want = norm_content(es_docs('wkfinal', 'if-ref'))
+        # max-wait: no final flag; the stream waits with held sessions, then the coordinator finalizes it
+        for p in parts:
+            env.submit('mw', p)
+        env.start_worker('w-mw', '--max-files', '1')
+        t0 = time.time()
+        held = None
+        while time.time() - t0 < 120:
+            s = env.interface('mw').get('stream', {})
+            if all(f['status'] == 'done' for f in env.files('mw')) and held is None and s.get('state') == 'waiting':
+                held = len(es_docs('wkfinal', 'if-mw'))
+            if s.get('state') == 'finalized' and not s.get('lease_owner') and all(f['status'] == 'done' for f in env.files('mw')):
+                break
+            time.sleep(0.3)
+        got = norm_content(es_docs('wkfinal', 'if-mw'))
+        jobs = requests.get(f'{env.url}/v1/jobs').json()
+        x, y = diff_multisets(want, got)
+        ok = check('finalize/max-wait', x == 0 and y == 0 and held is not None and held < len(want),
+                   f'held-phase docs={held} final docs={len(got)} want={len(want)}')
+        # final:true -> finalized in the same lease, no waiting
+        t0 = time.time()
+        sh(sys.executable, MK, 'split', mixed, f'{d}/f', '3')
+        fparts = sorted(glob.glob(f'{d}/f*.pcap'))
+        run_single(env, 'fref', [mixed])
+        want2 = norm_content(es_docs('wkfinal', 'if-fref'))
+        for i, p in enumerate(fparts):
+            env.submit('fin', p, final=i == len(fparts) - 1)
+        env.start_worker('w-fin')
+        env.wait_idle(['fin'], timeout=300)
+        got2 = norm_content(es_docs('wkfinal', 'if-fin'))
+        x, y = diff_multisets(want2, got2)
+        ok &= check('finalize/final-flag', x == 0 and y == 0, f'{len(got2)} docs, {time.time() - t0:.1f}s')
+        return ok
+    finally:
+        env.cleanup()
+
+
+def test_multi(n_if=20, files_per=3, kills=8):
+    """f. 3 workers, 20 interfaces, random worker kills -> all done, no duplicate docs, no lost sessions."""
+    env = Env('multi', 'wkmulti', ttl=3)
+    ref = Env('multiref', 'wkmref')
+    try:
+        d = f'{DATA}/multi'
+        os.makedirs(d, exist_ok=True)
+        ifs = []
+        for k in range(n_if):
+            src = f'{d}/if{k:02d}.pcap'
+            if not os.path.exists(src):
+                sh(sys.executable, MK, 'slice', '/home/ubuntu/bench-data/mixed.pcap', src, '1.5', str(20 + k * 1.5))
+            if not os.path.exists(f'{d}/if{k:02d}-p{files_per - 1:02d}.pcap'):
+                sh(sys.executable, MK, 'split', src, f'{d}/if{k:02d}-p', str(files_per))
+            ifs.append((f'm{k:02d}', src, sorted(glob.glob(f'{d}/if{k:02d}-p*.pcap'))))
+        # ground truth: each interface's whole slice in a single worker process, no kills
+        for name, src, _ in ifs:
+            ref.submit(name, src, final=True)
+        ref.start_worker('ref', streams=4)
+        ref.wait_idle([n for n, _, _ in ifs], timeout=900)
+        ref_docs = es_docs('wkmref')
+        want = {}
+        for s in ref_docs.values():
+            want.setdefault(s['node'], []).append(s)
+        for name, _, parts in ifs:
+            for i, p in enumerate(parts):
+                env.submit(name, p, final=i == len(parts) - 1)
+        rnd = random.Random(7)
+        for w in ('wa', 'wb', 'wc'):
+            env.start_worker(w, '--max-files', '1', '-o', 'checkpointEvery=1', streams=2)
+        n = 0
+        t0 = time.time()
+        while not env.idle([i for i, _, _ in ifs]) and time.time() - t0 < 1200:
+            time.sleep(rnd.uniform(1, 4))
+            if n < kills:
+                w = rnd.choice(['wa', 'wb', 'wc'])
+                env.kill(w)
+                n += 1
+                env.start_worker(w, '--max-files', '1', '-o', 'checkpointEvery=1', streams=2)
+        env.wait_idle([i for i, _, _ in ifs], timeout=900)
+        got_docs = es_docs('wkmulti')  # asserts no duplicate _id across indices
+        ok = True
+        lost = extra = 0
+        for name, _, _ in ifs:
+            node = f'if-{name}'
+            a = norm_content({i: s for i, s in enumerate(want.get(node, []))})
+            b = norm_content({i: s for i, s in got_docs.items() if s['node'] == node})
+            x, y = diff_multisets(a, b, n=1)
+            lost += x
+            extra += y
+        tot_want = sum(s['network']['packets'] for s in ref_docs.values())
+        tot_got = sum(s['network']['packets'] for s in got_docs.values())
+        bad = ledger_ok(env, allowed=('done',))
+        ok &= check('multi', lost == 0 and extra == 0 and not bad and env.deadletters() == 0,
+                    f'kills={n} docs want={len(ref_docs)} got={len(got_docs)} packets want={tot_want} got={tot_got} lost={lost} extra={extra} bad={bad}')
+        return ok
+    finally:
+        env.cleanup()
+        ref.cleanup()
+
+
+TESTS = {'split': test_split, 'chaos': test_chaos, 'dups': test_dups, 'overlap': test_overlap,
+         'finalize': test_finalize, 'multi': test_multi}
+
+
+def main():
+    global KEEP
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--keep', action='store_true')
+    ap.add_argument('--only', default=','.join(TESTS))
+    ap.add_argument('--kills', type=int, default=24)
+    a = ap.parse_args()
+    KEEP = a.keep
+    ok = True
+    for t in a.only.split(','):
+        log('=== ', t)
+        try:
+            if t == 'chaos':
+                ok &= bool(test_chaos(a.kills))
+            else:
+                ok &= bool(TESTS[t]())
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            check(t, False, f'exception {e}')
+            ok = False
+    log('=== summary')
+    for k, (v, m) in RESULTS.items():
+        log('PASS' if v else 'FAIL', k, m)
+    sys.exit(0 if ok else 1)
+
+
+if __name__ == '__main__':
+    main()
