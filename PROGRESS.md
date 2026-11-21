@@ -143,9 +143,13 @@ ptp 8, rdp 8 (+ protocol 1208, tags 164, user 70 values spread over these).
 - `filenameOps` (regex on the input's real path, `\N` expansion; CLI and worker): `oracle/filenameops/run.sh compare`
   on gre-*/dns-error (+2 non-matching) vs upstream capture: 14/14 sessions, 959/959 values identical.
 - Not done: wise_retry backfill job (needs the control DB).
-- Found while checking: `oracle/rules/gen.sh ours` vs `oracle/rules-goldens` is at 185/198 files (fieldSet rules on
-  tls/socks fields, `rule-asset` values that no current rules file produces) — same on the base commit, the
-  goldens or the 100% figure above predate the parser ports; needs a look.
+- Regression fixed: the rules oracle had dropped to 185/198 files after the perf-memory merge. Commit 0ca01fe
+  (sparse interned fields) inserted a field's first value via `new_field` and returned before the fieldSet hook,
+  so fieldSet rules only fired from the second value on (`tlsrulestest`, `socksipset`, `rule-fs-example`/
+  `rule-asset` = extra-rules.yaml's `asset: "Rule-Asset"` lowercased). Goldens and rules config were unchanged.
+  Fixed for str/int/float/ip adds; back to 198/198, 880/880 sessions. Guarded by `tests/rules_oracle.rs`
+  (cargo test on the affected pcaps vs the goldens) and `scripts/all-oracles.sh` (corpus 198/198, rules 198/198,
+  python 28/28, filenameOps 6/6, one summary, non-zero exit on any mismatch; WISE needs ES + a WISE server).
 
 ## Phase 5: memory model + multi-threading (done)
 - Compact sessions: 88 B resident slot + boxed body, fingerprint table, sparse interned fields, varint packet
