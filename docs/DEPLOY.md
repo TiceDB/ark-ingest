@@ -231,6 +231,8 @@ spill, checkpoint latency, ES pending/retries, lease states and events, files by
 `tests/worker/wtest.py` (local Postgres + ES, real coordinator and worker processes; each test uses its
 own schema `wk_<name>` and ES prefix, deleted by exact name afterwards):
 `split` (2–10 hourly files == unsplit), `chaos` (kill -9 at ≥ 20 points), `dups`, `overlap`, `finalize`
-(max-wait and `final:true`), `multi` (3 workers, 20 interfaces, kills), `late`, `drafts`, `sigterm`, `grouped` (lease group -> `indexGroup`).
+(max-wait and `final:true`), `multi` (3 workers, 20 interfaces, kills), `late`, `drafts`, `sigterm`, `grouped` (lease group -> `indexGroup`),
+`budget` (a standard worker stuck at its memory budget with only unspillable sessions releases `budget_exhausted`,
+the stream is promoted to `large`, a large worker resumes from the checkpoint).
 `tests/worker/kindtest.py`: the same 20×3 workload through the kind deployment with a worker pod killed,
 compared with a local single-worker run, plus viewer API checks (see the script header for the setup).
