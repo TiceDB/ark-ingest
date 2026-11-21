@@ -153,6 +153,8 @@ const F_IN_PQ: u8 = 8;
 const F_RES: u8 = 16;
 /// could not be spilled (counted as unspillable until its next packet)
 const F_PINNED: u8 = 32;
+/// was unspillable at least once (counted once in `pinned_total`)
+const F_EVER_PINNED: u8 = 64;
 
 /// Always-resident part of a session.
 struct Slot {
@@ -397,13 +399,15 @@ impl Shard {
             Ok(d) if d.len() <= crate::spill::MAX_RECORD => d,
             _ => {
                 let est = Self::body_estimate(sess);
-                self.pinned_total += 1;
+                if !self.slab.get(i).has(F_EVER_PINNED) {
+                    self.pinned_total += 1;
+                }
                 self.pinned += 1;
                 self.pinned_bytes += est;
                 if self.slab.get(i).has(F_RES) {
                     self.remove(ListRef::Res, i);
                 }
-                self.slab.get_mut(i).set(F_PINNED, true);
+                self.slab.get_mut(i).set(F_PINNED | F_EVER_PINNED, true);
                 return false;
             }
         };

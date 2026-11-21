@@ -184,11 +184,13 @@ pub fn heap_by_tag() -> [i64; NTAGS] {
     std::array::from_fn(|i| BY_TAG[i].load(Relaxed))
 }
 
-/// Resident set size of the process in bytes (`/proc/self/statm`).
+/// Anonymous resident memory of the process in bytes (`/proc/self/statm` resident - shared): what the
+/// budget controls. File-backed pages (mapped GeoIP databases, the binary) are reclaimable page cache.
 pub fn rss() -> u64 {
     let Ok(s) = std::fs::read_to_string("/proc/self/statm") else { return 0 };
-    let pages: u64 = s.split_whitespace().nth(1).and_then(|x| x.parse().ok()).unwrap_or(0);
-    pages * page_size()
+    let mut it = s.split_whitespace().skip(1).map(|x| x.parse::<u64>().unwrap_or(0));
+    let (res, shared) = (it.next().unwrap_or(0), it.next().unwrap_or(0));
+    res.saturating_sub(shared) * page_size()
 }
 
 /// Peak RSS (`VmHWM`) in bytes.

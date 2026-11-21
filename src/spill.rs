@@ -476,7 +476,13 @@ pub struct SpillFile {
     regions: Vec<u32>,
     comp: zstd::bulk::Compressor<'static>,
     buf: Vec<u8>,
+    /// start of the range not yet written back and dropped from the page cache
+    synced: u64,
 }
+
+/// Write back and drop spill pages from the page cache every this many bytes: dirty/writeback page cache
+/// is charged to the cgroup and cannot be reclaimed quickly, so it must stay small.
+const SYNC_EVERY: u64 = 4 << 20;
 
 impl SpillFile {
     /// Create (and immediately unlink) a spill file in `dir`.
@@ -485,7 +491,7 @@ impl SpillFile {
         let path = std::path::Path::new(dir).join(format!("ark-ingest-spill-{}-{shard}.bin", std::process::id()));
         let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path)?;
         let _ = std::fs::remove_file(&path);
-        Ok(SpillFile { file, end: 0, live_records: 0, live_bytes: 0, regions: Vec::new(), comp: zstd::bulk::Compressor::new(level)?, buf: Vec::new() })
+        Ok(SpillFile { file, end: 0, live_records: 0, live_bytes: 0, regions: Vec::new(), comp: zstd::bulk::Compressor::new(level)?, buf: Vec::new(), synced: 0 })
     }
 
     /// Write one record; `Err` (e.g. disk full) leaves nothing allocated.
@@ -503,6 +509,9 @@ impl SpillFile {
         let r = SpillRef::new(self.end, self.buf.len());
         self.file.write_all_at(&self.buf, r.off())?;
         self.end += r.len() as u64;
+        if self.end - self.synced >= SYNC_EVERY {
+            self.writeback();
+        }
         self.live_records += 1;
         self.live_bytes += r.len() as u64;
         let (a, b) = Self::span(r);
@@ -538,6 +547,7 @@ impl SpillFile {
         if self.live_records == 0 {
             let _ = self.file.set_len(0);
             self.end = 0;
+            self.synced = 0;
             self.regions.clear();
             return;
         }
@@ -549,6 +559,19 @@ impl SpillFile {
                 punch(&self.file, (k as u64) << REGION_BITS, 1 << REGION_BITS);
             }
         }
+    }
+
+    /// Write back the pages written since the last call and drop them from the page cache.
+    fn writeback(&mut self) {
+        use std::os::fd::AsRawFd;
+        let fd = self.file.as_raw_fd();
+        let (off, len) = (self.synced as i64, (self.end - self.synced) as i64);
+        // SAFETY: plain syscalls on an owned fd.
+        unsafe {
+            libc::sync_file_range(fd, off, len, libc::SYNC_FILE_RANGE_WAIT_BEFORE | libc::SYNC_FILE_RANGE_WRITE | libc::SYNC_FILE_RANGE_WAIT_AFTER);
+            libc::posix_fadvise(fd, off, len, libc::POSIX_FADV_DONTNEED);
+        }
+        self.synced = self.end;
     }
 
     /// Bytes the file occupies on disk.
