@@ -314,8 +314,8 @@ impl FieldObject for Dns {
         obj_key(q.packet_uid, q.opcode_id, q.class_id, q.type_id, q.host())
     }
 
-    fn hash(&self) -> Option<u32> {
-        Some(dns_hash(&self.query))
+    fn hash32(&self) -> u32 {
+        dns_hash(&self.query)
     }
 
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {

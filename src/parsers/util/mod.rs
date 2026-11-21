@@ -7,6 +7,9 @@ pub mod hpack;
 pub mod http_parser;
 pub mod magic;
 pub mod ntlm;
+pub mod oids;
+pub mod tls_cipher;
+
 #[cfg(test)]
 pub mod testkit;
 #[cfg(test)]
