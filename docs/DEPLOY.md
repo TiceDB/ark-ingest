@@ -82,6 +82,9 @@ Key values (all documented in `values.yaml`):
   match `coordinator.config.classes` (order = promotion order after `budget_exhausted`).
 - `keda.query` — templated SQL; desired replicas =
   `max(ceil(backlog streams / streamsPerWorker), ceil(backlog bytes / targetBytesPerReplica))`.
+- `postgres.url` — with KEDA enabled the operator runs the backlog query with this DSN from **its own
+  namespace**, so use a fully qualified host (`pg.db.svc.cluster.local`), not a short service name.
+  The coordinator connects without TLS in this build; allow non-SSL connections from the namespace.
 - `postgres.cnpg.enabled` — CloudNativePG cluster (operator must be installed); DSN from the
   generated `<fullname>-pg-app` Secret.
 - `serviceMonitor.enabled` — prometheus-operator scraping of the coordinator `/metrics`.
@@ -132,6 +135,7 @@ deploy/kind/up.sh        # builds images if missing (CARGO_BUILD_JOBS=1), create
                          # loads images, installs Postgres + chart, runs verify.sh
 deploy/kind/verify.sh    # re-run the checks
 WITH_VIEWER=1 deploy/kind/up.sh   # also run the stock viewer (VIEWER_IMAGE=arkime-viewer:latest)
+WITH_KEDA=1 deploy/kind/up.sh     # install KEDA 2.21.1 and enable the per-class ScaledObjects
 deploy/kind/down.sh      # delete the cluster and /var/lib/ark-kind/data (KEEP_DATA=1 keeps it)
 ```
 
@@ -141,8 +145,11 @@ multi-node). Postgres is a plain Deployment with emptyDir storage (`deploy/kind/
 Values for the tiny test sizes are in `deploy/kind/values-kind.yaml`.
 
 `verify.sh` checks: coordinator 2/2 ready, exactly one leader (`arkcoord_is_leader`), `/v1/status`
-answers, each worker Deployment running (placeholder logs), and that a pcap copied to
-`/data/incoming/kindtest/` and POSTed to `/v1/files` is registered and listed.
+answers, each worker Deployment running (placeholder logs), a freshly generated pcap copied to
+`/data/incoming/kindtest/` and POSTed to `/v1/files` is registered (`queued`) and listed, the worker
+image parses it from the shared FS (`ark-ingest --dryrun` inside a worker pod), the viewer (if
+enabled) answers and can read `/data`, and with KEDA: idle `worker-small` is scaled to 0, then a file
+for an interface PATCHed to class `small` scales it 0 → 1 through the Postgres backlog query.
 
 The kubeconfig is written to `~/.kube/kind-ark.yaml`:
 
