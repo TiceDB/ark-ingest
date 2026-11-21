@@ -76,6 +76,7 @@ fn gquic_version(d: &[u8]) -> u32 {
     ((d[0] as i32 - 48) * 100 + (d[1] as i32 - 48) * 10 + (d[2] as i32 - 48)) as u32
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Q2445;
 impl Parser for Q2445 {
     fn parse(&mut self, s: &mut Session, data: &[u8], _which: usize) -> ParserRc {
@@ -139,6 +140,7 @@ impl Parser for Q2445 {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Q4648;
 impl Parser for Q4648 {
     fn parse(&mut self, s: &mut Session, data: &[u8], _which: usize) -> ParserRc {
@@ -161,6 +163,7 @@ impl Parser for Q4648 {
 }
 
 #[derive(Clone)]
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Q5x {
     packets: i32,
     which: i32,
@@ -183,6 +186,7 @@ impl Parser for Q5x {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct FbZero {
     pb: ParserBuf,
 }
@@ -250,6 +254,7 @@ fn hkdf_expand_label(secret: &[u8], label: &str, okm: &mut [u8]) {
 const CBUF: usize = 8000;
 
 #[derive(Clone)]
+#[derive(serde::Serialize, serde::Deserialize)]
 struct QuicIetf {
     cbuf: Vec<u8>,
     cmap: Vec<u8>,
@@ -483,6 +488,11 @@ fn classify_ietf(s: &mut Session, _d: &[u8], _w: usize, _uw: &'static str) {
 }
 
 pub fn init(c: &mut ParserInit) {
+    crate::spill::register_parser::<Q2445>();
+    crate::spill::register_parser::<Q4648>();
+    crate::spill::register_parser::<Q5x>();
+    crate::spill::register_parser::<FbZero>();
+    crate::spill::register_parser::<QuicIetf>();
     c.udp("quic", "", 1, b"Q05", classify_5x);
     c.udp("quic", "", 1, b"Q04", classify_4648);
     c.udp("quic", "", 9, b"Q04", classify_2445);

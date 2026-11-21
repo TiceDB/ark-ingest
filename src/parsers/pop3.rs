@@ -9,6 +9,7 @@ use crate::session::Session;
 const MAX_LINE: usize = 16384;
 
 #[derive(Clone, Default)]
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Pop3 {
     line: [Vec<u8>; 2],
     server_which: usize,
@@ -109,6 +110,7 @@ fn classify(s: &mut Session, d: &[u8], which: usize, _uw: &'static str) {
 }
 
 pub fn init(c: &mut ParserInit) {
+    crate::spill::register_parser::<Pop3>();
     c.tcp("pop3", "", 0, b"+OK ", classify);
 }
 

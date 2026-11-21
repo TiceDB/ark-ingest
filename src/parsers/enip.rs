@@ -354,6 +354,7 @@ fn parse_message(s: &mut Session, data: &[u8]) {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct EnipTcp {
     pb: ParserBuf,
 }
@@ -387,6 +388,7 @@ impl Parser for EnipTcp {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct EnipUdp;
 
 impl Parser for EnipUdp {
@@ -429,6 +431,8 @@ fn udp_classify(s: &mut Session, d: &[u8], _w: usize, _uw: &'static str) {
 }
 
 pub fn init(c: &mut ParserInit) {
+    crate::spill::register_parser::<EnipTcp>();
+    crate::spill::register_parser::<EnipUdp>();
     c.port("enip", "", 44818, PORT_TCP, tcp_classify);
     c.port("enip", "", 44818, PORT_UDP, udp_classify);
     c.port("enip", "", 2222, PORT_UDP, udp_classify);
