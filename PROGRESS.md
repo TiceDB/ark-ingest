@@ -19,6 +19,15 @@
 - CLI `--tests` output, multiple `-r` files as one stream; `scripts/parity.sh`.
 - Tests: reader, JSON escaping, session ids, decode, gmtime; fuzz-style garbled/truncated corpus test; multi-file stream test.
 
+## Python host (Phase 4, `src/python`, cargo feature `python`, default on)
+- `arkime`, `arkime_session`, `arkime_packet` with the API 608 surface; scripts load from `parsersDir` and `plugins=`;
+  `disablePython` (default true), `-o key=value` CLI overrides; `pythonMode=single` only.
+- Parity: `oracle/python/run.sh compare` -> 28/28 files / 64 sessions identical to Arkime capture with Python enabled
+  (Arkime's tests/plugins/python*.py on the python.t pcaps, plus 4 own parsers in `oracle/python/plugins`).
+- `cargo test --test python_host`: python.t assertions + hazard script (`tests/python/pyhazard.py`).
+- Python heap accounting (`python::python_heap_bytes()`, final `python:` stats line on stdout).
+- Next: `per-shard-subinterpreters` / `free-threaded` modes, getters of ported parsers (dns.host, cert.alt).
+
 ## Parity (198 corpus pcaps, 905 golden sessions)
 - Overall: 904/905 sessions matched, 0 extra; field values 45605/54135 = 84.24%; 32/198 files identical.
 - Core-only (`--ignore $(cat scripts/core-ignore.txt)`, i.e. unported parser groups + protocol/tags/user):
