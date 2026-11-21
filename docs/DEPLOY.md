@@ -1,0 +1,163 @@
+# Deploying ark-ingest
+
+This covers the container images (`docker/`), the Helm chart (`deploy/helm/ark-ingest`), the kind
+test environment (`deploy/kind`) and the Grafana dashboard (`deploy/grafana`). Design background is in
+PLAN.md §4.1 (components), §4.10 (Kubernetes and scaling), §4.13 (pcap storage) and §7.9 (viewer).
+
+> Status: the coordinator is complete. The lease-driven worker mode (`ark-ingest worker`) does not
+> exist yet, so the chart runs worker pods with an idle placeholder (`worker.placeholder: true`).
+> Everything else (ledger, manifest API, scanner, leader election, KEDA wiring, viewer) works today.
+
+## 1. Architecture
+
+```
+  pcap producers ──▶ shared RWX FS (/data/incoming/<interface>/...)
+                          │   ▲                                 ▲
+         scanner (leader) │   │ read pcaps / write checkpoints  │ read pcaps (same path)
+                          ▼   │                                 │
+  manifest POST ─▶ ark-coordinator ×2 ◀── leases (HTTP) ── workers small|standard|large ──▶ Elasticsearch
+                          │          (Deployment per class, KEDA)                         ▲
+                          ▼                                                               │
+                      Postgres (ledger, streams, leases, jobs)        stock Arkime viewer ┘
+```
+
+| Component | Kind | Notes |
+|---|---|---|
+| `ark-coordinator` | Deployment, 2 replicas, PDB `minAvailable: 1` | Stateless. All replicas serve the HTTP API (`:8090`): manifest, leases, status, `/metrics`. One replica holds the Postgres advisory lock (`leader.lockKey`) and runs the scanner, max-wait timer and job runner. Migrations are applied at startup under their own advisory lock. |
+| workers | One Deployment per class (`small`, `standard`, `large`) | Each pod is one memory budget. `ARK_MEMORY_BUDGET` = `worker.memoryBudgetPercent` (80 %) of the class memory limit. emptyDir (or hostPath) spill volume at `/spill`, shared FS at `/data`. `maxSurge: 0` rollouts; PDB `maxUnavailable: 1`. |
+| KEDA `ScaledObject` | one per class (optional) | `postgresql` scaler running the backlog query against the control DB; connection string read from the worker's own `ARK_PG_URL` env. Scale to zero allowed. |
+| Postgres | external DSN (default) or CloudNativePG `Cluster` | `postgres.url` / `postgres.existingSecret` / `postgres.cnpg.enabled`. |
+| Arkime viewer | optional Deployment | Stock image, config only (§4 below). |
+
+Configuration flow: ConfigMaps hold `coordinator.yaml` and the worker `config.ini`; secrets (Postgres
+DSN, ES credentials) are injected as env vars and expanded into the config at container start by
+`docker/entrypoint.sh` (`ARK_CONFIG_TEMPLATE` → `ARK_CONFIG`, only the variables in `ARK_CONFIG_VARS`).
+Coordinator options: `ark-coordinator print-default-config`; anything under `coordinator.config` in
+values is merged over the chart defaults (unknown keys are rejected by the coordinator).
+
+### Worker contract (for the worker-loop implementation)
+
+Worker pods receive: `ARK_CONFIG` (rendered ini), `ARK_COORDINATOR_URL`, `ARK_WORKER_CLASS`,
+`ARK_WORKER_ID` (pod name), `ARK_MEMORY_BUDGET` (bytes), `ARK_MEMORY_LIMIT` (bytes, downward API),
+`ARK_STREAMS_PER_WORKER`, `ARK_SPILL_DIR`, `ARK_SHARED_ROOT`, `ARK_CHECKPOINT_DIR`, `ARK_PG_URL`.
+`worker.command` (used when `worker.placeholder=false`) currently assumes
+`ark-ingest worker -c … --coordinator … --class … --worker-id … --memory-budget … --spill-dir … --streams …`;
+adjust it to the real CLI. On SIGTERM the worker must stop admitting input, checkpoint and release its
+lease within `worker.terminationGracePeriodSeconds` (default 300 s).
+
+## 2. Images
+
+```bash
+docker build -f docker/ark-coordinator.Dockerfile -t ark-coordinator:dev .
+docker build -f docker/ark-ingest.Dockerfile      -t ark-ingest:dev .
+# build args: CARGO_BUILD_JOBS (default 1), FEATURES, NO_DEFAULT_FEATURES=1, RUST_VERSION, DEBIAN
+```
+
+Both are multi-stage (`rust:<ver>-slim-bookworm` → `debian:bookworm-slim`), run as uid/gid 10001 under
+`tini`, with a read-only root filesystem in the chart. `ark-ingest` ships `libpython3.11` + the Python
+stdlib for the embedded CPython (cargo feature `python`, PLAN §4.12); builder and runtime use the same
+Debian release so the libpython soname matches. Cargo registry and target dirs are BuildKit cache
+mounts, so rebuilds are incremental.
+
+## 3. Installing the chart
+
+```bash
+helm install ark deploy/helm/ark-ingest -n ark --create-namespace \
+  --set postgres.url='postgres://arkingest:…@pg:5432/arkingest' \
+  --set elasticsearch.url=http://es:9200 \
+  --set sharedFs.existingClaim=pcap-rwx \
+  --set keda.enabled=true
+```
+
+Key values (all documented in `values.yaml`):
+
+- `sharedFs.*` — the RWX volume. **`mountPath` must be identical in workers, coordinator and viewer**
+  because Arkime files documents store absolute paths. Layout: `incoming/`, `arkime/pcap/`,
+  `arkime/checkpoints/`, `arkime/deadletter/` (PLAN §4.13).
+- `coordinator.config.scanner.templates` — path-convention discovery, e.g.
+  `/data/incoming/{interface}/**/*.{pcap,pcapng,pcap.gz,pcap.zst}`. Without templates only the
+  manifest API (`POST /v1/files {"interface","path"}`) registers files.
+- `worker.classes.<name>` — `resources` (memory limit drives the budget), `streamsPerWorker`,
+  `spillSizeLimit`, `keda.{min,max}ReplicaCount`, `keda.targetBytesPerReplica`, `pdb`. Class names must
+  match `coordinator.config.classes` (order = promotion order after `budget_exhausted`).
+- `keda.query` — templated SQL; desired replicas =
+  `max(ceil(backlog streams / streamsPerWorker), ceil(backlog bytes / targetBytesPerReplica))`.
+- `postgres.cnpg.enabled` — CloudNativePG cluster (operator must be installed); DSN from the
+  generated `<fullname>-pg-app` Secret.
+- `serviceMonitor.enabled` — prometheus-operator scraping of the coordinator `/metrics`.
+
+Optional operators are only needed for the features that use them: KEDA (`keda.enabled`), CNPG
+(`postgres.cnpg.enabled`), prometheus-operator (`serviceMonitor.enabled`).
+
+## 4. Viewer configuration (PLAN §7.9)
+
+Any stock Arkime viewer works; the chart's `viewer.enabled=true` deploys one with:
+
+```ini
+[default]
+elasticsearch=<same ES>
+prefix=arkime_
+pcapDir=/data/arkime/pcap
+isLocalViewRegExp=.*     # every node is "local": pcaps are on the shared FS, never proxy
+freeSpaceG=0             # retention is owned by the coordinator (pcap + SPI deleted together)
+queryExtraIndices=arkime_g*_sessions3-*   # only with coordinator indexMode=grouped
+```
+
+Mount the shared FS read-only at the same `mountPath`. `passwordSecret`/`serverSecret` come from
+`viewer.existingSecret` or a generated Secret. Custom Python fields need `[custom-views]` entries
+(`viewer.extraConfig`); encrypted rewrites need `[keks]`.
+
+## 5. Sizing for < 10 TB/day (PLAN §4.10)
+
+10 TB/day is ~116 MB/s average; plan for 3–5× peaks (hourly batches arrive together).
+
+| Item | Recommendation |
+|---|---|
+| Worker classes | `small` 2 GiB/2 CPU, `streamsPerWorker: 8` for many low-rate interfaces; `standard` 8 GiB/8 CPU for normal interfaces; `large` 32 GiB/16 CPU only for scan-heavy streams or 100 GB files (reached by promotion). |
+| Worker count | A few `standard` workers cover the average; set `maxReplicaCount` from the peak rate divided by measured per-worker throughput (measure with the bench before production; budget roughly one CPU core per 15–30 MB/s of mixed traffic until measured). KEDA absorbs bursts; scale-to-zero is fine for weekly/sparse interfaces. |
+| Spill | Local NVMe if possible (`worker.spill.type: hostPath` or a local-PV provisioner); size ≈ 2–5× the memory budget. emptyDir `sizeLimit` evictions are treated by the coordinator as a lost lease (replay from checkpoint), but avoid them. |
+| Shared FS | Sustained read ≥ peak ingest rate plus viewer reads; checkpoint writes are bursty (≤ budget per worker at SIGTERM). |
+| Grace period | `terminationGracePeriodSeconds` ≥ budget / shared-FS write speed + margin (300 s default covers 32 GiB at ~150 MB/s). |
+| Coordinator | 2 replicas × 100m/64–256 MiB is plenty; Postgres 2 instances, 1–2 vCPU, 10 GiB holds years of ledger rows for thousands of interfaces. |
+| Elasticsearch | The real constraint. Size ES for the session rate (≈ docs/s × ~1–2 KB), not for pcap bytes; keep `esMaxInflightBulks` low per worker and raise worker count only while ES bulk latency stays flat (dashboard). |
+| Thousands of interfaces | `node` = interface: one `stats` doc each; restrict `dstatsIntervals` (PLAN §4.14). Consider `indexMode: grouped` for per-interface deletion at scale (PLAN §4.11). |
+
+## 6. Running on kind
+
+Requirements: docker, `kind` (v0.27), `kubectl` (v1.32), `helm` (v3.17), an Elasticsearch reachable
+from the docker host (default: the host's port 9200, reached from pods via the kind network gateway).
+
+```bash
+deploy/kind/up.sh        # builds images if missing (CARGO_BUILD_JOBS=1), creates cluster "ark",
+                         # loads images, installs Postgres + chart, runs verify.sh
+deploy/kind/verify.sh    # re-run the checks
+WITH_VIEWER=1 deploy/kind/up.sh   # also run the stock viewer (VIEWER_IMAGE=arkime-viewer:latest)
+deploy/kind/down.sh      # delete the cluster and /var/lib/ark-kind/data (KEEP_DATA=1 keeps it)
+```
+
+`up.sh` mounts host `/var/lib/ark-kind/data` as `/data` in the single node and exposes it through a
+hostPath PersistentVolume with `ReadWriteMany` (valid only because there is one node; use NFS for
+multi-node). Postgres is a plain Deployment with emptyDir storage (`deploy/kind/postgres.yaml`).
+Values for the tiny test sizes are in `deploy/kind/values-kind.yaml`.
+
+`verify.sh` checks: coordinator 2/2 ready, exactly one leader (`arkcoord_is_leader`), `/v1/status`
+answers, each worker Deployment running (placeholder logs), and that a pcap copied to
+`/data/incoming/kindtest/` and POSTed to `/v1/files` is registered and listed.
+
+The kubeconfig is written to `~/.kube/kind-ark.yaml`:
+
+```bash
+export KUBECONFIG=~/.kube/kind-ark.yaml
+kubectl -n ark get pods
+kubectl -n ark port-forward svc/ark-ark-ingest-coordinator 8090 &
+curl -s localhost:8090/v1/status | jq .
+```
+
+## 7. Monitoring
+
+Import `deploy/grafana/ark-ingest.json` (regenerate with `python3 deploy/grafana/gen_dashboard.py`).
+Coordinator panels: backlog bytes/files/streams and oldest age by class, files and bytes by ledger
+status, registration/scan rates, active leases, streams by state, lease events (granted, completed,
+released, fenced), jobs, leader count. Worker panels: Kubernetes memory vs limit, CPU, restarts/OOM, and
+placeholder engine metrics (`arkworker_*`: memory by subsystem vs budget, pressure, throughput, docs by
+result, spill, checkpoint and ES bulk latency) to be exported by the worker loop.
