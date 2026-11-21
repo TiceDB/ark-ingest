@@ -130,7 +130,15 @@ def main():
                 tot['sessions_missing'] += 1
                 diffs.append(('<session missing>', ident(g), None))
                 continue
-            o = cands.pop(0)
+            # Several sessions can share an identity (e.g. non-IP sessions with the same
+            # firstPacket); prefer the candidate whose first packetPos matches.
+            k = 0
+            gp = g['body'].get('packetPos') or [None]
+            for ci, c in enumerate(cands):
+                if (c['body'].get('packetPos') or [None])[0] == gp[0]:
+                    k = ci
+                    break
+            o = cands.pop(k)
             tot['sessions_matched'] += 1
             gf, of = {}, {}
             flatten('', g['body'], gf)

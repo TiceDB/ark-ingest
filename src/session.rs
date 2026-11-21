@@ -316,6 +316,10 @@ pub struct Session {
     pub pending_close: bool,
     /// Deferred push onto the tcp long-open queue.
     pub want_tcpq: bool,
+    /// Deferred priority-queue operations: (pq index, Some(uw) = upsert / None = remove).
+    pub pq_ops: Vec<(usize, Option<u64>)>,
+    /// Session is (possibly) present in a priority queue.
+    pub in_pq: bool,
 }
 
 impl Session {
@@ -375,6 +379,8 @@ impl Session {
             in_tcp_q: false,
             pending_close: false,
             want_tcpq: false,
+            pq_ops: Vec::new(),
+            in_pq: false,
         }
     }
 

@@ -1,0 +1,22 @@
+[package]
+name = "arkime-pcap"
+version = "0.1.0"
+edition = "2024"
+description = "Write Arkime-compatible (writer-simple) pcap files and packetPos arrays"
+
+[dependencies]
+aes = "0.8"
+aes-gcm = "0.10"
+ctr = "0.9"
+flate2 = "1.1.11"
+getrandom = "0.3"
+hex = "0.4"
+libz-sys = "1"
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+serde_json = { version = "1.0.154", features = ["preserve_order"] }
+sha2 = "0.10"
+zstd = "0.14.4"
+
+# PBKDF2 with 350000 iterations is slow unoptimized; keep deps fast in tests.
+[profile.dev.package."*"]
+opt-level = 2
