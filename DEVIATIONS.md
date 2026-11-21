@@ -27,6 +27,12 @@ or where Arkime behaviour looks like a bug that we currently *match*.
 | Files doc creation (ES/dry-run) | at the file's first *written* packet | at the file's first dispatched (decoded) packet, so file numbers are assigned in stream order with any shard count (differs only when that packet is not written, e.g. stopped ESP) |
 | `--tests` document id stand-in (`rootId`) | random | sha1 over the session id, first packet time and the stream sequence number of its first packet |
 | `@timestamp` | wall clock | wall clock (unchanged) |
+| PCAP storage default | offline `-r`: in place (`--copy` = writer-simple) | `pcapWriteMethod=auto`: in place for uncompressed classic pcap, writer-simple rewrite for pcapng, `.gz`/`.zst` inputs and (from that record on) inputs with caplen > 65535; `inplace`/`rewrite` force one. Viewer can't read pcapng or compressed originals, so Arkime's in-place output for those is unreadable |
+| Records with caplen > 65535 | skipped | `auto`/`rewrite`: kept, decoded and stored cut to 65535, session tagged `pcap-truncated-for-viewer` (`inplace`/`--tests`: skipped like Arkime) |
+| Rewritten record header | writer-simple writes `pktlen` as caplen and orig_len | orig_len from the input record kept (lossless; caplen==len gives identical bytes) |
+| Rewrite file layout | one file per packet thread, rotates by `maxFileSizeG` / wall-clock `maxFileTimeM` | one file per (input file, linktype) (pcapng with several linktypes -> several files), rotation by `maxFileSizeG` and *packet-time* `maxFileTimeM`; `<pcapDir>/<node>/` (`rewriteNodeDir=false` = `<pcapDir>/`), first `pcapDir` entry only |
+| Rewrite durability | close update "droppable", no fsync | per input: finish stream -> fsync file + dir -> files close update (retried) before the input is done; partial files = files doc without `finishTimestamp` |
+| Rewrite options not supported | `simpleEncoding=xor-2048`, `simpleShortHeader`, `localPcapIndex`, `simpleMaxQ` | rejected / ignored (`aes-256-ctr` with `simpleDEKEncoding` aes-192-cbc (default) or aes-256-gcm is supported) |
 | `everyPacket` rules | parsed, never run | run for every packet (BPF on the raw packet, ops on its session) |
 | WISE failures | request retried once, then results dropped silently | retried with backoff until `wiseMaxHold` (600 s); then the document is saved with tag `wise-failed` |
 | WISE in `--tests`/`--dryrun` | disabled (dryRun) | enabled (documents identical to ES mode) |

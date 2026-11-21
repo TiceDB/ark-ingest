@@ -52,6 +52,19 @@
   remaining soft diffs are protocol values of unported parsers. Re-ingest of the same pcaps: 19/19 dup,
   doc count unchanged. bench scan.pcap ES mode: exactly 500000 docs.
 
+## PCAP rewrite storage (`src/writer.rs`, PLAN §4.13)
+- `pcapWriteMethod`/`pcapStorage` = `inplace` | `rewrite` | `auto` (default; in place for classic pcap, rewrite for
+  pcapng, `.gz`/`.zst`, and from the first caplen > 65535 record on). writer-simple files via `crates/arkime-pcap`
+  (zstd default, gzip/none, aes-256-ctr with `[keks]`; `aes-192-cbc` DEK wrapping added to the crate = Arkime's
+  default `simpleDEKEncoding`, viewer-compat test covers it). One output per (input, linktype), maxFileSizeG /
+  maxFileTimeM rotation, fsync + files close update before an input is done. caplen > 65535 -> cut + tag
+  `pcap-truncated-for-viewer`. Tests: `tests/rewrite.rs`, crate `roundtrip` + `viewer_compat`.
+- e2e (stock viewer, `e2e/README.md` "Rewrite mode"): forced rewrite on the 10 baseline pcaps vs
+  `baselines/upstream-sample10.json`: 0 hard; 10 pcaps + 2-linktype pcapng + `.zst` input (22 sessions) vs
+  upstream in place on the originals (`baselines/upstream-rewrite12.json`): 0 hard for rewrite/zstd,
+  rewrite/aes-256-ctr (aes-192-cbc DEK, zstd), rewrite/aes-256-ctr (aes-256-gcm DEK, gzip), and `auto`.
+  Only soft diffs: files list / spiview `fileand` (rewritten names).
+
 ## Parity (198 corpus pcaps, 905 golden sessions)
 - Overall: 904/905 sessions matched, 0 extra; field values 45605/54135 = 84.24%; 32/198 files identical.
 - Core-only (`--ignore $(cat scripts/core-ignore.txt)`, i.e. unported parser groups + protocol/tags/user):
@@ -120,4 +133,4 @@ ptp 8, rdp 8 (+ protocol 1208, tags 164, user 70 values spread over these).
 ## Next
 - Port protocol parsers against `src/parsers` (see ARCHITECTURE.md), starting with http, tls/certs, dns, smtp.
 - Shared parser helpers: ASN.1 BER, NTLM decode, basic magic sniffing.
-- Multi-shard threading, ledger/checkpoints, rewrite mode for pcapng/compressed inputs (later phases of PLAN.md).
+- Multi-shard threading, ledger/checkpoints (later phases of PLAN.md).

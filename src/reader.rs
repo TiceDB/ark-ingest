@@ -18,7 +18,26 @@ pub struct Record {
     pub pos: u64,
     /// Data link type for this record (DLT value as Arkime uses it).
     pub dlt: u32,
+    /// Original (wire) length from the record header.
+    pub orig_len: u32,
+    /// caplen was > 0xffff and `data` was cut to 0xffff bytes (only with `keep_oversize`).
+    pub oversize: bool,
 }
+
+/// Inverse of [`linktype_to_dlt`]: the pcap LINKTYPE to write for a pcapng record's dlt.
+pub fn dlt_to_linktype(dlt: u32) -> u32 {
+    match dlt {
+        11 => 100,
+        12 => 101,
+        15 => 102,
+        16 => 103,
+        19 => 106,
+        o => o,
+    }
+}
+
+/// Largest pcapng block read when `keep_oversize` is set (bigger blocks are skipped).
+const MAX_BLOCK_OVERSIZE: u64 = 16 << 20;
 
 #[derive(Debug, Default, Clone)]
 pub struct ReaderStats {
@@ -96,11 +115,14 @@ pub struct PcapReader {
     kind: Kind,
     pub stats: ReaderStats,
     pub read_truncated_packets: bool,
+    /// Return records with caplen > 0xffff cut to 0xffff (`Record::oversize`) instead of skipping
+    /// them like Arkime. Set in rewrite/auto storage modes (PLAN §4.5).
+    pub keep_oversize: bool,
 }
 
 impl PcapReader {
     pub fn new(r: Box<dyn Read + Send>) -> Self {
-        PcapReader { r, pos: 0, kind: Kind::Unknown, stats: ReaderStats::default(), read_truncated_packets: true }
+        PcapReader { r, pos: 0, kind: Kind::Unknown, stats: ReaderStats::default(), read_truncated_packets: true, keep_oversize: false }
     }
 
     pub fn open(path: &str) -> io::Result<Self> {
@@ -236,6 +258,19 @@ impl PcapReader {
             if caplen != len {
                 self.stats.caplen_lt_len += 1;
             }
+            if caplen > PACKET_MAX_LEN && self.keep_oversize {
+                let mut data = vec![0u8; PACKET_MAX_LEN as usize];
+                let got = self.take(&mut data);
+                let rest = caplen as u64 - PACKET_MAX_LEN as u64;
+                let skipped = if got < data.len() { 0 } else { self.skip(rest) };
+                if got < data.len() || skipped < rest {
+                    self.stats.truncated_tail_bytes += 16 + got as u64 + skipped;
+                    self.kind = Kind::Done;
+                    return None;
+                }
+                self.stats.records += 1;
+                return Some(Record { ts_sec: sec, ts_usec: usec, data, pos: start, dlt, orig_len: len, oversize: true });
+            }
             if caplen > PACKET_MAX_LEN {
                 self.stats.skipped_oversize += 1;
                 let got = self.skip(caplen as u64);
@@ -254,7 +289,7 @@ impl PcapReader {
                 return None;
             }
             self.stats.records += 1;
-            return Some(Record { ts_sec: sec, ts_usec: usec, data, pos: start, dlt });
+            return Some(Record { ts_sec: sec, ts_usec: usec, data, pos: start, dlt, orig_len: len, oversize: false });
         }
     }
 
@@ -277,7 +312,7 @@ impl PcapReader {
             return self.fail(format!("block_total_length {tl} too large in pcapNG file"));
         }
         let block_size = (tl - 8) as u64;
-        if block_size > 0xffff {
+        if block_size > 0xffff && !(self.keep_oversize && btype == 6 && block_size <= MAX_BLOCK_OVERSIZE) {
             if self.skip(block_size) < block_size {
                 self.kind = Kind::Done;
             }
@@ -300,7 +335,9 @@ impl PcapReader {
                 let tsh = rd32(&body[4..8], swap) as u64;
                 let tsl = rd32(&body[8..12], swap) as u64;
                 let caplen = rd32(&body[12..16], swap);
-                if caplen > PACKET_MAX_LEN || caplen as u64 > block_size - 20 - 4 {
+                let orig_len = rd32(&body[16..20], swap);
+                let oversize = caplen > PACKET_MAX_LEN && self.keep_oversize && caplen as u64 <= block_size - 20 - 4;
+                if (caplen > PACKET_MAX_LEN && !oversize) || caplen as u64 > block_size - 20 - 4 {
                     self.stats.skipped_oversize += 1;
                     return None;
                 }
@@ -312,7 +349,8 @@ impl PcapReader {
                 let sec = (ts / tsresol) as i64;
                 let usec = ((ts % tsresol).wrapping_mul(1_000_000) / tsresol) as i64;
                 self.stats.records += 1;
-                Some(Record { ts_sec: sec, ts_usec: usec, data: body[20..20 + caplen as usize].to_vec(), pos: start, dlt })
+                let keep = caplen.min(PACKET_MAX_LEN) as usize;
+                Some(Record { ts_sec: sec, ts_usec: usec, data: body[20..20 + keep].to_vec(), pos: start, dlt, orig_len, oversize })
             }
             3 => {
                 if block_size < 8 {
@@ -326,7 +364,7 @@ impl PcapReader {
                 }
                 let dlt = ifaces.last().map(|i| i.dlt).unwrap_or(0);
                 self.stats.records += 1;
-                Some(Record { ts_sec: 0, ts_usec: 0, data: body[4..4 + caplen as usize].to_vec(), pos: start, dlt })
+                Some(Record { ts_sec: 0, ts_usec: 0, data: body[4..4 + caplen as usize].to_vec(), pos: start, dlt, orig_len: orig, oversize: false })
             }
             1 => {
                 if block_size < 8 {
