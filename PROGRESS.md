@@ -144,7 +144,9 @@ ptp 8, rdp 8 (+ protocol 1208, tags 164, user 70 values spread over these).
   in 2 groups, check.py PASS (time-range list, detail/packets/pcap/raw, tags on `x@` ids, stats/files per
   node); delete of `ifa` drops group 1, then check.py PASS with `ifa` absent from viewer and ES
   (sessions, files, stats, dstats, sequence). Parity after merging master: 905/905, 100.00%.
-- Deletion benchmark `bench/delete_bench.py` (5 M docs, 50 interfaces, 10 groups): see docs/DELETION.md.
+- Deletion benchmark `bench/delete_bench.py` (5 M docs, 50 interfaces, 10 groups; one interface = 100k docs):
+  shared delete_by_query 115 s / 34 ES CPU-s, group-limited 12 s / 7 CPU-s, dropping a dedicated group 0.2 s;
+  expunge of the 5 GB shared index 603 s / 218 CPU-s. Details and recommendations: docs/DELETION.md.
 
 ## Next
 - Port protocol parsers against `src/parsers` (see ARCHITECTURE.md), starting with http, tls/certs, dns, smtp.
