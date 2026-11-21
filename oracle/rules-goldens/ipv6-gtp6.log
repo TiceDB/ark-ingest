@@ -1,0 +1,4 @@
+Nov 21 07:00:45 main.c:301 parse_args(): WARNING - gethostname doesn't return a fully qualified name and getdomainname failed, this may cause issues when viewing pcaps, use the --host option - hernic
+Nov 21 07:00:45 field.c:478 arkime_field_define(): WARNING - Field 'network.vlan.id' (db:network.vlan.id) is already defined with a different type, ignoring type change
+Nov 21 07:00:45 reader-scheme.c:153 arkime_reader_scheme_load_thread(): Processing pcap/ipv6-gtp6.pcap
+Nov 21 07:00:45 packet.c:786 arkime_packet_log(): packets: 1 current sessions: 0/0 oldest: 0 - recv: 1 drop: 0 (0.00) queue: 0 disk: 0 packet: 0 close: 0 ns: 0 frags: 0/0 pstats: 1/0/0/0/0/0/0 ver: 6.9.3-GIT mem: 2.46%

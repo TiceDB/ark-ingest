@@ -1,0 +1,8 @@
+10.0.0.3;tags=wisebyip1;irc.channel=wisebyip1channel;email.x-priority=999;asset=wtest1
+192.168.177.160;tags=wisebyip2;mysql.ver=wisebyip2mysqlversion;test.ip=21.21.21.21;asset=wtest2
+128.128.128.0/24;tags=wisebyip2;mysql.ver=wisebyip2mysqlversion;test.ip=21.21.21.21;asset=wtest3
+fe80::211:25ff:fe82:95b5;tags=wisebyip3;mysql.ver=wisebyip3mysqlversion;test.ip=22.22.22.22;asset=wtest4
+10.0.0.1;tags=wisebyip-corpus;asset=wcorpus1;mysql.ver=wiseip1mysql
+10.180.156.0/24;tags=wise-net180;asset=wnet180
+3ffe:507:0:1:200:86ff:fe05:80da;tags=wisebyip6-corpus
+192.0.2.10;tags=wisebyip-synth;http.user-agent=wiseipua

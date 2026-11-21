@@ -27,6 +27,16 @@ or where Arkime behaviour looks like a bug that we currently *match*.
 | Rewrite file layout | one file per packet thread, rotates by `maxFileSizeG` / wall-clock `maxFileTimeM` | one file per (input file, linktype) (pcapng with several linktypes -> several files), rotation by `maxFileSizeG` and *packet-time* `maxFileTimeM`; `<pcapDir>/<node>/` (`rewriteNodeDir=false` = `<pcapDir>/`), first `pcapDir` entry only |
 | Rewrite durability | close update "droppable", no fsync | per input: finish stream -> fsync file + dir -> files close update (retried) before the input is done; partial files = files doc without `finishTimestamp` |
 | Rewrite options not supported | `simpleEncoding=xor-2048`, `simpleShortHeader`, `localPcapIndex`, `simpleMaxQ` | rejected / ignored (`aes-256-ctr` with `simpleDEKEncoding` aes-192-cbc (default) or aes-256-gcm is supported) |
+| `everyPacket` rules | parsed, never run | run for every packet (BPF on the raw packet, ops on its session) |
+| WISE failures | request retried once, then results dropped silently | retried with backoff until `wiseMaxHold` (600 s); then the document is saved with tag `wise-failed` |
+| WISE in `--tests`/`--dryrun` | disabled (dryRun) | enabled (documents identical to ES mode) |
+| WISE final-save hold | whole session kept | session detached, document parked; `wiseMaxParked` back-pressure |
+| `_dropBy*`, `_dontSaveSPI` packets | dropped silently | counted discard reasons `drop_by_rule`, `dont_save_spi`; `[packet-drop-ips]` counted as `ip_dropped` |
+| `_dontCheckYara` | stops yara | accepted, no-op (no yara) |
+| Rules field from Arkime's field table not defined here | CONFIGEXIT | created on demand like an ES-known field (`fieldops::define_known`) |
+| BPF compile | libpcap linked | libpcap `dlopen`ed when a BPF is configured; Rust cBPF interpreter |
+| Rules `log: true` | logs matched field values | logs rule name and endpoints |
+| Rules reload on file change | yes | no (load at start) |
 
 ## Arkime behaviours matched for parity that look like bugs
 * IPv4 session-id address ordering compares addresses as little-endian u32 (affects nothing visible except tie cases).
