@@ -389,9 +389,9 @@ pub fn save_session(cfg: &Config, ctx: &mut DocCtx, s: &mut Session, final_: boo
     let cf = core();
     let mac_flags = |id: field::FieldId| reg.info(id).map(|i| i.flags).unwrap_or(0);
     if s.ip_protocol != 0 {
-        let g = geo();
-        let g1 = g.lookup(&s.addr1);
-        let g2 = g.lookup(&s.addr2);
+        let (a1, a2) = (s.addr1, s.addr2);
+        let g1 = crate::ipconf::geo_lookup(Some(&mut *s), &a1);
+        let g2 = crate::ipconf::geo_lookup(Some(&mut *s), &a2);
         push(&mut out, &format!("\"source\":{{\"ip\":\"{}\",\"port\":{},\"bytes\":{},\"packets\":{},", ip_str(&s.addr1), s.port1, s.bytes[0], s.packets[0]));
         geo_obj(&mut out, &g1);
         str_hash(&mut out, s, cf.mac1, flags::ECS_CNT | (mac_flags(cf.mac1) & flags::FORCE_UTF8), "mac");
@@ -533,6 +533,17 @@ pub fn save_session(cfg: &Config, ctx: &mut DocCtx, s: &mut Session, final_: boo
         let db = info.db_field.as_str();
         let utf8 = fl & flags::FORCE_UTF8 != 0;
         let cnt = fl & flags::CNT != 0;
+        // [override-ips] lookups may add tags/ops to the session: resolve them before borrowing the field.
+        let ip_geos: Option<Vec<GeoInfo>> = if crate::ipconf::has_overrides() {
+            let addrs: Vec<[u8; 16]> = match &s.fields[pos].as_ref().unwrap().val {
+                FieldVal::Ip(a) => vec![*a],
+                FieldVal::IpGHash(m) => m.iter().take(2000).copied().collect(),
+                _ => Vec::new(),
+            };
+            if addrs.is_empty() { None } else { Some(addrs.iter().map(|a| crate::ipconf::geo_lookup(Some(&mut *s), a)).collect()) }
+        } else {
+            None
+        };
         let f = s.fields[pos].as_ref().unwrap();
         match &f.val {
             FieldVal::Int(i) => push(&mut out, &format!("\"{db}\":{i},")),
@@ -626,7 +637,10 @@ pub fn save_session(cfg: &Config, ctx: &mut DocCtx, s: &mut Session, final_: boo
                 push(&mut out, "],");
             }
             FieldVal::Ip(a) => {
-                let g = geo().lookup(a);
+                let g = match &ip_geos {
+                    Some(v) => v[0].clone(),
+                    None => geo().lookup(a),
+                };
                 let base = &db[..db.len().saturating_sub(2)];
                 if let Some(c) = &g.country {
                     push(&mut out, &format!("\"{base}GEO\":\"{c}\","));
@@ -646,7 +660,10 @@ pub fn save_session(cfg: &Config, ctx: &mut DocCtx, s: &mut Session, final_: boo
                     push(&mut out, &format!("\"{db}Cnt\":{},", m.len()));
                 }
                 let base = &db[..db.len().saturating_sub(2)];
-                let gs: Vec<GeoInfo> = m.iter().take(2000).map(|a| geo().lookup(a)).collect();
+                let gs: Vec<GeoInfo> = match ip_geos {
+                    Some(v) => v,
+                    None => m.iter().take(2000).map(|a| geo().lookup(a)).collect(),
+                };
                 push(&mut out, &format!("\"{db}\":["));
                 for a in m.iter().take(2000) {
                     push(&mut out, &format!("\"{}\",", ip_str(a)));

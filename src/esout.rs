@@ -24,7 +24,7 @@ pub const ARKIME_VERSION: &str = "6.9.3-GIT";
 pub const MIN_DB_VERSION: u64 = 83;
 
 /// Field docs Arkime's fields index holds after `db.pl init` + capture (see scripts/gen-arkime-fields.sh).
-const ARKIME_FIELDS: &str = include_str!("arkime_fields.tsv");
+pub(crate) const ARKIME_FIELDS: &str = include_str!("arkime_fields.tsv");
 
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
@@ -323,6 +323,20 @@ impl EsClient {
         Ok((added, updated))
     }
 
+    /// A field created at runtime (WISE reply field definitions): index its field docs.
+    pub fn register_runtime_field(&self, info: &field::FieldInfo) {
+        let mut body = Vec::new();
+        let (mut a, mut b) = (std::collections::HashSet::new(), std::collections::HashSet::new());
+        if info_docs(self.p(), info, &mut a, &mut b, &mut body) == 0 {
+            return;
+        }
+        match self.sink.request_raw("POST", "/_bulk?refresh=true&filter_path=errors,items.*.error", &body) {
+            Ok(r) if status_ok(&r) => {}
+            Ok(r) => println!("ERROR - registering field {}: HTTP {} {}", info.expression, r.status, r.body),
+            Err(e) => println!("ERROR - registering field {}: {e}", info.expression),
+        }
+    }
+
     /// db.c arkime_db_load_file_num: seed `fn-<node>` with version 100 if missing.
     pub fn seed_sequence(&self) -> Result<(), String> {
         let key = format!("/{}sequence/_doc/fn-{}", self.p(), path_enc(&self.opt.node));
@@ -524,9 +538,26 @@ pub fn fields_bulk(prefix: &str, existing: &HashMap<String, ExistingField>, disa
     // 2. Fields of our registry Arkime's table doesn't know (custom-fields, new parsers).
     let reg = field::registry();
     for info in &reg.infos {
-        if info.flags & flags::NODB != 0 || disabled_groups.contains(&info.group) {
+        if disabled_groups.contains(&info.group) {
             continue;
         }
+        added += info_docs(prefix, info, &mut have_db, &mut have_exp, &mut body);
+    }
+    (body, added, updated)
+}
+
+/// Field docs (+ Cnt / GEO / ASN / RIR companions) of one registry field not yet in `have_db`/`have_exp`.
+fn info_docs(
+    prefix: &str,
+    info: &field::FieldInfo,
+    have_db: &mut std::collections::HashSet<String>,
+    have_exp: &mut std::collections::HashSet<String>,
+    body: &mut Vec<u8>,
+) -> usize {
+    if info.flags & flags::NODB != 0 {
+        return 0;
+    }
+    let mut added = 0;
         let mut add = |exp: &str, friendly: &str, help: &str, db: &str, kind: &str, extras: &[(String, String)], body: &mut Vec<u8>| {
             if have_db.contains(db) || have_exp.contains(exp) {
                 return;
@@ -539,28 +570,27 @@ pub fn fields_bulk(prefix: &str, existing: &HashMap<String, ExistingField>, disa
             added += 1;
         };
         let (exp, db, fr, help) = (&info.expression, &info.db_full, &info.friendly, &info.help);
-        add(exp, fr, help, db, &info.kind, &info.extras, &mut body);
+        add(exp, fr, help, db, &info.kind, &info.extras, body);
         if info.flags & flags::CNT != 0 {
-            add(&format!("{exp}.cnt"), &format!("{fr} Cnt"), &format!("Unique number of {help}"), &format!("{db}Cnt"), "integer", &[], &mut body);
+            add(&format!("{exp}.cnt"), &format!("{fr} Cnt"), &format!("Unique number of {help}"), &format!("{db}Cnt"), "integer", &[], body);
         } else if info.flags & flags::ECS_CNT != 0 {
-            add(&format!("{exp}.cnt"), &format!("{fr} Cnt"), &format!("Unique number of {help}"), &format!("{db}-cnt"), "integer", &[], &mut body);
+            add(&format!("{exp}.cnt"), &format!("{fr} Cnt"), &format!("Unique number of {help}"), &format!("{db}-cnt"), "integer", &[], body);
         }
         if matches!(info.ftype, FieldType::Ip | FieldType::IpGHash) && db.len() >= 2 {
             let base = &db[..db.len() - 2];
             if info.flags & flags::IPPRE != 0 && exp.starts_with("ip.") {
                 let rest = &exp[3..];
                 let fb = &fr[..fr.len().saturating_sub(2)];
-                add(&format!("country.{rest}"), &format!("{fb} GEO"), &format!("GeoIP country string calculated from the {help}"), &format!("{base}GEO"), "uptermfield", &[], &mut body);
-                add(&format!("asn.{rest}"), &format!("{fb} ASN"), &format!("GeoIP ASN string calculated from the {help}"), &format!("{base}ASN"), "termfield", &[], &mut body);
-                add(&format!("rir.{rest}"), &format!("{fb} RIR"), &format!("Regional Internet Registry string calculated from {help}"), &format!("{base}RIR"), "uptermfield", &[], &mut body);
+                add(&format!("country.{rest}"), &format!("{fb} GEO"), &format!("GeoIP country string calculated from the {help}"), &format!("{base}GEO"), "uptermfield", &[], body);
+                add(&format!("asn.{rest}"), &format!("{fb} ASN"), &format!("GeoIP ASN string calculated from the {help}"), &format!("{base}ASN"), "termfield", &[], body);
+                add(&format!("rir.{rest}"), &format!("{fb} RIR"), &format!("Regional Internet Registry string calculated from {help}"), &format!("{base}RIR"), "uptermfield", &[], body);
             } else {
-                add(&format!("{exp}.country"), &format!("{fr} GEO"), &format!("GeoIP country string calculated from the {help}"), &format!("{base}GEO"), "uptermfield", &[], &mut body);
-                add(&format!("{exp}.asn"), &format!("{fr} ASN"), &format!("GeoIP ASN string calculated from the {help}"), &format!("{base}ASN"), "termfield", &[], &mut body);
-                add(&format!("{exp}.rir"), &format!("{fr} RIR"), &format!("Regional Internet Registry string calculated from {help}"), &format!("{base}RIR"), "uptermfield", &[], &mut body);
+                add(&format!("{exp}.country"), &format!("{fr} GEO"), &format!("GeoIP country string calculated from the {help}"), &format!("{base}GEO"), "uptermfield", &[], body);
+                add(&format!("{exp}.asn"), &format!("{fr} ASN"), &format!("GeoIP ASN string calculated from the {help}"), &format!("{base}ASN"), "termfield", &[], body);
+                add(&format!("{exp}.rir"), &format!("{fr} RIR"), &format!("Regional Internet Registry string calculated from {help}"), &format!("{base}RIR"), "uptermfield", &[], body);
             }
         }
-    }
-    (body, added, updated)
+    added
 }
 
 // ----------------------------------------------------------------------------- session sink
