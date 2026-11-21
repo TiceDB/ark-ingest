@@ -90,6 +90,8 @@ spec:
               value: {{ $.Values.worker.spill.mountPath | quote }}
             - name: ARK_SHARED_ROOT
               value: {{ $.Values.sharedFs.mountPath | quote }}
+            - name: NO_COLOR
+              value: "1"
             - name: ARK_CHECKPOINT_DIR
               value: {{ $.Values.sharedFs.checkpointDir | quote }}
             {{- with $.Values.worker.extraEnv }}{{ toYaml . | nindent 12 }}{{ end }}

@@ -72,6 +72,10 @@ $DOCKER exec "$CLUSTER-control-plane" curl -fsS -m 5 "$ES_URL" >/dev/null \
 log "namespace, shared PV, postgres"
 kubectl --context "$KCTX" create namespace "$NAMESPACE" --dry-run=client -o yaml | kubectl --context "$KCTX" apply -f -
 kubectl --context "$KCTX" apply -f "$HERE/shared-pv.yaml"
+# A PV left "Released" by a previous uninstall keeps its claimRef; clear it so the new PVC binds.
+if [[ "$(kubectl --context "$KCTX" get pv ark-shared-pv -o jsonpath='{.status.phase}')" == Released ]]; then
+  kubectl --context "$KCTX" patch pv ark-shared-pv --type json -p '[{"op":"remove","path":"/spec/claimRef"}]'
+fi
 k apply -f "$HERE/postgres.yaml"
 k rollout status deploy/ark-pg --timeout=180s
 

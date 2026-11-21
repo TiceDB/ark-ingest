@@ -44,6 +44,8 @@ spec:
               value: /tmp/ark-config/coordinator.yaml
             - name: RUST_LOG
               value: {{ .Values.coordinator.logLevel | quote }}
+            - name: NO_COLOR
+              value: "1"
             {{- with .Values.coordinator.extraEnv }}{{ toYaml . | nindent 12 }}{{ end }}
           ports:
             - name: http

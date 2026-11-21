@@ -149,7 +149,7 @@ The kubeconfig is written to `~/.kube/kind-ark.yaml`:
 ```bash
 export KUBECONFIG=~/.kube/kind-ark.yaml
 kubectl -n ark get pods
-kubectl -n ark port-forward svc/ark-ark-ingest-coordinator 8090 &
+kubectl -n ark port-forward svc/ark-ingest-coordinator 8090 &
 curl -s localhost:8090/v1/status | jq .
 ```
 
