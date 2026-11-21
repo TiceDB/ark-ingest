@@ -118,7 +118,8 @@ blocks admission; nothing is dropped. `--spill-force` spills every session after
 also bounds a stall), so the process never aborts on its own.
 
 **Unspillable state.** A session holding a parser state or OBJECT value of an unregistered type, Python
-attributes (`Session::ext`), or a WISE lookup in flight stays in RAM; counted as `unspillable`,
+state that pickle refuses (`Session::ext` attributes and Python parsers are pickled through
+`spill::register_ext` / `register_parser`), an outstanding Python `incref`, or a WISE lookup in flight stays in RAM; counted as `unspillable`,
 `unspillable_bytes` (estimate) and `unspillable_total` (sessions ever pinned) in `--mem-report`.
 
 ### Spillable parser state (what parser authors must do)
