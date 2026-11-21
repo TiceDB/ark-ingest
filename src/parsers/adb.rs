@@ -201,6 +201,7 @@ fn parse_connect(s: &mut Session, msg: &[u8]) {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Adb {
     pb: ParserBuf,
     tls: [bool; 2],
@@ -408,6 +409,7 @@ fn classify(s: &mut Session, d: &[u8], _w: usize, _uw: &'static str) {
 }
 
 pub fn init(c: &mut ParserInit) {
+    crate::spill::register_parser::<Adb>();
     c.port("adb", "", 5037, PORT_TCP, classify_client_server);
     c.port("adb", "", 5555, PORT_TCP, classify);
     c.tcp("adb", "", 0, b"\x43\x4e\x58\x4e", classify);

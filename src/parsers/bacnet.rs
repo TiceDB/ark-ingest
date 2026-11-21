@@ -125,6 +125,7 @@ fn parse_object_name(s: &mut Session, b: &mut Bsb) {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Bacnet;
 
 impl Parser for Bacnet {
@@ -249,6 +250,7 @@ fn classify(s: &mut Session, d: &[u8], _w: usize, _uw: &'static str) {
 }
 
 pub fn init(c: &mut ParserInit) {
+    crate::spill::register_parser::<Bacnet>();
     let r = &mut *c.fields;
     let (t, fl) = (FieldType::StrGHash, flags::CNT);
     let function = r.define("bacnet", "termfield", "bacnet.function", "Function", "bacnet.function", "BACnet BVLC function", t, fl);

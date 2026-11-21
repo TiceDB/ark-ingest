@@ -7,13 +7,54 @@ use ark_ingest::db::{DocCtx, IdMode};
 use ark_ingest::engine::{Engine, TestsSink};
 use ark_ingest::esout::{self, DryrunSink, EsClient, EsDocSink, EsOptions, FilesTable, InplaceWriter, InputFile, LiveCounters, StatsThread};
 use ark_ingest::field;
+use ark_ingest::mem;
+
+#[global_allocator]
+static ALLOC: mem::Tracking = mem::Tracking;
+
+/// `--mem-report`: one line with heap/RSS numbers and bytes per open session at end of input.
+fn mem_report(e: &Engine) {
+    let (s, f) = (e.mem_start, e.mem_eof);
+    let n = f.sessions.max(1) as f64;
+    let mut tags: Vec<String> = mem::TAG_NAMES.iter().zip(mem::heap_by_tag()).map(|(n, v)| format!("{n}={v}")).collect();
+    tags.push(format!("python={}", mem::external_heap()));
+    let t = e.shard_totals();
+    println!(
+        "mem: slot={}B session={}B interned={} sessions_at_eof={} heap_start={} heap_eof={} heap_peak={} rss_start={} rss_eof={} rss_peak={} heap_per_session={:.1} rss_per_session={:.1} tags={{{}}} budget={} spill_writes={} spill_restores={} spilled_at_end={} unspillable={} unspillable_bytes={} unspillable_total={} blocked_ms={} shards={}",
+        ark_ingest::shard::layout_sizes().0,
+        ark_ingest::shard::layout_sizes().1,
+        field::interned(),
+        f.sessions,
+        s.heap,
+        f.heap,
+        mem::heap_peak(),
+        s.rss,
+        f.rss,
+        mem::rss_peak(),
+        (f.heap - s.heap) as f64 / n,
+        (f.rss as f64 - s.rss as f64) / n,
+        tags.join(","),
+        mem::budget().map_or(0, |b| b.limit),
+        t.spill_writes,
+        t.spill_restores,
+        t.spilled,
+        t.unspillable,
+        t.unspillable_bytes,
+        t.unspillable_total,
+        e.blocked_ms,
+        e.nshards
+    );
+}
 
 fn usage() -> ! {
     eprintln!(
         "usage: ark-ingest [--tests | --dryrun] [--flows netflow|ipfix|sflow|nfcapd|auto] -c <arkime.ini> [-n <node>] [--stats-json <path>] [-o key=value ...] [--index-group N] -r <file> [-r <file> ...]\n\
          \n  default mode writes to Elasticsearch (config `elasticsearch`, `prefix`);\n\
          \x20 --tests   Arkime --tests JSON on stderr\n\
-         \x20 --dryrun  build every document exactly like ES mode, send nothing"
+         \x20 --dryrun  build every document exactly like ES mode, send nothing\n\
+         \x20 --threads N    session shards (packetThreads)\n\
+         \x20 --spill-force  spill every session to disk after each of its packets (test)\n\
+         \x20 --mem-report   print heap/RSS per session and spill counters at the end"
     );
     exit(2);
 }
@@ -31,12 +72,14 @@ fn die(msg: impl std::fmt::Display) -> ! {
 }
 
 fn main() {
+    mem::mark_enabled();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut cfg_path = None;
     let mut node = "test".to_string();
     let mut files = Vec::new();
     let mut mode = Mode::Es;
     let mut stats_json: Option<String> = None;
+    let mut mem_rep = false;
     let mut tags: Vec<String> = Vec::new();
     let mut ops: Vec<String> = Vec::new();
     let mut overrides: Vec<String> = Vec::new();
@@ -56,6 +99,9 @@ fn main() {
             "-r" | "--pcapfile" => files.push(val()),
             "-o" | "--option" => overrides.push(val()),
             "--stats-json" => stats_json = Some(val()),
+            "--mem-report" => mem_rep = true,
+            "--spill-force" => overrides.push("spillForce=true".into()),
+            "--threads" => overrides.push(format!("packetThreads={}", val())),
             "--flows" => flows = Some(val()),
             // grouped index layout for a single worker (PLAN §4.11): `<prefix>g<NNN>_sessions3-*`
             "--index-group" => {
@@ -110,13 +156,13 @@ fn main() {
         exit(run(cfg, &files, m, stats_json.as_deref()));
     }
     if mode == Mode::Tests {
-        run_tests(cfg, &files);
+        run_tests(cfg, &files, mem_rep);
         return;
     }
-    exit(run_output(cfg, &files, mode, stats_json.as_deref()));
+    exit(run_output(cfg, &files, mode, stats_json.as_deref(), mem_rep));
 }
 
-fn run_tests(cfg: Config, files: &[String]) {
+fn run_tests(cfg: Config, files: &[String], mem_rep: bool) {
     let mut engine = Engine::new(cfg).unwrap_or_else(|e| die(e));
     install_flow_tap(&mut engine);
     // Documents go to stderr in Arkime's --tests format; diagnostics are buffered to stdout.
@@ -131,6 +177,9 @@ fn run_tests(cfg: Config, files: &[String]) {
     sink.finish();
     if let Some(line) = ark_ingest::engine::python_finish() {
         println!("{line}");
+    }
+    if mem_rep {
+        mem_report(&engine);
     }
 }
 
@@ -149,7 +198,7 @@ const RC_NAMES: [&str; 11] = [
 ];
 
 /// ES and dry-run modes. Returns the process exit code.
-fn run_output(cfg: Config, files: &[String], mode: Mode, stats_json: Option<&str>) -> i32 {
+fn run_output(cfg: Config, files: &[String], mode: Mode, stats_json: Option<&str>, mem_rep: bool) -> i32 {
     let t0 = std::time::Instant::now();
     let id_mode = match cfg.raw.str("idMode", Some("deterministic")).unwrap_or_default().as_str() {
         "deterministic" => IdMode::Deterministic,
@@ -195,8 +244,11 @@ fn run_output(cfg: Config, files: &[String], mode: Mode, stats_json: Option<&str
     }
 
     let table = Arc::new(Mutex::new(FilesTable::default()));
-    engine.shard.writer = Some(Box::new(InplaceWriter::new(table.clone(), es.clone())));
-    engine.shard.doc_ctx = DocCtx::new(id_mode, &node, true);
+    {
+        let (table, es) = (table.clone(), es.clone());
+        let wf: ark_ingest::engine::WriterFactory = Arc::new(move || Box::new(InplaceWriter::new(table.clone(), es.clone())));
+        engine.set_output(Some(wf), DocCtx::new(id_mode, &node, true));
+    }
 
     let live = Arc::new(LiveCounters::default());
     {
@@ -225,7 +277,7 @@ fn run_output(cfg: Config, files: &[String], mode: Mode, stats_json: Option<&str
         } else {
             esout::quick_fingerprint(&abs).unwrap_or_else(|_| esout::path_fingerprint(&abs, size))
         };
-        engine.shard.doc_ctx.provenance.push(prov);
+        engine.add_provenance(prov);
         {
             let mut t = table.lock().unwrap();
             if t.files.len() <= idx {
@@ -262,6 +314,9 @@ fn run_output(cfg: Config, files: &[String], mode: Mode, stats_json: Option<&str
         eprintln!("INFO - {line}");
     }
     publish_counters(&live, &engine, true);
+    if mem_rep {
+        mem_report(&engine);
+    }
 
     // ---- drain: every doc acknowledged (or dead-lettered) before the final stats/refresh
     let sink_stats = if let Some(c) = &es {
@@ -278,7 +333,7 @@ fn run_output(cfg: Config, files: &[String], mode: Mode, stats_json: Option<&str
         None
     };
     drop(es_sink);
-    engine.shard.writer = None;
+    engine.release_writers();
     if let Some(c) = es {
         match Arc::try_unwrap(c) {
             Ok(c) => {
@@ -307,7 +362,7 @@ fn run_output(cfg: Config, files: &[String], mode: Mode, stats_json: Option<&str
         // fragments merged into a reassembled datagram (counted once in sessions) or dropped by frag limits
         discards.push(("ip_fragments_merged_or_dropped".into(), frag_other - frags_pending));
     }
-    let shard = &engine.shard.stats;
+    let shard = &engine.shard_totals();
     // configured discards of the rules engine (_dontSaveSPI sessions, _dropBy* ops)
     for (k, n) in [("dont_save_spi", shard.dont_save_spi_packets), ("drop_by_rule", shard.drop_by_rule_packets)] {
         if n > 0 {
@@ -324,7 +379,7 @@ fn run_output(cfg: Config, files: &[String], mode: Mode, stats_json: Option<&str
     if let Some(t) = &engine.tap {
         eprintln!("INFO - {}", t.summary());
     }
-    let docs_built = engine.shard.doc_ctx.saved + tap_docs;
+    let docs_built = shard.saved + tap_docs;
     let (ok, dup, dead) = match &sink_stats {
         Some(s) => (s.docs_ok, s.dup, s.dead_lettered),
         None => (0, 0, 0),
@@ -376,7 +431,7 @@ fn run_output(cfg: Config, files: &[String], mode: Mode, stats_json: Option<&str
             "discards": dj,
             "balanced": balanced,
             "docs_built": docs_built,
-            "doc_bytes": engine.shard.doc_ctx.saved_bytes,
+            "doc_bytes": shard.saved_bytes,
             "docs_ok": ok,
             "docs_dup": dup,
             "docs_dead_lettered": dead,
@@ -409,14 +464,15 @@ fn publish_counters(live: &LiveCounters, e: &Engine, scan: bool) {
     let r = Ordering::Relaxed;
     live.packets.store(e.totals.packets_read, r);
     live.bytes.store(e.totals.bytes_read, r);
-    live.written_bytes.store(e.shard.stats.written_bytes, r);
-    live.sessions.store(e.shard.doc_ctx.saved, r);
-    live.session_bytes.store(e.shard.doc_ctx.saved_bytes, r);
+    let t = e.shard_totals();
+    live.written_bytes.store(t.written_bytes, r);
+    live.sessions.store(t.saved, r);
+    live.session_bytes.store(t.saved_bytes, r);
     live.frags_dropped.store(e.decoder.stats.dropped_frags, r);
     if scan {
-        live.monitoring.store(e.shard.session_count() as u64, r);
+        live.monitoring.store(t.sessions, r);
         live.frags.store(e.decoder.frags_pending(), r);
-        for (a, c) in live.ses.iter().zip(e.shard.ses_counts()) {
+        for (a, c) in live.ses.iter().zip(t.ses) {
             a.store(c as u64, r);
         }
     }

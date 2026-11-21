@@ -27,6 +27,7 @@ struct F {
 static ST: OnceLock<F> = OnceLock::new();
 
 #[derive(Clone)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct WebSocket {
     buf: ParserBuf,
     payload_bytes: u64,
@@ -220,6 +221,7 @@ fn register_sub(s: &mut Session, _uw: &'static str, data: &[u8], which: usize) {
 }
 
 pub fn init(c: &mut ParserInit) {
+    crate::spill::register_parser::<WebSocket>();
     let fl = &mut *c.fields;
     let opcode = fl.define("websocket", "termfield", "websocket.opcode", "Opcode", "websocket.opcode", "WebSocket frame opcode (Text, Binary, Ping, Pong, Close, ...)", StrGHash, CNT);
     let close_code = fl.define("websocket", "integer", "websocket.closeCode", "Close Code", "websocket.closeCode", "WebSocket close status code", IntGHash, CNT);

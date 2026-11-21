@@ -138,6 +138,7 @@ fn process_pdu(s: &mut Session, data: &[u8]) {
 }
 
 #[derive(Default)]
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Dcerpc {
     pb: ParserBuf,
 }
@@ -224,6 +225,7 @@ const INTERFACES: &[(&str, &str)] = &[
 ];
 
 pub fn init(c: &mut ParserInit) {
+    crate::spill::register_parser::<Dcerpc>();
     for (uuid, name) in INTERFACES {
         c.register_sub("dcerpc", uuid.as_bytes(), add_protocol_sub, name);
     }

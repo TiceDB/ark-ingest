@@ -202,14 +202,17 @@ pub enum IdMode {
     Deterministic,
 }
 
+/// Input-file provenance table shared by the dispatcher (appends) and the shards (reads).
+pub type Provenance = std::sync::Arc<std::sync::RwLock<Vec<[u8; 32]>>>;
+
 /// Per-shard document context: id generation and save accounting.
 #[derive(Default)]
 pub struct DocCtx {
     pub id_mode: IdMode,
     /// Interface/node identity mixed into deterministic ids.
     pub node: String,
-    /// Per stream file index: 32-byte provenance (content fingerprint of the input file).
-    pub provenance: Vec<[u8; 32]>,
+    /// Per stream file index: 32-byte provenance (content fingerprint of the input file), shared by shards.
+    pub provenance: Provenance,
     /// Skip sessions without recorded packet positions (Arkime's non-dryrun rule).
     pub require_pos: bool,
     rand_seed: [u8; 32],
@@ -233,6 +236,24 @@ impl DocCtx {
         }
         let pid = (std::process::id() & 0xffff) as u16;
         DocCtx { id_mode, node: node.to_string(), require_pos, rand_seed: seed, pid: pid.to_le_bytes(), ..Default::default() }
+    }
+
+    /// Context for shard `k`: same settings and provenance table, own random stream, zero counters.
+    pub fn for_shard(&self, k: usize) -> DocCtx {
+        let mut seed = self.rand_seed;
+        seed[0] ^= k as u8;
+        seed[1] ^= (k >> 8) as u8;
+        DocCtx {
+            id_mode: self.id_mode,
+            node: self.node.clone(),
+            provenance: self.provenance.clone(),
+            require_pos: self.require_pos,
+            rand_seed: seed,
+            rand_ctr: 0,
+            pid: self.pid,
+            saved: 0,
+            saved_bytes: 0,
+        }
     }
 
     fn make_id(&mut self, suffix: &str, s: &Session) -> String {
@@ -259,7 +280,7 @@ impl DocCtx {
                 h.update(key);
                 h.update(&s.first_packet.sec.to_le_bytes());
                 h.update(&s.first_packet.usec.to_le_bytes());
-                let prov = self.provenance.get(s.first_file_idx as usize).copied().unwrap_or([0; 32]);
+                let prov = self.provenance.read().map(|v| v.get(s.first_file_idx as usize).copied()).ok().flatten().unwrap_or([0; 32]);
                 h.update(&prov);
                 h.update(&s.first_file_pos.to_le_bytes());
                 h.update(&s.segments.to_le_bytes());
@@ -290,7 +311,7 @@ pub fn save_session(cfg: &Config, ctx: &mut DocCtx, s: &mut Session, final_: boo
     if s.stop_spi {
         return None;
     }
-    if ctx.require_pos && s.file_pos.is_empty() {
+    if ctx.require_pos && s.pos.is_empty() {
         return None;
     }
     if s.packets[0] + s.packets[1] < s.min_saving as u32 {
@@ -453,13 +474,14 @@ pub fn save_session(cfg: &Config, ctx: &mut DocCtx, s: &mut Session, final_: boo
     if let RootId::Id(r) = &s.root_id {
         push(&mut out, &format!("\"rootId\":\"{r}\","));
     }
+    let (file_pos, file_len, file_num) = s.pos.decode(cfg.enable_packet_len);
     push(&mut out, "\"packetPos\":[");
     if cfg.gap_packet_pos {
         let (mut last, mut lastgap) = (0i64, 0i64);
         // The viewer does not reset its last gap on a file marker, so the first value after a
         // marker must never be the "same gap" 0 (cannot happen for real offsets, which are >= 24).
         let mut after_marker = false;
-        for (i, &fpos) in s.file_pos.iter().enumerate() {
+        for (i, &fpos) in file_pos.iter().enumerate() {
             if i != 0 {
                 out.push(b',');
             }
@@ -480,7 +502,7 @@ pub fn save_session(cfg: &Config, ctx: &mut DocCtx, s: &mut Session, final_: boo
             }
         }
     } else {
-        for (i, fpos) in s.file_pos.iter().enumerate() {
+        for (i, fpos) in file_pos.iter().enumerate() {
             if i != 0 {
                 out.push(b',');
             }
@@ -490,7 +512,7 @@ pub fn save_session(cfg: &Config, ctx: &mut DocCtx, s: &mut Session, final_: boo
     push(&mut out, "],");
     if cfg.enable_packet_len {
         push(&mut out, "\"packetLen\":[");
-        for (i, l) in s.file_len.iter().enumerate() {
+        for (i, l) in file_len.iter().enumerate() {
             if i != 0 {
                 out.push(b',');
             }
@@ -499,7 +521,7 @@ pub fn save_session(cfg: &Config, ctx: &mut DocCtx, s: &mut Session, final_: boo
         push(&mut out, "],");
     }
     push(&mut out, "\"fileId\":[");
-    for (i, n) in s.file_num.iter().enumerate() {
+    for (i, n) in file_num.iter().enumerate() {
         if i != 0 {
             out.push(b',');
         }
@@ -509,10 +531,14 @@ pub fn save_session(cfg: &Config, ctx: &mut DocCtx, s: &mut Session, final_: boo
 
     let fps = s.first_packet.sec;
     let mut in_group: Option<&str> = None;
-    for &pos in &reg.sorted {
-        if pos >= s.fields.len() || s.fields[pos].is_none() {
-            continue;
-        }
+    // the session's fields in emission (db name) order
+    // Next present field in emission order each time: [override-ips] lookups below may add fields (tags).
+    let mut last_rank: i64 = -1;
+    let mut drop_pos: Vec<usize> = Vec::new();
+    loop {
+        let next = s.fields.iter().map(|f| (reg.rank[f.pos()], f.pos())).filter(|&(r, _)| r as i64 > last_rank).min();
+        let Some((r, pos)) = next else { break };
+        last_rank = r as i64;
         let info = &reg.infos[pos];
         let fl = info.flags;
         if fl & (flags::DISABLED | flags::NOSAVE) != 0 {
@@ -535,7 +561,7 @@ pub fn save_session(cfg: &Config, ctx: &mut DocCtx, s: &mut Session, final_: boo
         let cnt = fl & flags::CNT != 0;
         // [override-ips] lookups may add tags/ops to the session: resolve them before borrowing the field.
         let ip_geos: Option<Vec<GeoInfo>> = if crate::ipconf::has_overrides() {
-            let addrs: Vec<[u8; 16]> = match &s.fields[pos].as_ref().unwrap().val {
+            let addrs: Vec<[u8; 16]> = match &s.fields.get(pos).expect("field").val {
                 FieldVal::Ip(a) => vec![*a],
                 FieldVal::IpGHash(m) => m.iter().take(2000).copied().collect(),
                 _ => Vec::new(),
@@ -544,7 +570,7 @@ pub fn save_session(cfg: &Config, ctx: &mut DocCtx, s: &mut Session, final_: boo
         } else {
             None
         };
-        let f = s.fields[pos].as_ref().unwrap();
+        let f = s.fields.get(pos).expect("field");
         match &f.val {
             FieldVal::Int(i) => push(&mut out, &format!("\"{db}\":{i},")),
             FieldVal::Str(v) => {
@@ -720,15 +746,16 @@ pub fn save_session(cfg: &Config, ctx: &mut DocCtx, s: &mut Session, final_: boo
             }
         }
         // Objects are always consumed by a save.
-        if free_field || matches!(f.val, FieldVal::Object(_)) {
-            if free_field {
-                s.fields[pos] = None;
-            } else if let Some(Some(f)) = s.fields.get_mut(pos)
-                && let FieldVal::Object(m) = &mut f.val
-            {
-                m.clear();
-            }
+        if free_field {
+            drop_pos.push(pos);
+        } else if matches!(f.val, FieldVal::Object(_))
+            && let Some(FieldVal::Object(m)) = s.fields.get_mut(pos).map(|f| &mut f.val)
+        {
+            m.clear();
         }
+    }
+    if !drop_pos.is_empty() {
+        s.fields.retain(|f| !drop_pos.contains(&f.pos()));
     }
     if in_group.is_some() {
         rewind(&mut out);
@@ -755,9 +782,9 @@ mod tests {
             s
         };
         let mut a = DocCtx::new(IdMode::Deterministic, "node1", true);
-        a.provenance.push([7; 32]);
+        a.provenance.write().unwrap().push([7; 32]);
         let mut b = DocCtx::new(IdMode::Deterministic, "node1", true);
-        b.provenance.push([7; 32]);
+        b.provenance.write().unwrap().push([7; 32]);
         let (s1, mut s2) = (mk(), mk());
         let id = a.make_id("231114", &s1);
         assert_eq!(id, b.make_id("231114", &s2));
