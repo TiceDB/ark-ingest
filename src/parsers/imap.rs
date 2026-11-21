@@ -84,9 +84,7 @@ fn parse_header_line(s: &mut Session, line: &[u8]) {
     let fl = f();
     if len > 5 && ci(line, b"From:") {
         parse_email_address(s, fl.src, &line[5..]);
-    } else if len > 3 && ci(line, b"To:") {
-        parse_email_address(s, fl.dst, &line[3..]);
-    } else if len > 3 && ci(line, b"Cc:") {
+    } else if len > 3 && (ci(line, b"To:") || ci(line, b"Cc:")) {
         parse_email_address(s, fl.dst, &line[3..]);
     } else if len > 8 && ci(line, b"Subject:") {
         let mut i = 8;
