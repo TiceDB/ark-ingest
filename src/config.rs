@@ -248,7 +248,7 @@ pub struct Config {
     pub timeout_exact: bool,
     /// `memoryBudget`: bytes, `NNN[kmg]` or `NN%` of the cgroup limit / host RAM (default 80%).
     pub memory_budget: String,
-    /// `spillDir`: directory for per-shard spill files (default: system temp dir).
+    /// `spillDir`: directory for per-shard spill files (default /var/tmp; must not be a tmpfs).
     pub spill_dir: String,
     /// `spillForce`: spill every session after every packet (test mode).
     pub spill_force: bool,
@@ -453,7 +453,10 @@ impl Config {
                 o => return Err(format!("timeoutMode must be exact or arkime, not '{o}'")),
             },
             memory_budget: raw.str("memoryBudget", Some("80%")).unwrap_or_default(),
-            spill_dir: raw.str("spillDir", None).unwrap_or_else(|| std::env::temp_dir().to_string_lossy().into_owned()),
+            // /tmp is often a tmpfs (RAM): default to /var/tmp, which is disk-backed on common systems
+            spill_dir: raw.str("spillDir", None).unwrap_or_else(|| {
+                if std::path::Path::new("/var/tmp").is_dir() { "/var/tmp".to_string() } else { std::env::temp_dir().to_string_lossy().into_owned() }
+            }),
             spill_force: raw.boolean("spillForce", false),
             frags_timeout: raw.int("fragsTimeout", 60 * 8, 60, 0xffff),
             max_frags: raw.int("maxFrags", 10000, 100, 0xffffff),

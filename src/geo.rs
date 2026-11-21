@@ -6,10 +6,20 @@ use std::sync::OnceLock;
 
 use maxminddb::{PathElement, Reader};
 
+/// The databases are memory-mapped: their pages are clean page cache the kernel can drop under
+/// memory pressure (a 60 MB City database read into the heap would be an unspillable floor).
+type Db = Reader<maxminddb::Mmap>;
+
+/// Open a MaxMind database by mapping it.
+fn open_db(path: &str) -> Result<Db, maxminddb::MaxMindDbError> {
+    // SAFETY: the database file is not modified while we run (same contract as Arkime's mmap use).
+    unsafe { Reader::open_mmap(path) }
+}
+
 pub struct GeoDb {
-    country: Option<Reader<Vec<u8>>>,
+    country: Option<Db>,
     country_is_city: bool,
-    asn: Option<Reader<Vec<u8>>>,
+    asn: Option<Db>,
     rirs: Vec<Option<String>>,
     /// bitlen -> (prefix bits -> vendor), longest prefix first
     oui: Vec<(u32, HashMap<u64, String>)>,
@@ -187,12 +197,12 @@ impl GeoDb {
     pub fn load(country: &[String], asn: &[String], rir: Option<&str>, oui: Option<&str>) -> Result<GeoDb, String> {
         let mut db = GeoDb::empty();
         if let Some(c) = country.first() {
-            let r = Reader::open_readfile(c).map_err(|e| format!("Couldn't initialize Country file {c} error {e}"))?;
+            let r = open_db(c).map_err(|e| format!("Couldn't initialize Country file {c} error {e}"))?;
             db.country_is_city = r.metadata().database_type.contains("City");
             db.country = Some(r);
         }
         if let Some(a) = asn.first() {
-            db.asn = Some(Reader::open_readfile(a).map_err(|e| format!("Couldn't initialize ASN file {a} error {e}"))?);
+            db.asn = Some(open_db(a).map_err(|e| format!("Couldn't initialize ASN file {a} error {e}"))?);
         }
         if let Some(r) = rir {
             db.rirs = load_rir(r)?;
