@@ -111,6 +111,7 @@ pub fn init_globals(cfg: &Config) -> Result<(), String> {
     // plugins (WISE bootstraps its fields), extraOps/override/packet-drop tables, rules, then the remap table
     crate::wise::init(cfg)?;
     crate::ipconf::init(cfg, &cfg.extra_ops)?;
+    crate::ipconf::init_filename_ops(cfg)?;
     crate::rules::init(cfg)?;
     crate::fieldops::load_remap(cfg);
     Ok(())
@@ -225,6 +226,8 @@ pub struct Engine {
     file_seen: Vec<bool>,
     /// Input-file provenance (shared with every shard's DocCtx).
     pub provenance: Provenance,
+    /// `filenameOps` per input file (shared with every shard's DocCtx).
+    pub file_ops: crate::ipconf::FileOps,
     stuck_secs: u64,
     stuck_warned: bool,
     stuck_until: Option<std::time::Instant>,
@@ -309,8 +312,10 @@ impl Engine {
         }
         let cfg = Arc::new(cfg);
         let provenance: Provenance = Default::default();
+        let file_ops: crate::ipconf::FileOps = Default::default();
         let mut doc_ctx = DocCtx::default();
         doc_ctx.provenance = provenance.clone();
+        doc_ctx.file_ops = file_ops.clone();
         let mut e = Engine {
             decoder: Decoder::new(cfg.clone()),
             cfg: cfg.clone(),
@@ -333,6 +338,7 @@ impl Engine {
             main_writer: None,
             file_seen: Vec::new(),
             provenance,
+            file_ops,
             stuck_secs: cfg.raw.int("stuckSeconds", 30, 1, 86400) as u64,
             stuck_warned: false,
             stuck_until: None,
@@ -352,6 +358,7 @@ impl Engine {
     /// ES / dry-run output: per-shard pcap writers and the document id context. Call before the first packet.
     pub fn set_output(&mut self, wf: Option<WriterFactory>, mut ctx: DocCtx) {
         ctx.provenance = self.provenance.clone();
+        ctx.file_ops = self.file_ops.clone();
         self.main_writer = wf.as_ref().map(|f| f());
         if let Some(sh) = self.inline.as_mut() {
             sh.writer = wf.as_ref().map(|f| f());
@@ -359,6 +366,11 @@ impl Engine {
         }
         self.writer_factory = wf;
         self.doc_ctx = ctx;
+    }
+
+    /// Input file `idx` is `path` (selects its `filenameOps`). Call before its first packet.
+    pub fn set_input_name(&self, idx: u32, path: &str) {
+        crate::ipconf::set_input_file(&self.file_ops, idx, path);
     }
 
     /// Register the provenance (content fingerprint) of the next input file.
@@ -593,6 +605,7 @@ impl Engine {
     /// Process a whole file as part of the current stream (sessions continue across files).
     pub fn file(&mut self, path: &str, file_idx: u32, sink: &mut dyn DocSink) -> Result<FileResult, String> {
         let mut r = PcapReader::open(path).map_err(|e| format!("{path}: {e}"))?;
+        self.set_input_name(file_idx, path);
         let mut res = self.stream(&mut r, file_idx, sink);
         let st = &r.stats;
         if let Some(e) = &st.error {
