@@ -75,7 +75,10 @@ pub async fn create_reparse(st: &AppState, req: &ReparseRequest) -> Result<Value
         .execute(
             "UPDATE files_ledger f SET status = 'queued', reparse_job_id = $2, lease_gen = NULL,
                  completed_at = NULL, updated_at = now()
-             WHERE f.interface_id = $1 AND f.status IN ('done','done_with_warnings','done_with_errors')
+             WHERE f.interface_id = $1
+               AND (f.status IN ('done','done_with_warnings','done_with_errors')
+                    -- a late file handed back by a worker (lateFilePolicy=reparse-window)
+                    OR (f.status = 'queued' AND f.reparse_job_id IS NULL))
                AND f.first_ts IS NOT NULL AND f.first_ts <= $4 AND COALESCE(f.last_ts, f.first_ts) >= $3
                AND EXISTS (SELECT 1 FROM stream_files sf WHERE sf.file_id = f.id)",
             &[&req.interface, &job, &from_ns, &to_ns],

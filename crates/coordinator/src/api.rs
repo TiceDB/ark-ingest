@@ -3,7 +3,7 @@
 use crate::error::{Error, Result};
 use crate::interfaces;
 use crate::jobs::{self, DeleteRequest, JOB_COLS, ReparseRequest};
-use crate::lease::{self, CompleteRequest, HeartbeatRequest, LeaseRequest, ReleaseRequest};
+use crate::lease::{self, CompleteRequest, FileNumRequest, HeartbeatRequest, LeaseRequest, ReleaseRequest};
 use crate::maxwait;
 use crate::registry::{self, ManifestMessage};
 use crate::state::AppState;
@@ -25,6 +25,7 @@ pub fn router(st: AppState) -> Router {
         .route("/v1/lease/{stream}/heartbeat", post(post_heartbeat))
         .route("/v1/lease/{stream}/complete", post(post_complete))
         .route("/v1/lease/{stream}/release", post(post_release))
+        .route("/v1/lease/{stream}/filenum", post(post_filenum))
         .route("/v1/status", get(status))
         .route("/v1/reparse", post(post_reparse))
         .route("/v1/interfaces", get(list_interfaces))
@@ -137,6 +138,11 @@ async fn post_heartbeat(State(st): State<AppState>, Path(s): Path<String>, body:
 async fn post_complete(State(st): State<AppState>, Path(s): Path<String>, body: axum::body::Bytes) -> Result<Json<Value>> {
     let req: CompleteRequest = parse(&body)?;
     Ok(Json(lease::complete(&st, &s, &req).await?))
+}
+
+async fn post_filenum(State(st): State<AppState>, Path(s): Path<String>, body: axum::body::Bytes) -> Result<Json<Value>> {
+    let req: FileNumRequest = parse(&body)?;
+    Ok(Json(lease::set_file_num(&st, &s, &req).await?))
 }
 
 async fn post_release(State(st): State<AppState>, Path(s): Path<String>, body: axum::body::Bytes) -> Result<Json<Value>> {
