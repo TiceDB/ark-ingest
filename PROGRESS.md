@@ -101,6 +101,22 @@ ptp 8, rdp 8 (+ protocol 1208, tags 164, user 70 values spread over these).
   tagged `wise-failed`; 2 s delay + first 3 POSTs 503 -> 15/15 docs identical to a direct run, no `wise-failed`.
 - Not done: rules reload on file change; `filenameOps`; wise_retry backfill job (needs the control DB).
 
+## Phase 5: memory model + multi-threading (done)
+- Compact sessions: 88 B resident slot + boxed body, fingerprint table, sparse interned fields, varint packet
+  positions, mmapped GeoIP. scan.pcap: heap/session 3390 -> 605 B, RSS/session 3696 -> 636 B,
+  peak RSS 1.95 GB -> 339 MB.
+- Multi-threading: `packetThreads=N` shard threads behind a read/decode/dispatch thread; broadcast stream clock;
+  `timeoutMode` exact/arkime/auto. Corpus and bench files: identical document multisets for 1/2/4 shards.
+- Memory budget (`memoryBudget`, cgroup aware), tracking allocator with subsystem tags + Python heap, pressure
+  levels, admission control that never deadlocks or aborts.
+- Spill: per-shard postcard+zstd spill file, LRU, transparent restore; all 61 parser/object types registered
+  (unspillable_total = 0 on the corpus with --spill-force; Python parsers/attrs stay in RAM and are counted).
+- Tests: `--spill-force` corpus byte-identical; 1/2/4 shards (also with --spill-force) identical sorted output;
+  cgroup runs (scripts/cgroup-run.sh) scan 25%/50%, mixed 50%, scan5 at 2 GB: no OOM, identical output
+  (numbers in bench/NOTES.md).
+- Open: throughput penalty of heavy spilling (mixed at 50%: 8.5x wall time; RSS-driven pressure overshoots
+  because of malloc fragmentation); exact-mode sweep caps cannot reproduce Arkime's per-packet caps with N>1.
+
 ## Next
 - Port protocol parsers against `src/parsers` (see ARCHITECTURE.md), starting with http, tls/certs, dns, smtp.
 - Shared parser helpers: ASN.1 BER, NTLM decode, basic magic sniffing.

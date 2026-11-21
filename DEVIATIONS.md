@@ -20,6 +20,12 @@ or where Arkime behaviour looks like a bug that we currently *match*.
 | Array order of hash-backed fields | uthash/glib bucket order | insertion order (JSON arrays compare equal after sorting) |
 | End-of-input flush order | hash bucket order | session creation order |
 | Idle-thread extra timeout sweeps | depend on thread scheduling | exactly one `process_commands` per packet (deterministic) |
+| Timeout clock with several packet threads | each thread uses its own last packet time (idle threads never expire sessions) | the dispatcher's stream clock is broadcast to every shard on each change |
+| Timeout sweep caps (`timeoutMode=exact`, default when `packetThreads>1`) | per packet at most 10 sessions per idle/closing queue, 50 mid-saves, 10 timers | uncapped: every expired session is handled at the same clock value, so output is identical for any shard count. Differs when many sessions expire in the same second: Arkime first mid-saves a session (cap 50) that is also idle-expired (cap 10), producing an extra segment. mixed.pcap `--tests`: Arkime/`arkime` mode 369,164 docs incl. 178,328 spurious mid-save segments, `exact` 280,000 docs (in ES/dry-run mode both emit 280,000 docs since the empty second segment has no packets, but mid-saved docs carry `rootId`/`segmentCnt`). Corpus: only `arkime_synthetic` differs. `timeoutMode=arkime` (default for one shard) keeps Arkime's behaviour |
+| `maxStreams` | per packet thread, oldest session saved early | unchanged (per shard); with a memory budget, spilling makes it unnecessary |
+| `maxMemPercentage` | process exits when host RAM use exceeds it | `memoryBudget` (default 80% of cgroup limit / RAM): spill idle sessions, then block input; never exits |
+| Files doc creation (ES/dry-run) | at the file's first *written* packet | at the file's first dispatched (decoded) packet, so file numbers are assigned in stream order with any shard count (differs only when that packet is not written, e.g. stopped ESP) |
+| `--tests` document id stand-in (`rootId`) | random | sha1 over the session id, first packet time and the stream sequence number of its first packet |
 | `@timestamp` | wall clock | wall clock (unchanged) |
 | `everyPacket` rules | parsed, never run | run for every packet (BPF on the raw packet, ops on its session) |
 | WISE failures | request retried once, then results dropped silently | retried with backoff until `wiseMaxHold` (600 s); then the document is saved with tag `wise-failed` |

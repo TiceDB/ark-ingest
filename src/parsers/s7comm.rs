@@ -98,6 +98,7 @@ fn parse_pdu(s: &mut Session, b: &mut Bsb) {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct S7comm {
     pb: ParserBuf,
 }
@@ -180,6 +181,7 @@ fn classify(s: &mut Session, d: &[u8], _w: usize, _uw: &'static str) {
 }
 
 pub fn init(c: &mut ParserInit) {
+    crate::spill::register_parser::<S7comm>();
     c.tcp("s7comm", "", 0, b"\x03\x00", classify);
     let r = &mut *c.fields;
     let (t, fl) = (FieldType::IntGHash, flags::CNT);

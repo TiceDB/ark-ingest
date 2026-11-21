@@ -286,6 +286,7 @@ fn sa_v2(s: &mut Session, b: &mut Bsb) {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Ike;
 
 impl Parser for Ike {
@@ -427,6 +428,7 @@ fn classify(s: &mut Session, d: &[u8], _w: usize, _uw: &'static str) {
 }
 
 pub fn init(c: &mut ParserInit) {
+    crate::spill::register_parser::<Ike>();
     let mut d = |exp: &str, fr: &str, db: &str, help: &str| c.fields.define("isakmp", "termfield", exp, fr, db, help, FieldType::StrGHash, flags::CNT);
     let initiator_spi = d("isakmp.initiator-spi", "Initiator SPI", "isakmp.initiatorSpi", "ISAKMP initiator security parameter index");
     let responder_spi = d("isakmp.responder-spi", "Responder SPI", "isakmp.responderSpi", "ISAKMP responder security parameter index");

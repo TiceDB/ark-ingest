@@ -38,6 +38,7 @@ fn validate_client_hardreset(d: &[u8]) -> i32 {
     h
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct OpenVpn {
     tls: ParserBuf,
     tcp: Option<ParserBuf>,
@@ -188,6 +189,7 @@ fn tcp_classify(s: &mut Session, d: &[u8], _w: usize, _uw: &'static str) {
 }
 
 pub fn init(c: &mut ParserInit) {
+    crate::spill::register_parser::<OpenVpn>();
     c.udp("openvpn", "", 0, b"\x38", udp_classify);
     c.tcp("openvpn", "", 0, b"\x00\x0e\x38", tcp_classify);
     c.tcp("openvpn", "", 0, b"\x00\x26\x38", tcp_classify);

@@ -92,6 +92,7 @@ fn protocol_sub(s: &mut Session, uw: &'static str, _d: &[u8], _which: usize) -> 
     ParserRc::Continue
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct M3ua {
     m2ua: bool,
 }
@@ -141,6 +142,7 @@ fn classify_m3ua(s: &mut Session, d: &[u8], _w: usize, _uw: &'static str) {
 }
 
 pub fn init(c: &mut ParserInit) {
+    crate::spill::register_parser::<M3ua>();
     c.sctp_protocol("m2ua", "", 2, classify_m2ua);
     c.sctp_protocol("m3ua", "", 3, classify_m3ua);
     c.register_sub_rc("m3ua", b"04", protocol_sub, "tup");

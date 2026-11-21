@@ -29,6 +29,7 @@ const MSG_TYPES: [&str; 14] = [
     "management",
 ];
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Ptp;
 
 impl Parser for Ptp {
@@ -77,6 +78,7 @@ fn classify(s: &mut Session, d: &[u8], _w: usize, _uw: &'static str) {
 }
 
 pub fn init(c: &mut ParserInit) {
+    crate::spill::register_parser::<Ptp>();
     let msg_type = c.fields.define("ptp", "termfield", "ptp.msgType", "Message Type", "ptp.msgType", "PTP message type", FieldType::StrGHash, flags::CNT);
     let clock_id = c.fields.define("ptp", "termfield", "ptp.clockId", "Clock ID", "ptp.clockId", "PTP source clock identity", FieldType::StrGHash, flags::CNT);
     let _ = FIELDS.set(F { msg_type, clock_id });

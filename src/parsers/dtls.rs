@@ -159,6 +159,7 @@ fn handshake(s: &mut Session, typ: u8, data: &[u8]) {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Dtls {
     pb: ParserBuf,
 }
@@ -238,6 +239,7 @@ fn classify(s: &mut Session, data: &[u8], _which: usize, _uw: &'static str) {
 }
 
 pub fn init(c: &mut ParserInit) {
+    crate::spill::register_parser::<Dtls>();
     c.udp("dtls", "", 0, b"\x16\x01\x00", classify);
     c.udp("dtls", "", 0, b"\x16\xfe\xff", classify);
     c.udp("dtls", "", 0, b"\x16\xfe\xfe", classify);
