@@ -23,6 +23,10 @@ spec:
           readinessProbe:
             exec: { command: ["pg_isready", "-U", "arkingest"] }
             periodSeconds: 5
+            # the kind node is CPU-starved during load tests: a slow pg_isready must not drop the
+            # only Postgres from the Service (coordinators then get "connection refused")
+            timeoutSeconds: 10
+            failureThreshold: 12
           resources:
             requests: { cpu: 50m, memory: 64Mi }
             limits: { memory: 256Mi }
