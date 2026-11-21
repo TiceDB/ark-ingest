@@ -705,6 +705,9 @@ impl Session {
                         FieldVal::StrGHash(m)
                     }
                 });
+                if let Some(rv) = rule_v {
+                    crate::rules::field_set(self, pos, crate::rules::SetVal::Str(&rv));
+                }
                 return true;
             }
             Some(FieldVal::Str(_)) => {}
@@ -836,6 +839,9 @@ impl Session {
                         FieldVal::IntHash(s)
                     }
                 });
+                if crate::rules::field_set_enabled(pos) {
+                    crate::rules::field_set(self, pos, crate::rules::SetVal::Int(i as u32));
+                }
                 return true;
             }
             Some(FieldVal::Int(_)) => {}
@@ -890,6 +896,9 @@ impl Session {
                         FieldVal::FloatGHash(s)
                     }
                 });
+                if crate::rules::field_set_enabled(pos) {
+                    crate::rules::field_set(self, pos, crate::rules::SetVal::Float(f.to_bits()));
+                }
                 return true;
             }
             Some(FieldVal::Float(_)) | Some(FieldVal::FloatArray(_)) => {}
@@ -937,6 +946,9 @@ impl Session {
                         FieldVal::IpGHash(s)
                     }
                 });
+                if crate::rules::field_set_enabled(pos) {
+                    crate::rules::field_set(self, pos, crate::rules::SetVal::Ip(&v));
+                }
                 return true;
             }
             Some(FieldVal::Ip(_)) => {}
