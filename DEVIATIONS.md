@@ -44,3 +44,10 @@ or where Arkime behaviour looks like a bug that we currently *match*.
 * isakmp.c: CERT payloads go to the named function `tls_process_single_certificate` (registered by the tls group via
   `ParserInit::add_named_func`); without it IKE certificates produce no cert fields.
 * camel.c: the TBCD digit buffer is 32 bytes incl. NUL; 32+ digit numbers overflow and are dropped (matched).
+* adb.c: on port 5037, a client-server frame whose 4-byte length is not hex clears `isClientServer` but keeps the
+  buffered bytes, which are then parsed as transport messages (usually dropped by the magic check).
+* bacnet.c: object-name extraction scans byte-by-byte for anything that looks like a CharacterString tag, so a
+  property value byte 0x38-0x3f/0x70-0x77 can produce a bogus `bacnet.objectName`.
+* synchrophasor.c: the UDP parser unregisters on the first datagram that is shorter than 16 bytes or lacks the 0xAA sync.
+* opcua.c: SenderCertificate parsing needs the certs parser to register "tls_process_single_certificate" via
+  `add_named_func` (until then `cert` fields from OPN messages are missing).

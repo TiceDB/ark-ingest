@@ -5,4 +5,6 @@ pub mod bsb;
 pub mod ntlm;
 
 #[cfg(test)]
+pub mod testkit;
+#[cfg(test)]
 pub mod testutil;
