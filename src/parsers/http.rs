@@ -342,6 +342,7 @@ fn gstr_append(g: &mut Option<Vec<u8>>, at: &[u8]) {
 
 /// Per-session HTTP state (`HTTPInfo_t`).
 #[derive(Clone)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Http {
     url: Option<Vec<u8>>,
     host: Option<Vec<u8>>,
@@ -353,8 +354,11 @@ pub struct Http {
     pos: [FieldId; 2],
     parsers: [HttpParser; 2],
     method_counts: [u16; HTTP_MAX_METHOD + 1],
+    #[serde(with = "crate::spill::with::hash2")]
     md5: [Md5; 2],
+    #[serde(with = "crate::spill::with::opt_hash2")]
     sha256: [Option<Sha256>; 2],
+    #[serde(with = "crate::spill::with::opt_static_str2")]
     magic: [Option<&'static str>; 2],
     w_parsers: u8,
     in_header: u8,
@@ -991,6 +995,7 @@ fn load_header(
 }
 
 pub fn init(c: &mut ParserInit) {
+    crate::spill::register_parser::<Http>();
     magic::init(c.cfg);
     let raw = &c.cfg.raw;
     let sha = raw.boolean("supportSha256", false);

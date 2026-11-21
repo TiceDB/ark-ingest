@@ -20,6 +20,7 @@ fn f() -> &'static Fields {
 }
 
 #[derive(Clone, Default)]
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Ftp {
     line: [Vec<u8>; 2],
     server_which: usize,
@@ -29,11 +30,7 @@ struct Ftp {
 
 /// `arkime_field_free_one`
 fn free_one(s: &mut Session, id: FieldId) {
-    if let Some(pos) = id.idx()
-        && let Some(slot) = s.fields.get_mut(pos)
-    {
-        *slot = None;
-    }
+    s.clear_field(id);
 }
 
 impl Ftp {
@@ -169,6 +166,7 @@ fn classify(s: &mut Session, d: &[u8], which: usize, _uw: &'static str) {
 }
 
 pub fn init(c: &mut ParserInit) {
+    crate::spill::register_parser::<Ftp>();
     use FieldType::*;
     use flags::*;
     let r = &mut *c.fields;

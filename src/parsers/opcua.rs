@@ -67,6 +67,7 @@ fn parse_opn(s: &mut Session, p: &[u8]) {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Opcua {
     pb: ParserBuf,
 }
@@ -118,6 +119,7 @@ fn classify(s: &mut Session, d: &[u8], _w: usize, _uw: &'static str) {
 }
 
 pub fn init(c: &mut ParserInit) {
+    crate::spill::register_parser::<Opcua>();
     c.tcp("opcua", "", 0, b"HELF", classify);
     let r = &mut *c.fields;
     let endpoint_url = r.define(
