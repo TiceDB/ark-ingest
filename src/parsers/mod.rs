@@ -37,6 +37,8 @@ pub trait Parser: Send {
 
 pub struct ParserSlot {
     pub name: &'static str,
+    /// Identity used by `register_parser_uw` (Arkime dedups on (func, uw)).
+    pub uw: u64,
     pub parser: Option<Box<dyn Parser>>,
     pub active: bool,
 }
@@ -52,7 +54,23 @@ impl Session {
             p.free(self);
             return false;
         }
-        self.parsers.push(ParserSlot { name, parser: Some(p), active: true });
+        self.parsers.push(ParserSlot { name, uw: 0, parser: Some(p), active: true });
+        true
+    }
+
+    /// `arkime_parsers_register` with Arkime's duplicate check: when an active parser with the same
+    /// `name` (standing in for the C function pointer) and `uw` is already registered, `p` is dropped
+    /// and true is returned.
+    pub fn register_parser_uw(&mut self, name: &'static str, uw: u64, p: Box<dyn Parser>) -> bool {
+        if self.parsers.iter().any(|s| s.active && s.name == name && s.uw == uw) {
+            return true;
+        }
+        if self.parsers.len() > 30 {
+            let mut p = p;
+            p.free(self);
+            return false;
+        }
+        self.parsers.push(ParserSlot { name, uw, parser: Some(p), active: true });
         true
     }
 
@@ -532,9 +550,12 @@ macro_rules! register_parsers {
     };
 }
 
+pub mod util;
+
 register_parsers! {
     bgp,
     dhcp,
+    dns,
     gtp,
     misc,
 }

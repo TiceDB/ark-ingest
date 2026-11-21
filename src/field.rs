@@ -62,6 +62,15 @@ pub trait FieldObject: Send {
     fn key(&self) -> Vec<u8>;
     /// Append the JSON representation of this object.
     fn save(&self, out: &mut Vec<u8>);
+    /// Arkime's `object_hash` value. When every object of a field provides one, objects are written in
+    /// Arkime's hash-table order (bucket `hash % 13` ascending, hash descending within a bucket).
+    fn hash(&self) -> Option<u32> {
+        None
+    }
+    /// Downcast hook so a parser can update an object it added earlier.
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        None
+    }
 }
 
 #[derive(Clone, Debug)]

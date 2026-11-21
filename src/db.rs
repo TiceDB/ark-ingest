@@ -595,7 +595,15 @@ pub fn save_session(cfg: &Config, s: &mut Session, final_: bool) -> Option<Doc> 
             FieldVal::Object(m) => {
                 push(&mut out, &format!("\"{db}Cnt\":{},", m.len()));
                 push(&mut out, &format!("\"{db}\":["));
-                for o in m.values() {
+                let mut objs: Vec<&dyn crate::field::FieldObject> = m.values().map(|o| o.as_ref()).collect();
+                let hashes: Option<Vec<u32>> = objs.iter().map(|o| o.hash()).collect();
+                if let Some(h) = hashes {
+                    // ArkimeFieldObjectHashStd_t: 13 buckets, each kept in descending hash order.
+                    let mut idx: Vec<usize> = (0..objs.len()).collect();
+                    idx.sort_by_key(|&i| (h[i] % 13, std::cmp::Reverse(h[i])));
+                    objs = idx.into_iter().map(|i| objs[i]).collect();
+                }
+                for o in objs {
                     o.save(&mut out);
                     out.push(b',');
                 }
