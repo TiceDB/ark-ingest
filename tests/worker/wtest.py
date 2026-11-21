@@ -154,7 +154,7 @@ def diff_multisets(a, b, n=2):
 class Env:
     """A coordinator (own Postgres schema, own ES prefix) plus workers."""
 
-    def __init__(self, name, prefix, ttl=4, maxwait=None, init_es=True, extra_cfg='', coord_extra=None):
+    def __init__(self, name, prefix, ttl=4, maxwait=None, init_es=True, extra_cfg='', coord_extra=None, base_ini=None):
         self.name, self.prefix = name, prefix
         self.dir = f'{WORK}/{name}'
         shutil.rmtree(self.dir, ignore_errors=True)
@@ -180,7 +180,7 @@ class Env:
         cfg.update(coord_extra or {})
         with open(f'{self.dir}/coordinator.yaml', 'w') as f:
             json.dump(cfg, f)
-        base = open(f'{REPO}/oracle/compare.ini').read()
+        base = base_ini if base_ini is not None else open(f'{REPO}/oracle/compare.ini').read()
         with open(f'{self.dir}/worker.ini', 'w') as f:
             f.write(base)
             f.write(f'\n[default]\nelasticsearch={ES}\nprefix={prefix}\nenablePacketLen=false\n'
