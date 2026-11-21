@@ -2,7 +2,7 @@
 //! (`capture/writer-simple.c`: writer_simple_write, writer_simple_write_output,
 //! writer_simple_{gzip,zstd}_make_new_block, writer_simple_process_buf).
 
-use crate::crypto::{self, Aes256Ctr, EncryptionInfo, Kek, KeyMaterial};
+use crate::crypto::{self, Aes256Ctr, DekEncoding, EncryptionInfo, Kek, KeyMaterial};
 use ctr::cipher::StreamCipher;
 use libz_sys as z;
 use std::ffi::{c_int, c_void};
@@ -29,10 +29,11 @@ impl Compression {
     pub const ZSTD: Compression = Compression::Zstd { level: 0 };
 }
 
-/// `simpleEncoding=aes-256-ctr` with `simpleDEKEncoding=aes-256-gcm`.
+/// `simpleEncoding=aes-256-ctr` (DEK wrapped per `simpleDEKEncoding`).
 #[derive(Clone, Debug)]
 pub struct Encryption {
     pub kek: Kek,
+    pub dek_encoding: DekEncoding,
     /// Fixed key material (tests); `None` = random like writer-simple.
     pub material: Option<KeyMaterial>,
 }
@@ -293,7 +294,7 @@ impl<W: Write> PcapWriter<W> {
                     Some(m) => m.clone(),
                     None => KeyMaterial::random()?,
                 };
-                let (c, info) = crypto::setup(&e.kek, &m);
+                let (c, info) = crypto::setup(&e.kek, &m, e.dek_encoding);
                 (Some(c), Some(info))
             }
             None => (None, None),
