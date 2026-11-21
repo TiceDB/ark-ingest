@@ -226,6 +226,6 @@ impl DocBuilder {
         let tj: Vec<String> = tags.iter().map(|t| serde_json::to_string(t).unwrap()).collect();
         o.push_str(&format!("\"tagsCnt\":{},\"tags\":[{}]", tags.len(), tj.join(",")));
         o.push('}');
-        Doc { index: format!("{}sessions3-{}", self.cfg.prefix, suffix), id: Some(self.id(&suffix, r)), body: o.into_bytes() }
+        Doc { index: format!("{}{}", self.cfg.sessions_index, suffix), id: Some(self.id(&suffix, r)), body: o.into_bytes() }
     }
 }

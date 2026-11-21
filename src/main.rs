@@ -49,7 +49,7 @@ fn mem_report(e: &Engine) {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: ark-ingest [--tests | --dryrun] [--flows netflow|ipfix|sflow|nfcapd|auto] -c <arkime.ini> [-n <node>] [--stats-json <path>] [-o key=value ...] -r <file> [-r <file> ...]\n\
+        "usage: ark-ingest [--tests | --dryrun] [--flows netflow|ipfix|sflow|nfcapd|auto] -c <arkime.ini> [-n <node>] [--stats-json <path>] [-o key=value ...] [--index-group N] -r <file> [-r <file> ...]\n\
          \n  default mode writes to Elasticsearch (config `elasticsearch`, `prefix`);\n\
          \x20 --tests   Arkime --tests JSON on stderr\n\
          \x20 --dryrun  build every document exactly like ES mode, send nothing\n\
@@ -104,6 +104,12 @@ fn main() {
             "--spill-force" => overrides.push("spillForce=true".into()),
             "--threads" => overrides.push(format!("packetThreads={}", val())),
             "--flows" => flows = Some(val()),
+            // grouped index layout for a single worker (PLAN §4.11): `<prefix>g<NNN>_sessions3-*`
+            "--index-group" => {
+                let g = val();
+                overrides.push("indexMode=grouped".into());
+                overrides.push(format!("indexGroup={g}"));
+            }
             "-t" | "--tag" | "--tags" => tags.push(val()),
             "--op" => ops.push(val()),
             // accepted for command-line compatibility with capture

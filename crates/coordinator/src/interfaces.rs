@@ -9,7 +9,10 @@ use std::collections::BTreeMap;
 use tokio_postgres::Transaction;
 
 const IFACE_CREATE_LOCK: i64 = 0x41524b49; // "ARKI"
-const GROUP_LOCK: i64 = 0x41524b47; // "ARKG"
+pub(crate) const GROUP_LOCK: i64 = 0x41524b47; // "ARKG"
+/// Load reported for a group with a member that is being deleted: nothing new is placed there, so a
+/// dedicated group can be dropped without racing a new member's writes.
+const BLOCKED_LOAD: i64 = 1 << 60;
 
 #[derive(Debug, Clone)]
 pub struct Interface {
@@ -72,9 +75,9 @@ pub async fn ensure(tx: &Transaction<'_>, cfg: &Config, id: &str) -> Result<Inte
 async fn group_loads(tx: &Transaction<'_>, exclude: Option<&str>) -> Result<BTreeMap<i32, i64>> {
     let rows = tx
         .query(
-            "SELECT group_no, COALESCE(sum(bytes_per_day), 0)::bigint FROM interfaces
-             WHERE group_no IS NOT NULL AND ($1::text IS NULL OR id <> $1) GROUP BY group_no",
-            &[&exclude],
+            "SELECT group_no, CASE WHEN bool_or(deleting) THEN $2 ELSE COALESCE(sum(bytes_per_day), 0)::bigint END
+             FROM interfaces WHERE group_no IS NOT NULL AND ($1::text IS NULL OR id <> $1) GROUP BY group_no",
+            &[&exclude, &BLOCKED_LOAD],
         )
         .await?;
     Ok(rows.iter().map(|r| (r.get(0), r.get(1))).collect())
@@ -197,8 +200,17 @@ pub async fn rebalance(st: &AppState) -> Result<Vec<Value>> {
     }
     let mut loads: BTreeMap<i32, i64> =
         members.iter().map(|(g, m)| (*g, m.iter().map(|x| x.1).sum())).collect();
+    let blocked: Vec<i32> = tx
+        .query("SELECT DISTINCT group_no FROM interfaces WHERE deleting AND group_no IS NOT NULL", &[])
+        .await?
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
     let mut to_move = unassigned;
     for (g, m) in &members {
+        if blocked.contains(g) {
+            continue; // being deleted: leave its members alone, place nothing there
+        }
         let mut i = 0;
         while loads[g] > target && m.len() - i > 1 {
             let (id, b) = &m[i];
@@ -206,6 +218,9 @@ pub async fn rebalance(st: &AppState) -> Result<Vec<Value>> {
             to_move.push((id.clone(), *b));
             i += 1;
         }
+    }
+    for g in blocked {
+        loads.insert(g, BLOCKED_LOAD);
     }
     to_move.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     let mut moves = vec![];

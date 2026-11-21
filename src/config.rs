@@ -240,6 +240,8 @@ const KNOWN_KEYS: &[&str] = &[
     "wiseHost", "wisePort", "wiseMaxConns", "wiseMaxRequests", "wiseMaxCache", "wiseCacheSecs",
     "wiseTcpTupleLookups", "wiseUdpTupleLookups", "wiseLogEvery", "wiseRequestTimeout", "wiseExcludeDomains",
     "wiseMaxHold", "wiseMaxParked",
+    // index layout (PLAN §4.11)
+    "indexMode", "indexGroup",
 ];
 
 /// Settings used by the core engine. Parsers read their own keys through `raw`.
@@ -248,6 +250,9 @@ pub struct Config {
     pub raw: RawConfig,
     pub node_name: String,
     pub prefix: String,
+    /// Name of the sessions indices without the time suffix: `<prefix>sessions3-` (`indexMode=shared`)
+    /// or `<prefix>g<NNN>_sessions3-` (`indexMode=grouped`, group from `indexGroup` / `--index-group`).
+    pub sessions_index: String,
     pub rotate: Rotate,
     pub max_packets: u32,
     pub tcp_save_timeout: u32,
@@ -298,6 +303,24 @@ pub struct Config {
     pub extra_tags: Vec<String>,
     /// `--op FieldExpr=value` (config.extraOps), run on every new session
     pub extra_ops: Vec<String>,
+}
+
+/// `indexMode`/`indexGroup` → sessions index name without suffix (PLAN §4.11). Grouped names keep the
+/// viewer's `isSessionsIndex` match (`_sessions3-`) and end in the usual date suffix so
+/// `queryExtraIndices=<prefix>g*_sessions3-*` time pruning works.
+pub fn sessions_index_name(prefix: &str, mode: &str, group: Option<&str>) -> Result<String, String> {
+    match mode {
+        "shared" => Ok(format!("{prefix}sessions3-")),
+        "grouped" => {
+            let g = group.ok_or("indexMode=grouped requires indexGroup (or --index-group N)")?;
+            let n: u32 = g.trim().parse().map_err(|_| format!("indexGroup must be 0..999, not '{g}'"))?;
+            if n > 999 {
+                return Err(format!("indexGroup must be 0..999, not {n}"));
+            }
+            Ok(format!("{prefix}g{n:03}_sessions3-"))
+        }
+        o => Err(format!("indexMode must be shared or grouped, not '{o}'")),
+    }
 }
 
 fn ipprotocol_lookup(s: &str) -> Option<i64> {
@@ -382,6 +405,12 @@ impl Config {
             prefix.push('_');
         }
 
+        let sessions_index = sessions_index_name(
+            &prefix,
+            &raw.str("indexMode", Some("shared")).unwrap_or_default(),
+            raw.str("indexGroup", None).as_deref(),
+        )?;
+
         let packet_threads = raw.int("packetThreads", 1, 1, 64).max(1);
         let max_streams_cfg = raw.int("maxStreams", 1_500_000, 1, 16_777_215);
         let per = max_streams_cfg / packet_threads;
@@ -456,6 +485,7 @@ impl Config {
         let cfg = Config {
             node_name: node.to_string(),
             prefix,
+            sessions_index,
             rotate,
             max_packets: raw.int("maxPackets", 10000, 1, 0xffff),
             tcp_save_timeout: raw.int("tcpSaveTimeout", 60 * 8, 10, 60 * 120),
@@ -525,5 +555,21 @@ impl Config {
 
     pub fn ip_save(&self, t: u16) -> bool {
         t < 256 && self.ip_save_pcap[(t / 64) as usize] & (1 << (t % 64)) != 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn index_modes() {
+        let c = Config::from_text("[default]\nprefix=pp\n", "n").unwrap();
+        assert_eq!(c.sessions_index, "pp_sessions3-");
+        let c = Config::from_text("[default]\nindexMode=grouped\nindexGroup=7\n", "n").unwrap();
+        assert_eq!(c.sessions_index, "arkime_g007_sessions3-");
+        assert!(Config::from_text("[default]\nindexMode=grouped\n", "n").is_err());
+        assert!(Config::from_text("[default]\nindexMode=grouped\nindexGroup=1000\n", "n").is_err());
+        assert!(Config::from_text("[default]\nindexMode=rollover\n", "n").is_err());
     }
 }
