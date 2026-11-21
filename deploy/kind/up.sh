@@ -16,6 +16,7 @@
 #                          workers then start at 0 replicas and scale on the Postgres backlog
 #   KEDA_VERSION=2.21.1
 #   TEST_PCAP=             pcap copied to /data/incoming/kindtest/ and registered via the manifest API
+#   EXTRA_HELM_ARGS=       extra `helm upgrade` arguments (e.g. --set elasticsearch.prefix=test_)
 #   DOCKER="sudo docker"   docker command (kind uses $KIND_EXPERIMENTAL_PROVIDER/docker from PATH)
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -105,6 +106,8 @@ if [[ "$WITH_VIEWER" == 1 ]]; then
               --set "viewer.image.tag=$tag" --set viewer.image.pullPolicy=Never --set viewer.addAdmin=true
               --set viewer.resources.requests.memory=128Mi)
 fi
+# shellcheck disable=SC2206
+[[ -n "${EXTRA_HELM_ARGS:-}" ]] && helm_args+=($EXTRA_HELM_ARGS)
 helm --kube-context "$KCTX" upgrade --install "$RELEASE" "$ROOT/deploy/helm/ark-ingest" -n "$NAMESPACE" \
   "${helm_args[@]}" --wait --timeout 5m
 

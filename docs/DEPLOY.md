@@ -4,9 +4,8 @@ This covers the container images (`docker/`), the Helm chart (`deploy/helm/ark-i
 test environment (`deploy/kind`) and the Grafana dashboard (`deploy/grafana`). Design background is in
 PLAN.md §4.1 (components), §4.10 (Kubernetes and scaling), §4.13 (pcap storage) and §7.9 (viewer).
 
-> Status: the coordinator is complete. The lease-driven worker mode (`ark-ingest worker`) does not
-> exist yet, so the chart runs worker pods with an idle placeholder (`worker.placeholder: true`).
-> Everything else (ledger, manifest API, scanner, leader election, KEDA wiring, viewer) works today.
+> Status: coordinator and lease-driven worker (`ark-ingest worker`) are complete; worker pods run the
+> real worker (`worker.placeholder: false`, set true for idle placeholder pods).
 
 ## 1. Architecture
 
@@ -35,15 +34,39 @@ DSN, ES credentials) are injected as env vars and expanded into the config at co
 Coordinator options: `ark-coordinator print-default-config`; anything under `coordinator.config` in
 values is merged over the chart defaults (unknown keys are rejected by the coordinator).
 
-### Worker contract (for the worker-loop implementation)
+### Worker (`ark-ingest worker`)
 
-Worker pods receive: `ARK_CONFIG` (rendered ini), `ARK_COORDINATOR_URL`, `ARK_WORKER_CLASS`,
-`ARK_WORKER_ID` (pod name), `ARK_MEMORY_BUDGET` (bytes), `ARK_MEMORY_LIMIT` (bytes, downward API),
-`ARK_STREAMS_PER_WORKER`, `ARK_SPILL_DIR`, `ARK_SHARED_ROOT`, `ARK_CHECKPOINT_DIR`, `ARK_PG_URL`.
-`worker.command` (used when `worker.placeholder=false`) currently assumes
-`ark-ingest worker -c … --coordinator … --class … --worker-id … --memory-budget … --spill-dir … --streams …`;
-adjust it to the real CLI. On SIGTERM the worker must stop admitting input, checkpoint and release its
-lease within `worker.terminationGracePeriodSeconds` (default 300 s).
+```
+ark-ingest worker -c <config.ini> --coordinator <url> [--class standard] [--worker-id <pod>]
+    [--memory-budget <bytes|NN%>] [--spill-dir /spill] [--streams N] [--checkpoint-dir /data/arkime/checkpoints]
+    [--metrics-listen 0.0.0.0:9300 | --no-metrics] [--max-files N] [--exit-when-idle S] [-o key=value ...]
+```
+
+Every flag has an environment fallback, which is what the chart sets: `ARK_CONFIG`, `ARK_COORDINATOR_URL`,
+`ARK_WORKER_CLASS`, `ARK_WORKER_ID` (pod name), `ARK_MEMORY_BUDGET` (bytes), `ARK_STREAMS_PER_WORKER`,
+`ARK_SPILL_DIR`, `ARK_CHECKPOINT_DIR`, `ARK_METRICS_LISTEN`. The worker pulls leases (capacity =
+`--streams` minus running leases), heartbeats every min(10 s, ttl/6) with the lease generation (a 409
+means the lease moved: the worker stops writing at once), processes each lease on its own thread and
+commits it with `complete` only after every document is acknowledged by ES. Checkpoints (held sessions)
+live in `ARK_CHECKPOINT_DIR` on the shared FS. On SIGTERM it stops reading, writes a checkpoint, waits for
+the ES acks and releases its leases (`terminationGracePeriodSeconds` must cover that; 300 s default).
+
+Worker settings in the ini (`[default]`, or per interface in the coordinator's `policies` JSON, which wins):
+
+| key | default | meaning |
+|---|---|---|
+| `checkpointDir` | `/data/arkime/checkpoints` | shared-FS checkpoint root (`--checkpoint-dir` wins) |
+| `checkpointEvery` / `checkpointEveryBytes` | 300 s / 10e9 | progress checkpoints inside long files (resume point after a crash) |
+| `fileBoundaryPolicy` | `hold` | `hold` = keep sessions open across files/batches; `midsave` = mid-save all open sessions at the end of each batch |
+| `drafts`, `draftAfter` | false, 900 | draft documents (tag `ingest-draft`) for sessions held open, replaced by the final doc |
+| `lateFilePolicy` | `separate` | late files: own mini-stream tagged `late-data`, or `reparse-window` (coordinator re-parse job) |
+| `lateSlackSeconds` | 60 | watermark reported to the coordinator = newest packet − slack (files starting earlier are late) |
+| `dedupOverlap` | true | drop exact duplicate packets (same time + bytes) across overlapping inputs (`duplicate_overlap`) |
+
+Metrics: `GET :9300/metrics` (`arkworker_*`: packets/bytes read, sessions, docs by result
+emitted/acked/dup_409/dead_lettered/draft, memory by subsystem vs budget, pressure, blocked seconds, spill,
+ES pending/bulks/retries, lease state per stream, lease events, files by status, checkpoint duration
+histogram); pods carry `prometheus.io/scrape` annotations.
 
 ## 2. Images
 
@@ -145,7 +168,7 @@ multi-node). Postgres is a plain Deployment with emptyDir storage (`deploy/kind/
 Values for the tiny test sizes are in `deploy/kind/values-kind.yaml`.
 
 `verify.sh` checks: coordinator 2/2 ready, exactly one leader (`arkcoord_is_leader`), `/v1/status`
-answers, each worker Deployment running (placeholder logs), a freshly generated pcap copied to
+answers, each worker Deployment running, a freshly generated pcap copied to
 `/data/incoming/kindtest/` and POSTed to `/v1/files` is registered (`queued`) and listed, the worker
 image parses it from the shared FS (`ark-ingest --dryrun` inside a worker pod), the viewer (if
 enabled) answers and can read `/data`, and with KEDA: idle `worker-small` is scaled to 0, then a file
@@ -166,5 +189,14 @@ Import `deploy/grafana/ark-ingest.json` (regenerate with `python3 deploy/grafana
 Coordinator panels: backlog bytes/files/streams and oldest age by class, files and bytes by ledger
 status, registration/scan rates, active leases, streams by state, lease events (granted, completed,
 released, fenced), jobs, leader count. Worker panels: Kubernetes memory vs limit, CPU, restarts/OOM, and
-placeholder engine metrics (`arkworker_*`: memory by subsystem vs budget, pressure, throughput, docs by
-result, spill, checkpoint and ES bulk latency) to be exported by the worker loop.
+the worker's `arkworker_*` metrics (memory by subsystem vs budget, pressure, throughput, docs by result,
+spill, checkpoint latency, ES pending/retries, lease states and events, files by status).
+
+## 8. Worker tests
+
+`tests/worker/wtest.py` (local Postgres + ES, real coordinator and worker processes; each test uses its
+own schema `wk_<name>` and ES prefix, deleted by exact name afterwards):
+`split` (2–10 hourly files == unsplit), `chaos` (kill -9 at ≥ 20 points), `dups`, `overlap`, `finalize`
+(max-wait and `final:true`), `multi` (3 workers, 20 interfaces, kills), `late`, `drafts`, `sigterm`.
+`tests/worker/kindtest.py`: the same 20×3 workload through the kind deployment with a worker pod killed,
+compared with a local single-worker run, plus viewer API checks (see the script header for the setup).

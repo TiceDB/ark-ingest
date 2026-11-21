@@ -144,3 +144,20 @@ tcpControlBits, systemInitTime-relative times and v5 First/Last decoded; NetFlow
 the sampling interval (`flowScaleSampling`); dedup (`flowDedup`, off) uses an exact key instead of the
 start minute; tags add `ipfix`/`nfcapd`/`sflow`/`sampled`; index suffix from `lastPacket` with `rotateIndex`
 (script: daily from `firstPacket`).
+
+## Lease worker (`src/worker`, PLAN §4.3, §4.6.4, §4.8)
+| Area | Arkime / PLAN | ark-ingest worker |
+|---|---|---|
+| Sessions across input files | a capture process flushes at exit; separate runs split sessions | held open across files and leases in checkpoints (`fileBoundaryPolicy=hold`): split delivery gives the same sessions as one file (tested 2–10 splits) |
+| `fileBoundaryPolicy=midsave` | — | real Arkime mid-save segments at the end of each batch; output then depends on batch boundaries (delivery timing) |
+| Drafts (`drafts=true`) | PLAN: after `draftAfter` wall clock | `draftAfter` is packet time (stream clock − first packet), evaluated at the end of each batch: deterministic. Draft = what a save now would write, `index` op, same `_id` as the next save |
+| Document `_id` in the worker | — | always `idMode=deterministic`, `autoGenerateId=false` forced |
+| Arkime file numbers | allocated at a file's first written packet | in place: the ledger's number (allocated before reading, recorded with the coordinator at once), files doc created up front with `first` = the ledger's first packet time; rewrite: the ledger number goes to the input's first output, further outputs (rotation, other linktypes) get fresh numbers (not stable across a replay) |
+| Progress checkpoints with rewrite storage | — | not taken while an input is being rewritten (a partially written output cannot be resumed); a crash replays that input from the previous checkpoint and rewrites the output (same positions with one shard; with several shards the write order — hence positions — may differ, and docs kept from before the crash (`create` 409) would point to old positions: use `packetThreads=1` with rewrite if replays must be exact) |
+| WISE at a checkpoint | — | outstanding WISE answers are waited for before a checkpoint is written (pending documents are not stored in it) |
+| Python per-session state at a checkpoint | — | not serialisable: such sessions are saved (closed) at the checkpoint and counted; Python `incref` holds are not carried |
+| `maxStreams` and the shard count | per packet thread | per shard; a stream restored with another `packetThreads` produces different output only if `maxStreams` binds |
+| Late files | — | `separate`: mini-stream closed at the end of the group, tag `late-data`. `reparse-window`: files handed back as `queued`, a re-parse job for the window in whole seconds (±1 s); a file that comes back again is processed separately. Re-parse also deletes docs overlapping the window (`firstPacket <= to && lastPacket >= from`, by `node`) and rewrites with `index`; sessions of re-parsed files entirely outside the window may be duplicated if their boundaries change (tag `reparse`) |
+| Late detection | — | watermark sent to the coordinator = newest packet − `lateSlackSeconds` (60) |
+| Overlap accounting | per file | for overlap groups the balanced record is per group (`accounting.group`), each file reports its own packets/bytes/duplicates |
+| `budget_exhausted` | — | released once per stream and process when the engine admitted input over budget (nothing spillable); not covered by an automated test |
