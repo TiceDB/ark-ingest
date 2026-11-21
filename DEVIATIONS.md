@@ -26,3 +26,9 @@ or where Arkime behaviour looks like a bug that we currently *match*.
 * Unregistered parsers still count towards the 31-parser limit.
 * ESP sessions save only the first packet's position (`stopSaving=1`) and are tagged `truncated-pcap`.
 * `arp.so` is disabled by default, so ARP becomes `unknown-ether` sessions.
+* smb.c: SMB1 TREE_CONNECT_ANDX reads PasswordLength big-endian (`BSB_IMPORT_u16`); the field is little-endian.
+* smb.c: a full 8 KiB reassembly buffer that makes no progress would loop forever in C; ark-ingest unregisters instead (unreachable in practice).
+* krb5.c: the TCP parser handles one length-prefixed record per call, so a segment carrying two records loses the second;
+  the UDP/TCP classifiers register a parser without checking `has_parser` (duplicate parsers, harmless because fields are GHASH).
+* ldap.c: after an ExtendedResponse (op 24) the remaining buffer is handed to the other parsers *and* still parsed as LDAP.
+* `arkime_field_define` extras (`category`, `aliases`) are viewer-only and not stored by the Rust registry.
