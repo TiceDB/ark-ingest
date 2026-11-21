@@ -13,7 +13,21 @@ pub fn test_config(name: &str) -> Config {
     cfg.database.schema = format!("coordtest_{name}");
     cfg.database.max_connections = 32;
     cfg.elasticsearch.prefix = "coordtest_".into();
+    cfg.elasticsearch.url = es_url();
     cfg
+}
+
+/// ES for the delete tests: `ARKCOORD_TEST_ES` (default http://localhost:9200).
+pub fn es_url() -> String {
+    std::env::var("ARKCOORD_TEST_ES").unwrap_or_else(|_| "http://localhost:9200".into())
+}
+
+/// `{ES}` in format strings.
+pub struct EsUrl;
+impl std::fmt::Display for EsUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&es_url())
+    }
 }
 
 /// Fresh schema for this test (dropped first), migrated.
