@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod field;
+pub mod flows;
 pub mod geo;
 pub mod json;
 pub mod mem;
@@ -20,3 +21,9 @@ pub mod session;
 pub mod shard;
 pub mod spill;
 pub mod tcp;
+pub mod bpf;
+pub mod fieldops;
+pub mod ipconf;
+pub mod iptrie;
+pub mod rules;
+pub mod wise;

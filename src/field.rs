@@ -69,6 +69,10 @@ pub trait FieldObject: std::any::Any + Send {
     fn save(&self, out: &mut Vec<u8>);
     /// Like `save` but with the session's (save-time) first packet second, for objects whose JSON
     /// depends on the session (cert `remainingDays`). Defaults to `save`.
+    /// Downcast hook for parser-registered internal getters (certs' `cert.alt`).
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        None
+    }
     fn save_session(&self, out: &mut Vec<u8>, _first_packet_sec: i64) {
         self.save(out)
     }
@@ -126,7 +130,7 @@ pub fn preloaded() -> Option<&'static HashMap<String, ExistingField>> {
     PRELOADED.get()
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct FieldRegistry {
     pub infos: Vec<FieldInfo>,
     by_db: HashMap<String, usize>,
@@ -298,20 +302,113 @@ impl FieldRegistry {
     }
 }
 
-static REGISTRY: OnceLock<FieldRegistry> = OnceLock::new();
+static REGISTRY: std::sync::atomic::AtomicPtr<FieldRegistry> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+static RUNTIME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Install the frozen registry. The first install wins (registries are deterministic per config).
 pub fn install(reg: FieldRegistry) {
-    let _ = REGISTRY.set(reg);
+    let p = Box::into_raw(Box::new(reg));
+    if REGISTRY.compare_exchange(std::ptr::null_mut(), p, std::sync::atomic::Ordering::AcqRel, std::sync::atomic::Ordering::Acquire).is_err() {
+        // SAFETY: p was just created by Box::into_raw and never shared.
+        drop(unsafe { Box::from_raw(p) });
+    }
 }
 
 #[inline]
 pub fn registry() -> &'static FieldRegistry {
-    REGISTRY.get().expect("field registry not installed")
+    try_registry().expect("field registry not installed")
 }
 
 pub fn try_registry() -> Option<&'static FieldRegistry> {
-    REGISTRY.get()
+    let p = REGISTRY.load(std::sync::atomic::Ordering::Acquire);
+    // SAFETY: registries are leaked (never freed) once installed, so the pointer stays valid forever.
+    if p.is_null() { None } else { Some(unsafe { &*p }) }
+}
+
+type NewFieldHook = Box<dyn Fn(&FieldInfo) + Send + Sync>;
+static NEW_FIELD_HOOKS: std::sync::Mutex<Vec<NewFieldHook>> = std::sync::Mutex::new(Vec::new());
+
+/// Called for every field created at runtime (WISE field definitions); ES mode registers it in `<prefix>fields`.
+pub fn on_new_field(f: NewFieldHook) {
+    NEW_FIELD_HOOKS.lock().unwrap().push(f);
+}
+
+/// Define fields after the registry was installed (WISE `/fields` and `/get` replies, Arkime defines
+/// them at runtime too). The registry is copy-on-write: a new snapshot is published and the old one is
+/// leaked, so `&'static` references held by running code stay valid. Positions of existing fields never change.
+pub fn define_runtime(f: impl FnOnce(&mut FieldRegistry) -> FieldId) -> FieldId {
+    let _g = RUNTIME_LOCK.lock().unwrap();
+    let Some(cur) = try_registry() else { return FieldId::NONE };
+    let before = cur.infos.len();
+    let mut next = cur.clone();
+    let id = f(&mut next);
+    if next.infos.len() == before {
+        return id;
+    }
+    next.finalize();
+    let new_infos: Vec<FieldInfo> = next.infos[before..].to_vec();
+    REGISTRY.store(Box::into_raw(Box::new(next)), std::sync::atomic::Ordering::Release);
+    let hooks = NEW_FIELD_HOOKS.lock().unwrap();
+    for i in &new_infos {
+        for h in hooks.iter() {
+            h(i);
+        }
+    }
+    id
+}
+
+/// `arkime_field_define_text` at runtime.
+pub fn define_text_runtime(text: &str) -> FieldId {
+    if let Some(r) = try_registry() {
+        // Fast path: an existing field (no db) or an already defined one.
+        let probe = r.clone_probe_text(text);
+        if let Some(id) = probe {
+            return id;
+        }
+    }
+    define_runtime(|r| r.define_text(None, text))
+}
+
+impl FieldRegistry {
+    /// Resolve a define_text string without defining anything: Some(id) when the field already exists
+    /// (or the text can't define one), None when a definition would add a new field.
+    fn clone_probe_text(&self, text: &str) -> Option<FieldId> {
+        let mut field = None;
+        let mut db = None;
+        let mut kind = None;
+        for e in text.split(';') {
+            if let Some((k, v)) = e.split_once(':') {
+                match k {
+                    "field" => field = Some(v),
+                    "db" => db = Some(v),
+                    "kind" => kind = Some(v),
+                    _ => {}
+                }
+            }
+        }
+        let field = field?;
+        match db {
+            None => Some(self.by_exp(field)),
+            Some(db) => {
+                if let Some(&i) = self.by_db.get(db) {
+                    return Some(FieldId(self.infos[i].pos));
+                }
+                if kind.is_none() {
+                    return Some(FieldId::NONE);
+                }
+                None
+            }
+        }
+    }
+
+    /// Field kind starts with "lo"/"up": string ops lowercase/uppercase values (field.c strKind).
+    pub fn str_kind(&self, id: FieldId) -> u8 {
+        match self.info(id) {
+            Some(i) if i.kind.starts_with("lo") => 1,
+            Some(i) if i.kind.starts_with("up") => 2,
+            _ => 0,
+        }
+    }
 }
 
 /// Values held by a session for one field.
@@ -500,12 +597,6 @@ impl Fields {
     /// Fields in registry position order.
     pub fn iter(&self) -> impl Iterator<Item = &Field> {
         self.0.iter().map(|f| &**f)
-    }
-    pub(crate) fn entries(&self) -> &[FieldRc] {
-        &self.0
-    }
-    pub(crate) fn entries_mut(&mut self) -> &mut [FieldRc] {
-        &mut self.0
     }
     /// Shared (interned) entries.
     pub fn shared_count(&self) -> usize {

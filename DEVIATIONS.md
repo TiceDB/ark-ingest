@@ -21,6 +21,16 @@ or where Arkime behaviour looks like a bug that we currently *match*.
 | End-of-input flush order | hash bucket order | session creation order |
 | Idle-thread extra timeout sweeps | depend on thread scheduling | exactly one `process_commands` per packet (deterministic) |
 | `@timestamp` | wall clock | wall clock (unchanged) |
+| `everyPacket` rules | parsed, never run | run for every packet (BPF on the raw packet, ops on its session) |
+| WISE failures | request retried once, then results dropped silently | retried with backoff until `wiseMaxHold` (600 s); then the document is saved with tag `wise-failed` |
+| WISE in `--tests`/`--dryrun` | disabled (dryRun) | enabled (documents identical to ES mode) |
+| WISE final-save hold | whole session kept | session detached, document parked; `wiseMaxParked` back-pressure |
+| `_dropBy*`, `_dontSaveSPI` packets | dropped silently | counted discard reasons `drop_by_rule`, `dont_save_spi`; `[packet-drop-ips]` counted as `ip_dropped` |
+| `_dontCheckYara` | stops yara | accepted, no-op (no yara) |
+| Rules field from Arkime's field table not defined here | CONFIGEXIT | created on demand like an ES-known field (`fieldops::define_known`) |
+| BPF compile | libpcap linked | libpcap `dlopen`ed when a BPF is configured; Rust cBPF interpreter |
+| Rules `log: true` | logs matched field values | logs rule name and endpoints |
+| Rules reload on file change | yes | no (load at start) |
 
 ## Arkime behaviours matched for parity that look like bugs
 * IPv4 session-id address ordering compares addresses as little-endian u32 (affects nothing visible except tie cases).
@@ -111,3 +121,14 @@ Parity: `oracle/python/run.sh compare` (upstream capture with `disablePython=fal
   with encoding_rs (WHATWG tables, e.g. gb2312 as GBK); charsets unknown to encoding_rs fall back to the raw value like an
   iconv error.
 * smtp float header values (`headers-email` with `type:float`) use a Rust float prefix parse instead of glibc `atof`.
+
+## Flow sources (`src/flows`, vs contrib/netflow2arkime.pl)
+See docs/INPUTS.md §2 for the field-by-field comparison. Intentional differences: ECS/sessions3 field names
+(`source.packets`, `network.community_id`, ...) instead of the script's legacy `srcPackets`/`communityId`;
+deterministic `<suffix>-` ids (re-ingest = duplicates, viewer can tag); merge clock = datagram receive time
+(not wall clock) and key includes the exporter; ICMP type/code in `icmp.*` with ports 0 (echo request and
+reply merge); exact times (no forced end = start + 1 s); biflow/initiator-responder counters, IPFIX 2-byte
+tcpControlBits, systemInitTime-relative times and v5 First/Last decoded; NetFlow/IPFIX counters scaled by
+the sampling interval (`flowScaleSampling`); dedup (`flowDedup`, off) uses an exact key instead of the
+start minute; tags add `ipfix`/`nfcapd`/`sflow`/`sampled`; index suffix from `lastPacket` with `rotateIndex`
+(script: daily from `firstPacket`).

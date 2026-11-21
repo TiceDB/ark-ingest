@@ -48,7 +48,7 @@ fn mem_report(e: &Engine) {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: ark-ingest [--tests | --dryrun] -c <arkime.ini> [-n <node>] [--stats-json <path>] [-o key=value ...] -r <file> [-r <file> ...]\n\
+        "usage: ark-ingest [--tests | --dryrun] [--flows netflow|ipfix|sflow|nfcapd|auto] -c <arkime.ini> [-n <node>] [--stats-json <path>] [-o key=value ...] -r <file> [-r <file> ...]\n\
          \n  default mode writes to Elasticsearch (config `elasticsearch`, `prefix`);\n\
          \x20 --tests   Arkime --tests JSON on stderr\n\
          \x20 --dryrun  build every document exactly like ES mode, send nothing\n\
@@ -80,7 +80,10 @@ fn main() {
     let mut mode = Mode::Es;
     let mut stats_json: Option<String> = None;
     let mut mem_rep = false;
+    let mut tags: Vec<String> = Vec::new();
+    let mut ops: Vec<String> = Vec::new();
     let mut overrides: Vec<String> = Vec::new();
+    let mut flows: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
@@ -99,6 +102,9 @@ fn main() {
             "--mem-report" => mem_rep = true,
             "--spill-force" => overrides.push("spillForce=true".into()),
             "--threads" => overrides.push(format!("packetThreads={}", val())),
+            "--flows" => flows = Some(val()),
+            "-t" | "--tag" | "--tags" => tags.push(val()),
+            "--op" => ops.push(val()),
             // accepted for command-line compatibility with capture
             "--flush" | "--insecure" | "-q" | "--quiet" => {}
             "-h" | "--help" => usage(),
@@ -115,6 +121,11 @@ fn main() {
     }
     let mut text = std::fs::read_to_string(&cfg_path).unwrap_or_else(|e| die(format!("can't read {cfg_path}: {e}")));
     // `-o key=value` overrides everything (like Arkime): appended to the node section, which wins.
+    if let Some(f) = &flows
+        && f != "auto"
+    {
+        overrides.insert(0, format!("flowFormats={}", f.replace(',', ";")));
+    }
     if !overrides.is_empty() {
         text.push_str(&format!("\n[{node}]\n"));
         for o in &overrides {
@@ -125,8 +136,19 @@ fn main() {
             text.push('\n');
         }
     }
-    let cfg = Config::from_text(&text, &node).unwrap_or_else(|e| die(e));
+    let mut cfg = Config::from_text(&text, &node).unwrap_or_else(|e| die(e));
+    cfg.extra_tags.extend(tags);
+    cfg.extra_ops.extend(ops);
 
+    if flows.is_some() {
+        use ark_ingest::flows::cli::{run, OutMode};
+        let m = match mode {
+            Mode::Tests => OutMode::Tests,
+            Mode::Dryrun => OutMode::Dryrun,
+            Mode::Es => OutMode::Es,
+        };
+        exit(run(cfg, &files, m, stats_json.as_deref()));
+    }
     if mode == Mode::Tests {
         run_tests(cfg, &files, mem_rep);
         return;
@@ -136,6 +158,7 @@ fn main() {
 
 fn run_tests(cfg: Config, files: &[String], mem_rep: bool) {
     let mut engine = Engine::new(cfg).unwrap_or_else(|e| die(e));
+    install_flow_tap(&mut engine);
     // Documents go to stderr in Arkime's --tests format; diagnostics are buffered to stdout.
     let stderr = std::io::BufWriter::with_capacity(1 << 20, std::io::stderr());
     let mut sink = TestsSink::new(stderr);
@@ -198,12 +221,20 @@ fn run_output(cfg: Config, files: &[String], mode: Mode, stats_json: Option<&str
     };
 
     let mut engine = Engine::new(cfg).unwrap_or_else(|e| die(e));
+    install_flow_tap(&mut engine);
     if let Some(c) = &es {
         let existing = field::preloaded().cloned().unwrap_or_default();
         match c.register_fields(&existing) {
             Ok((a, u)) => eprintln!("INFO - fields: {a} registered, {u} updated, {} already present", existing.len()),
             Err(e) => die(e),
         }
+        // fields created later (WISE replies) go to the fields index too
+        let c2 = Arc::downgrade(c);
+        field::on_new_field(Box::new(move |i| {
+            if let Some(c) = c2.upgrade() {
+                c.register_runtime_field(i)
+            }
+        }));
     }
 
     let table = Arc::new(Mutex::new(FilesTable::default()));
@@ -326,12 +357,23 @@ fn run_output(cfg: Config, files: &[String], mode: Mode, stats_json: Option<&str
         discards.push(("ip_fragments_merged_or_dropped".into(), frag_other - frags_pending));
     }
     let shard = &engine.shard_totals();
-    if d.emitted > shard.packets_in_sessions {
-        discards.push(("no_session".into(), d.emitted - shard.packets_in_sessions));
+    // configured discards of the rules engine (_dontSaveSPI sessions, _dropBy* ops)
+    for (k, n) in [("dont_save_spi", shard.dont_save_spi_packets), ("drop_by_rule", shard.drop_by_rule_packets)] {
+        if n > 0 {
+            discards.push((k.into(), n));
+        }
+    }
+    let ruled = shard.dont_save_spi_packets + shard.drop_by_rule_packets;
+    if d.emitted > shard.packets_in_sessions + ruled {
+        discards.push(("no_session".into(), d.emitted - shard.packets_in_sessions - ruled));
     }
     let sum_disc: u64 = discards.iter().map(|x| x.1).sum();
     let balanced = engine.totals.packets_read == shard.packets_in_sessions + sum_disc;
-    let docs_built = shard.saved;
+    let tap_docs = engine.tap.as_ref().map(|t| t.docs().0).unwrap_or(0);
+    if let Some(t) = &engine.tap {
+        eprintln!("INFO - {}", t.summary());
+    }
+    let docs_built = shard.saved + tap_docs;
     let (ok, dup, dead) = match &sink_stats {
         Some(s) => (s.docs_ok, s.dup, s.dead_lettered),
         None => (0, 0, 0),
@@ -403,6 +445,13 @@ fn run_output(cfg: Config, files: &[String], mode: Mode, stats_json: Option<&str
         }
     }
     rc
+}
+
+/// Flow export decoding inside pcap mode, only when `flowCollectorPorts` is configured.
+fn install_flow_tap(engine: &mut Engine) {
+    if let Some(t) = ark_ingest::flows::tap::FlowTap::from_config(&engine.cfg) {
+        engine.tap = Some(Box::new(t));
+    }
 }
 
 fn publish_counters(live: &LiveCounters, e: &Engine, scan: bool) {

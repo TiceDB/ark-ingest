@@ -1,0 +1,4 @@
+{"sessions3": [
+  {"header":{"index":{"_index":"tests_sessions3-06m01"}},
+  "body":{"packetRange":{"gte":1121119005000,"lte":1136862144460},"firstPacket":1121119005000,"lastPacket":1136862144460,"length":15743139460,"ipProtocol":0,"ethertype":35020,"@timestamp":1795244477503,"source":{"bytes":595,"packets":3,"mac-cnt":3,"mac":["00:04:96:1f:a7:26","00:13:21:57:ca:7f","00:01:30:f9:ad:a0"]},"destination":{"bytes":0,"packets":0,"mac-cnt":1,"mac":["01:80:c2:00:00:0e"]},"network":{"packets":3,"bytes":595},"client":{"bytes":0},"server":{"bytes":0},"totDataBytes":0,"segmentCnt":1,"node":"test","packetPos":[24,104,383],"packetLen":[80,279,284],"fileId":[],"protocolCnt":1,"protocol":["lldp"],"rule":{"intCnt":1,"int":[42]},"sample":{"md5Cnt":1,"md5":["OpValue"]},"srcOuiCnt":2,"srcOui":["Hewlett Packard","Extreme Networks, Inc."],"tagsCnt":3,"tags":["rule-v6-not-tcp","extratag1","extratag2"]}}
+]}

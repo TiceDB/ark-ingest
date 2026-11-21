@@ -71,6 +71,36 @@ ptp 8, rdp 8 (+ protocol 1208, tags 164, user 70 values spread over these).
 - http (http, http2, websocket, socks): all http/websocket/socks values match except `http.host` values the
   tls parser adds from SNI (tls is unported). Shared helpers: util/http_parser.rs, util/hpack.rs, util/magic.rs, util/glib.rs.
 
+## Flow sources and spooler (Phase 10, see docs/INPUTS.md)
+- `ark-ingest --flows <format>`: NetFlow v5/v9, IPFIX (templates, options, varlen, enterprise skip, RFC 5103 biflow,
+  data-before-template buffering), sFlow v5 (raw headers via the packet decoder, scaled), native nfcapd
+  (nfdump 1.7 layout 2, none/LZ4/ZSTD) -> packet-less sessions3 docs, bidirectional merge, deterministic ids.
+  Pcap-mode tap only with `flowCollectorPorts` (corpus parity still 100.00%).
+- Generated NetFlow v5/v9/IPFIX/sFlow/nfcapd test data verify exactly (`tests/flows`); parity vs
+  contrib/netflow2arkime.pl documented (script: 0 docs for v5 and nfcapd 1.7, legacy field names).
+- Stock viewer: list/detail/spiview/connections/unique/tags pass; packet panes report "No pcap data found" (graceful).
+- `ark-spool` (crates/spooler): PCAP-over-IP server/client, TZSP, flow UDP -> rolling atomic pcaps, disk-full
+  back-pressure, kill -9 safe (.tmp salvage), coordinator registration; `tests/spool/spool_test.py` all pass.
+- Not done: nfcapd layout 1 / LZO / BZ2, sFlow enterprise records, NetFlow v1/v7, IPFIX over TCP/SCTP.
+
+## Phase 8: rules, field ops, custom fields, WISE (done)
+- Field ops + all pseudo-fields, int ops, `[custom-fields]`, `[custom-fields-remap]`, `[override-ips]`/`overrideIpsFiles`,
+  `[packet-drop-ips]`/`packetDropIpsFiles` (discard `ip_dropped`), extraTags (`-t`), extraOps (`--op`), `_dropBy*`
+  (discard `drop_by_rule`), `_dontSaveSPI` packets (discard `dont_save_spi`).
+- Rules: every `when` incl. `everyPacket` (implemented), bpf via libpcap compiler + Rust cBPF VM, fields with
+  startsWith/endsWith/contains, int ranges, CIDR/ipv4/ipv6, `!field`, `.cnt`, `${var}`; dontSaveBPFs/minPacketsSaveBPFs.
+- Rules parity (upstream `--tests`, tests/rules.yaml + oracle/rules/extra-rules.yaml + overrides/custom fields/
+  packet-drop/extra tags+ops, 198 pcaps): 880/880 sessions identical, 58561/58561 values = 100%.
+- WISE v2 client (all built-in types, `[wise-types]`, md5;contentType, domain/url rules, tuples, cache, batching,
+  runtime fields + ES fields registration, remap). Parity vs upstream ES-mode goldens with the stock WISE server
+  (oracle/wise-goldens): feature delta identical for 852/905 sessions, 194/198 files; the rest are upstream
+  artefacts: arkime_synthetic 31 + modbus 1 sessions where upstream nondeterministically misses WISE results
+  (two upstream runs tag different session sets), wireshark-esp 20 ESP sessions upstream drops when wise.so is on,
+  smtp-zip (upstream ES mode emits no email.sha256, so no sha256 lookup).
+- Robustness (`oracle/wise/robustness-test.sh`, http-* pcaps): WISE down + wiseMaxHold=3 -> 15/15 docs saved, all
+  tagged `wise-failed`; 2 s delay + first 3 POSTs 503 -> 15/15 docs identical to a direct run, no `wise-failed`.
+- Not done: rules reload on file change; `filenameOps`; wise_retry backfill job (needs the control DB).
+
 ## Next
 - Port protocol parsers against `src/parsers` (see ARCHITECTURE.md), starting with http, tls/certs, dns, smtp.
 - Shared parser helpers: ASN.1 BER, NTLM decode, basic magic sniffing.
