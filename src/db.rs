@@ -453,6 +453,9 @@ pub fn save_session(cfg: &Config, ctx: &mut DocCtx, s: &mut Session, final_: boo
     push(&mut out, "\"packetPos\":[");
     if cfg.gap_packet_pos {
         let (mut last, mut lastgap) = (0i64, 0i64);
+        // The viewer does not reset its last gap on a file marker, so the first value after a
+        // marker must never be the "same gap" 0 (cannot happen for real offsets, which are >= 24).
+        let mut after_marker = false;
         for (i, &fpos) in s.file_pos.iter().enumerate() {
             if i != 0 {
                 out.push(b',');
@@ -460,9 +463,11 @@ pub fn save_session(cfg: &Config, ctx: &mut DocCtx, s: &mut Session, final_: boo
             if fpos < 0 {
                 last = 0;
                 lastgap = 0;
+                after_marker = true;
                 push(&mut out, &fpos.to_string());
             } else {
-                if fpos - last == lastgap {
+                let first = std::mem::replace(&mut after_marker, false);
+                if fpos - last == lastgap && !first {
                     out.push(b'0');
                 } else {
                     lastgap = fpos - last;
@@ -712,6 +717,32 @@ pub fn save_session(cfg: &Config, ctx: &mut DocCtx, s: &mut Session, final_: boo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deterministic_ids() {
+        let mk = || {
+            let mut s = Session::new(crate::session::SessionId([0; crate::session::SESSIONID_LEN]), crate::packet::MProto::Tcp, 10000, 1);
+            s.first_packet.sec = 1_700_000_000;
+            s.first_file_pos = 24;
+            s.segments = 1;
+            s
+        };
+        let mut a = DocCtx::new(IdMode::Deterministic, "node1", true);
+        a.provenance.push([7; 32]);
+        let mut b = DocCtx::new(IdMode::Deterministic, "node1", true);
+        b.provenance.push([7; 32]);
+        let (s1, mut s2) = (mk(), mk());
+        let id = a.make_id("231114", &s1);
+        assert_eq!(id, b.make_id("231114", &s2));
+        assert_eq!(id.len(), "231114-".len() + 24);
+        assert!(id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_'));
+        s2.segments = 2;
+        assert_ne!(id, b.make_id("231114", &s2));
+        let mut r = DocCtx::new(IdMode::Arkime, "node1", true);
+        let (x, y) = (r.make_id("231114", &s1), r.make_id("231114", &s1));
+        assert_ne!(x, y);
+        assert_eq!(x.len(), "231114-".len() + 24);
+    }
 
     #[test]
     fn gmtime_basic() {
