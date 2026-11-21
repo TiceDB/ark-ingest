@@ -14,6 +14,13 @@ from compare import load, ident, flatten  # noqa: E402
 VOLATILE = ('@timestamp', 'rootId')
 
 
+def tiekey(s):
+    b = s['body']
+    n = b.get('network', {})
+    return (b.get('lastPacket', 0), n.get('packets', 0), n.get('bytes', 0), b.get('totDataBytes', 0),
+            json.dumps(b.get('source', {}).get('mac'), sort_keys=True))
+
+
 def pairs(s, ignore):
     out = {}
     flatten('', s['body'], out)
@@ -36,8 +43,9 @@ def index(path, ignore):
         return {}
     d = collections.defaultdict(list)
     for s in ss:
-        d[ident(s)].append(pairs(s, ignore))
-    return d
+        d[ident(s)].append((tiekey(s), pairs(s, ignore)))
+    # sessions with the same identity: order by values no feature changes (not by output order)
+    return {k: [p for _, p in sorted(v, key=lambda x: x[0])] for k, v in d.items()}
 
 
 def delta(base, feat):
