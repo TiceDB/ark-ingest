@@ -95,6 +95,10 @@ struct FragEntry {
 pub struct DecodeStats {
     pub counts: [u64; 11],
     pub dropped_frags: u64,
+    /// Packets not handed on to session processing, by final `Rc` (fragments excluded).
+    pub discards: [u64; 11],
+    /// Packets handed on to session processing (reassembled datagrams count once).
+    pub emitted: u64,
 }
 
 pub struct Decoder {
@@ -190,15 +194,23 @@ impl Decoder {
             let len = p.m.pktlen as i32;
             rc = self.run_ethernet_cb(&mut p, 0, len, ETHERTYPE_CORRUPT);
             if rc != Rc::DoProcess {
+                self.stats.discards[rc as usize] += 1;
                 return;
             }
         } else {
             self.stats.counts[rc as usize] += 1;
             if rc != Rc::DoProcess {
+                self.stats.discards[rc as usize] += 1;
                 return;
             }
         }
+        self.stats.emitted += 1;
         out.push(p);
+    }
+
+    /// IPv4 fragments still waiting for reassembly.
+    pub fn frags_pending(&self) -> u64 {
+        self.frags.values().map(|e| e.packets.len() as u64).sum()
     }
 
     fn frag_remove(&mut self, key: &[u8; 10]) -> Option<FragEntry> {
