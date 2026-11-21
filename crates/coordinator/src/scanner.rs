@@ -171,6 +171,11 @@ impl Scanner {
         .await
         .map_err(|e| crate::error::Error::Internal(e.into()))?;
 
+        // Register in name order per interface: readdir order is arbitrary, and a lease granted
+        // between two registrations of one pass would otherwise see a later hourly file first
+        // (processed before the earlier one, which then arrives "out of order").
+        let mut found = found;
+        found.sort_by(|a, b| (&a.interface, &a.path).cmp(&(&b.interface, &b.path)));
         let mut stats = ScanStats { seen: found.len(), ..Default::default() };
         let now_ns = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as i64).unwrap_or(0);
         let quiet = cfg.ready_quiet_seconds;

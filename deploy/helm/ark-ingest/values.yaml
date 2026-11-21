@@ -270,12 +270,21 @@ keda:
   cooldownPeriod: 600
   # -- Backlog query per class. Template variables: .schema .class .streamsPerWorker
   # .targetBytes (bytes). Must return one number = desired replicas (targetQueryValue is 1).
+  # Streams count when they have queued/processing files or a pending finalize (max-wait expired
+  # on a held-open stream: without a worker its sessions would never be written).
   query: >-
     SELECT GREATEST(
-      CEIL(COUNT(DISTINCT f.interface_id)::float8 / {{ .streamsPerWorker }}),
-      CEIL(COALESCE(SUM(f.size), 0)::float8 / {{ .targetBytes }}))
-    FROM {{ .schema }}.files_ledger f JOIN {{ .schema }}.interfaces i ON i.id = f.interface_id
-    WHERE f.status IN ('queued', 'processing') AND i.class = '{{ .class }}'
+      CEIL((SELECT COUNT(*) FROM (
+              SELECT f.interface_id FROM {{ .schema }}.files_ledger f
+                JOIN {{ .schema }}.interfaces i ON i.id = f.interface_id
+               WHERE f.status IN ('queued', 'processing') AND i.class = '{{ .class }}'
+              UNION
+              SELECT s.interface_id FROM {{ .schema }}.streams s
+                JOIN {{ .schema }}.interfaces i ON i.id = s.interface_id
+               WHERE s.finalize_requested AND i.class = '{{ .class }}') b)::float8 / {{ .streamsPerWorker }}),
+      CEIL((SELECT COALESCE(SUM(f.size), 0) FROM {{ .schema }}.files_ledger f
+              JOIN {{ .schema }}.interfaces i ON i.id = f.interface_id
+             WHERE f.status IN ('queued', 'processing') AND i.class = '{{ .class }}')::float8 / {{ .targetBytes }}))
   # -- Scale from zero when the query returns more than this.
   activationTargetQueryValue: 0
   # -- Extra `advanced` block for the ScaledObject (HPA behavior etc.).
@@ -286,6 +295,20 @@ keda:
           stabilizationWindowSeconds: 600
           policies:
             - { type: Pods, value: 1, periodSeconds: 120 }
+
+reenrich:
+  # -- CronJob running `ark-ingest reenrich` (WISE backfill of documents tagged wise-failed, PLAN §4.7).
+  # Needs plugins=wise.so in ingestConfig. Exit code 3 = rows left pending/failed (WISE still down).
+  enabled: false
+  schedule: "*/30 * * * *"
+  # -- Attempts per document before its row becomes `failed` (GET /v1/wise_retry?state=failed).
+  maxAttempts: 10
+  batch: 200
+  # -- Also record wise-failed documents found in ES that the table does not know (crash windows).
+  sweep: false
+  resources:
+    requests: { cpu: 100m, memory: 256Mi }
+    limits: { memory: 1Gi }
 
 serviceMonitor:
   # -- Create a prometheus-operator ServiceMonitor for the coordinator /metrics endpoint.

@@ -405,7 +405,9 @@ impl Wise {
         self.lookup(st, run, shard, s, v.as_bytes(), TYPE_IP, mpos);
     }
 
-    fn lookup_domain(&self, st: &mut State, run: &mut Vec<(Arc<FieldOps>, Option<Target>)>, shard: usize, s: &mut Session, domain: &[u8], mpos: Option<Target>) {
+    /// Domain value rules of `wise_lookup_domain`: scheme stripped, port cut, dotted names only, IPv4
+    /// literals become `ip` lookups, `wiseExcludeDomains` suffixes skipped. Returns (type, key).
+    fn norm_domain<'v>(&self, domain: &'v [u8]) -> Option<(usize, &'v [u8])> {
         let mut d = domain;
         if d.first() == Some(&b'h') {
             if d.starts_with(b"http://") {
@@ -427,31 +429,38 @@ impl Wise {
                 if c == b':' {
                     break;
                 }
-                return;
+                return None;
             }
             end += 1;
         }
         let d = &d[..end];
         if period == 0 || d.is_empty() {
-            return;
+            return None;
         }
         if d[d.len() - 1].is_ascii_digit() {
             if let Ok(st4) = std::str::from_utf8(d)
                 && st4.parse::<std::net::Ipv4Addr>().is_ok()
             {
-                self.lookup(st, run, shard, s, d, TYPE_IP, mpos);
+                return Some((TYPE_IP, d));
             }
-            return;
+            return None;
         }
         for ex in &self.exclude_domains {
             if d.len() > ex.len() && d.ends_with(ex) {
-                return;
+                return None;
             }
         }
-        self.lookup(st, run, shard, s, d, TYPE_DOMAIN, mpos);
+        Some((TYPE_DOMAIN, d))
     }
 
-    fn lookup_url(&self, st: &mut State, run: &mut Vec<(Arc<FieldOps>, Option<Target>)>, shard: usize, s: &mut Session, url: &[u8], mpos: Option<Target>) {
+    fn lookup_domain(&self, st: &mut State, run: &mut Vec<(Arc<FieldOps>, Option<Target>)>, shard: usize, s: &mut Session, domain: &[u8], mpos: Option<Target>) {
+        if let Some((t, d)) = self.norm_domain(domain) {
+            self.lookup(st, run, shard, s, d, t, mpos);
+        }
+    }
+
+    /// `wise_lookup_url`: scheme stripped, query cut.
+    fn norm_url(url: &[u8]) -> &[u8] {
         let mut u = url;
         if u.first() == Some(&b'h') {
             if u.starts_with(b"http://") {
@@ -463,7 +472,11 @@ impl Wise {
         if let Some(q) = memchr::memchr(b'?', u) {
             u = &u[..q];
         }
-        self.lookup(st, run, shard, s, u, TYPE_URL, mpos);
+        u
+    }
+
+    fn lookup_url(&self, st: &mut State, run: &mut Vec<(Arc<FieldOps>, Option<Target>)>, shard: usize, s: &mut Session, url: &[u8], mpos: Option<Target>) {
+        self.lookup(st, run, shard, s, Self::norm_url(url), TYPE_URL, mpos);
     }
 
     fn lookup_str(&self, st: &mut State, run: &mut Vec<(Arc<FieldOps>, Option<Target>)>, shard: usize, s: &mut Session, v: &[u8], t: usize, mpos: Option<Target>, hash: bool, uw: Option<&str>) {
@@ -687,8 +700,9 @@ impl Wise {
         }
     }
 
-    /// `wise_cb`: parse a ver 2 (or 0) reply and apply it to the waiting sessions.
-    fn on_response(&self, req: &Request, data: &[u8]) -> Result<(), String> {
+    /// Parse a ver 2 (or 0) reply of `n` items: field definitions (runtime fields, hash maps) and one
+    /// `FieldOps` per item. Nothing is applied on error, so a corrupt reply can be retried.
+    fn decode_reply(&self, n: usize, data: &[u8]) -> Result<Vec<Arc<FieldOps>>, String> {
         let mut b = Bsb::new(data);
         let _fts = b.u32();
         let ver = b.u32();
@@ -716,8 +730,8 @@ impl Wise {
             }
             defs = Some((hash, texts));
         }
-        let mut results: Vec<Vec<(usize, Vec<u8>)>> = Vec::with_capacity(req.items.len());
-        for _ in 0..req.items.len() {
+        let mut results: Vec<Vec<(usize, Vec<u8>)>> = Vec::with_capacity(n);
+        for _ in 0..n {
             let num = b.u8() as usize;
             let mut ops = Vec::with_capacity(num);
             for _ in 0..num {
@@ -771,9 +785,9 @@ impl Wise {
             }
         };
         let map: Vec<FieldId> = st.maps.get(map_pos).map(|m| m.1.clone()).unwrap_or_default();
-        let now = now_secs();
-        st.inflight = st.inflight.saturating_sub(req.items.len());
-        for ((t, key), res) in req.items.iter().zip(results) {
+        drop(st);
+        let mut out = Vec::with_capacity(n);
+        for res in results {
             let mut ops = FieldOps::new(true);
             for (f, v) in res {
                 match map.get(f) {
@@ -781,7 +795,18 @@ impl Wise {
                     _ => println!("Couldn't find pos {f}"),
                 }
             }
-            let ops = Arc::new(ops);
+            out.push(Arc::new(ops));
+        }
+        Ok(out)
+    }
+
+    /// `wise_cb`: parse a reply and apply it to the waiting sessions.
+    fn on_response(&self, req: &Request, data: &[u8]) -> Result<(), String> {
+        let all = self.decode_reply(req.items.len(), data)?;
+        let mut st = self.state.lock().unwrap();
+        let now = now_secs();
+        st.inflight = st.inflight.saturating_sub(req.items.len());
+        for ((t, key), ops) in req.items.iter().zip(all) {
             st.seq += 1;
             let seq = st.seq;
             let waiters = match st.items[*t].get_mut(key) {
@@ -809,10 +834,246 @@ impl Wise {
         Ok(())
     }
 
+    // ---- re-enrich (wise_retry backfill, PLAN §4.7) ---------------------------------------
+
+    /// Type index of a lookup type name (`ip`, `domain`, ..., `[wise-types]` custom names).
+    pub fn type_index(&self, name: &str) -> Option<usize> {
+        self.types.iter().position(|t| t.name == name)
+    }
+
+    /// The lookups `pre_save` issues for a session, recomputed from its saved document (the session
+    /// itself is gone once the doc is written): `[{"t": type, "v": value, "m": match field}]`.
+    /// Same value rules as the live path (domain/url normalisation, exclusions, tuples). Not
+    /// recoverable from a document: `[wise-types]` on parser getters (`Internal::Ext`) and the
+    /// `;contentType` suffix of md5 lookups of hash fields with a per-value annotation.
+    pub fn doc_lookups(&self, doc: &serde_json::Value) -> Vec<serde_json::Value> {
+        use serde_json::Value;
+        let reg = field::registry();
+        let mut out: Vec<(usize, Vec<u8>, String)> = Vec::new();
+        let push = |t: usize, v: &[u8], m: &str, out: &mut Vec<(usize, Vec<u8>, String)>| {
+            if v.is_empty() {
+                return;
+            }
+            let v = v[..v.len().min(0xffff)].to_vec();
+            if !out.iter().any(|x| x.0 == t && x.1 == v && x.2 == m) {
+                out.push((t, v, m.to_string()));
+            }
+        };
+        let path = |group: Option<&str>, key: &str| -> Option<&Value> {
+            match group {
+                Some(g) => doc.get(g)?.get(key),
+                None => doc.get(key),
+            }
+        };
+        let list = |v: Option<&Value>| -> Vec<Value> {
+            match v {
+                Some(Value::Array(a)) => a.clone(),
+                Some(Value::Null) | None => Vec::new(),
+                Some(x) => vec![x.clone()],
+            }
+        };
+        let src_ip = doc.pointer("/source/ip").and_then(|v| v.as_str()).map(String::from);
+        let dst_ip = doc.pointer("/destination/ip").and_then(|v| v.as_str()).map(String::from);
+        if let Some(ip) = &src_ip {
+            push(TYPE_IP, ip.as_bytes(), "ip.src", &mut out);
+        }
+        if let Some(ip) = &dst_ip {
+            push(TYPE_IP, ip.as_bytes(), "ip.dst", &mut out);
+        }
+        for (t, ty) in self.types.iter().enumerate() {
+            for target in &ty.fields {
+                match *target {
+                    Target::Internal(i) if i.itype() == IType::Str => {
+                        let m = i.name();
+                        let v = match i {
+                            Internal::CommunityId => doc.pointer("/network/community_id").and_then(|v| v.as_str()).map(|c| c.trim_start_matches("1:").to_string()),
+                            Internal::DstIpPort => dst_ip.as_ref().map(|ip| {
+                                let port = doc.pointer("/destination/port").and_then(|v| v.as_u64()).unwrap_or(0);
+                                if ip.contains(':') { format!("{ip}.{port}") } else { format!("{ip}:{port}") }
+                            }),
+                            Internal::Ext(_) => {
+                                // parser getters (dns.host, host.dns.mailserver, cert.alt, ...): the values
+                                // of the field with that expression or db name, inside the object arrays
+                                let mut vals: Vec<String> = Vec::new();
+                                if let Some(db) = ext_db_path(reg, &m) {
+                                    walk(doc, &db, &mut vals);
+                                }
+                                if m == "dns.host" {
+                                    walk(doc, "dns.queryHost", &mut vals);
+                                }
+                                for v in vals {
+                                    if t == TYPE_DOMAIN {
+                                        if let Some((t2, d)) = self.norm_domain(v.as_bytes()) {
+                                            push(t2, d, &m, &mut out);
+                                        }
+                                    } else {
+                                        push(t, v.as_bytes(), &m, &mut out);
+                                    }
+                                }
+                                None
+                            }
+                            _ => None,
+                        };
+                        if let Some(v) = v {
+                            push(t, v.as_bytes(), &m, &mut out);
+                        }
+                    }
+                    Target::Field(id) => {
+                        let Some(info) = reg.info(id) else { continue };
+                        let m = info.expression.clone();
+                        let mut vals = list(path(info.db_group.as_deref(), &info.db_field));
+                        if vals.is_empty() && info.db_group.is_some() {
+                            // fields of object arrays (dns[].mailserverHost, ...)
+                            walk_values(doc, &info.db_full, &mut vals);
+                        }
+                        for v in vals {
+                            match info.ftype {
+                                FieldType::Ip | FieldType::IpGHash => {
+                                    if let Some(ip) = v.as_str() {
+                                        push(TYPE_IP, ip.as_bytes(), &m, &mut out);
+                                    }
+                                }
+                                FieldType::Int | FieldType::IntArray | FieldType::IntArrayUnique | FieldType::IntHash => {
+                                    if let Some(n) = v.as_i64() {
+                                        push(t, n.to_string().as_bytes(), &m, &mut out);
+                                    }
+                                }
+                                FieldType::IntGHash => {
+                                    if let Some(n) = v.as_i64() {
+                                        push(t, (n as u32 as i32).to_string().as_bytes(), &m, &mut out);
+                                    }
+                                }
+                                FieldType::Float | FieldType::FloatArray | FieldType::FloatGHash => {
+                                    if let Some(f) = v.as_f64() {
+                                        push(t, format!("{:.6}", f as f32).as_bytes(), &m, &mut out);
+                                    }
+                                }
+                                FieldType::Str | FieldType::StrArray | FieldType::StrHash | FieldType::StrGHash => {
+                                    let Some(x) = v.as_str() else { continue };
+                                    let hash = matches!(info.ftype, FieldType::StrHash | FieldType::StrGHash);
+                                    if t == TYPE_DOMAIN {
+                                        if let Some((t2, d)) = self.norm_domain(x.as_bytes()) {
+                                            push(t2, d, &m, &mut out);
+                                        }
+                                    } else if t == TYPE_URL && hash {
+                                        push(t, Self::norm_url(x.as_bytes()), &m, &mut out);
+                                    } else {
+                                        push(t, x.as_bytes(), &m, &mut out);
+                                    }
+                                }
+                                FieldType::Object => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let proto = doc.get("ipProtocol").and_then(|v| v.as_u64()).unwrap_or(0);
+        if (self.tcp_tuple && proto == 6) || (self.udp_tuple && proto == 17) {
+            let protos: Vec<String> = list(doc.get("protocol")).iter().filter_map(|v| v.as_str().map(String::from)).collect();
+            if !protos.is_empty()
+                && let (Some(a1), Some(a2)) = (&src_ip, &dst_ip)
+            {
+                let sec = doc.get("firstPacket").and_then(|v| v.as_u64()).unwrap_or(0) / 1000;
+                let p1 = doc.pointer("/source/port").and_then(|v| v.as_u64()).unwrap_or(0);
+                let p2 = doc.pointer("/destination/port").and_then(|v| v.as_u64()).unwrap_or(0);
+                let mut v = format!("{sec};{};{a1};{p1};{a2};{p2}", protos.join(","));
+                v.truncate(999);
+                push(TYPE_TUPLE, v.as_bytes(), "", &mut out);
+            }
+        }
+        out.into_iter()
+            .map(|(t, v, m)| serde_json::json!({"t": self.types[t].name, "v": String::from_utf8_lossy(&v), "m": if m.is_empty() { Value::Null } else { Value::String(m) }}))
+            .collect()
+    }
+
+    /// One synchronous `/get` request for `items` (type index, key), no cache, no retries: the
+    /// field ops of each item, or the transport/parse error. Used by the re-enrich job.
+    pub fn lookup_now(&self, items: &[(usize, Vec<u8>)]) -> Result<Vec<Arc<FieldOps>>, String> {
+        let mut out = Vec::with_capacity(items.len());
+        let mut buf: Vec<u8> = Vec::with_capacity(4096);
+        let mut n = 0usize;
+        for (i, (t, v)) in items.iter().enumerate() {
+            let v = &v[..v.len().min(0xffff)];
+            if *t < TYPE_NUM_PRE {
+                buf.push(*t as u8);
+            } else {
+                let name = &self.types[*t].name;
+                buf.push(name.len() as u8 | 0x80);
+                buf.extend_from_slice(name.as_bytes());
+            }
+            buf.extend_from_slice(&(v.len() as u16).to_be_bytes());
+            buf.extend_from_slice(v);
+            n += 1;
+            let next = items.get(i + 1).map_or(0, |x| x.1.len().min(0xffff) + 16);
+            if n == MAX_REQUEST_ITEMS || buf.len() + next > REQ_BUF || i + 1 == items.len() {
+                let uri = self.state.lock().unwrap().get_uri.clone();
+                let r = self.agent.post(&self.url(&uri)).set("Content-Type", "application/octet-stream").send_bytes(&buf).map_err(|e| e.to_string())?;
+                let mut data = Vec::new();
+                std::io::Read::read_to_end(&mut r.into_reader(), &mut data).map_err(|e| e.to_string())?;
+                out.extend(self.decode_reply(n, &data)?);
+                buf.clear();
+                n = 0;
+            }
+        }
+        Ok(out)
+    }
+
     /// Per type: (name, lookups, cache, requests, inprogress, fail).
     pub fn stats(&self) -> Vec<(String, [u64; 5])> {
         let st = self.state.lock().unwrap();
         self.types.iter().enumerate().map(|(i, t)| (t.name.clone(), st.stats[i])).collect()
+    }
+}
+
+/// Document path of a parser getter's values: a registered field with that expression or db name,
+/// else Arkime's field table (getters usually serve FAKE fields that live inside objects).
+fn ext_db_path(reg: &field::FieldRegistry, name: &str) -> Option<String> {
+    if let Some(i) = reg.infos.iter().find(|i| i.expression == name || i.db_full == name) {
+        return Some(i.db_full.clone());
+    }
+    for line in crate::esout::ARKIME_FIELDS.lines() {
+        let Some((exp, js)) = line.split_once('\t') else { continue };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(js) else { continue };
+        let db = v["dbField2"].as_str().unwrap_or_default();
+        if exp == name || db == name {
+            return Some(db.to_string());
+        }
+    }
+    None
+}
+
+/// Values at a dotted document path, descending into arrays of objects (`dns.host` -> every
+/// `dns[].host[]`), without duplicates.
+fn walk_values(v: &serde_json::Value, path: &str, out: &mut Vec<serde_json::Value>) {
+    use serde_json::Value;
+    match v {
+        Value::Array(a) => a.iter().for_each(|x| walk_values(x, path, out)),
+        Value::Object(o) if !path.is_empty() => {
+            let (head, rest) = path.split_once('.').unwrap_or((path, ""));
+            if let Some(x) = o.get(head) {
+                walk_values(x, rest, out);
+            }
+        }
+        x if path.is_empty() && !x.is_null() && !x.is_object() => {
+            if !out.contains(x) {
+                out.push(x.clone());
+            }
+        }
+        _ => {}
+    }
+}
+
+fn walk(v: &serde_json::Value, path: &str, out: &mut Vec<String>) {
+    let mut vals = Vec::new();
+    walk_values(v, path, &mut vals);
+    for x in vals {
+        if let Some(s) = x.as_str()
+            && !out.iter().any(|o| o == s)
+        {
+            out.push(s.to_string());
+        }
     }
 }
 

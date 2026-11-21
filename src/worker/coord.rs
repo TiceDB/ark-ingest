@@ -147,6 +147,30 @@ impl Coordinator {
         self.post(&format!("/v1/lease/{}/release", enc(stream)), &b, Some(Duration::from_secs(60)))
     }
 
+    /// Record documents saved with tag `wise-failed` for the re-enrich job (PLAN §8.2 `wise_retry`).
+    /// items: `[{"index", "id", "values": [{"t","v","m"}]}]`.
+    pub fn wise_retry(&self, interface: &str, items: &[Value]) -> Result<Value, CoordError> {
+        let b = json!({"interface": interface, "items": items});
+        self.post("/v1/wise_retry", &b, Some(Duration::from_secs(120)))
+    }
+
+    /// Any POST (re-enrich job API), retried on transport errors / 5xx for up to `deadline`.
+    pub fn post_json(&self, path: &str, body: &Value, deadline: Duration) -> Result<Value, CoordError> {
+        self.post(path, body, Some(deadline))
+    }
+
+    pub fn get_json(&self, path: &str) -> Result<Value, CoordError> {
+        let url = format!("{}{path}", self.base);
+        match self.agent.get(&url).call() {
+            Ok(r) => {
+                let t = r.into_string().map_err(|e| CoordError::Transport(e.to_string()))?;
+                serde_json::from_str(&t).map_err(|e| CoordError::Status(200, format!("bad JSON: {e}: {t}")))
+            }
+            Err(ureq::Error::Status(c, r)) => Err(CoordError::Status(c, r.into_string().unwrap_or_default())),
+            Err(e) => Err(CoordError::Transport(e.to_string())),
+        }
+    }
+
     /// `lateFilePolicy=reparse-window`: ask for a re-parse of `[from, to]` (seconds) of an interface.
     pub fn reparse(&self, interface: &str, from: f64, to: f64, reason: &str) -> Result<Value, CoordError> {
         let b = json!({"interface": interface, "from": from, "to": to, "reason": reason});

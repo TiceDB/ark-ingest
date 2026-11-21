@@ -14,6 +14,10 @@
 //! - `GET /v1/status`, `GET /v1/interfaces`, `GET|PATCH /v1/interfaces/{id}`,
 //!   `POST /v1/interfaces/{id}/delete {delete_pcaps?}`, `POST /v1/reparse {interface, from, to}`
 //!   (seconds), `POST /v1/groups/rebalance`, `GET /v1/jobs`, `GET /v1/jobs/{id}`, `/metrics`, `/healthz`.
+//! - WISE backfill (`reenrich.rs`): `complete` also takes `wise_retry: [{index, id, values}]`;
+//!   `POST /v1/wise_retry {interface, items}`, `GET /v1/wise_retry?state=&interface=&limit=`,
+//!   `POST /v1/reenrich {interface?, max_attempts?}` (job), `.../{job}/claim {worker_id, limit}`,
+//!   `.../{job}/results {results:[{id, outcome: done|skipped|retry|failed, error?}]}`, `.../{job}/finish`.
 
 pub mod api;
 pub mod config;
@@ -28,6 +32,7 @@ pub mod maxwait;
 pub mod metrics;
 pub mod naming;
 pub mod pcapinfo;
+pub mod reenrich;
 pub mod registry;
 pub mod scanner;
 pub mod state;
