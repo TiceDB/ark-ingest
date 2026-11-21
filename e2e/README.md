@@ -1,0 +1,85 @@
+# Viewer end-to-end harness
+
+Runs the **unmodified** Arkime viewer (`/home/ubuntu/arkime/viewer`, da152a668) against Elasticsearch and
+checks, through the viewer's REST API, what an ingest tool wrote. The same checks run on data ingested by
+upstream `capture` and by ark-ingest; `compare-reports.py` then proves they behave identically.
+
+Everything uses its own index prefix (`e2ea`, `e2eb`, ...). Indices are only ever deleted by exact name.
+Node is `e2e` (`E2E_NODE`), viewer user `admin`/`admin` (digest auth), node 22 is auto-extracted to
+`/home/ubuntu/node22` if `node` is not on PATH. Generated configs/logs go to `e2e/run/<prefix>/`.
+
+## Files
+| file | purpose |
+|---|---|
+| `setup-prefix.sh <prefix>` | `db.pl --prefix <prefix> init` + `addUser.js admin admin --admin --remove` |
+| `viewer.ini` | viewer config template (`isLocalViewRegExp=.*`, `authMode=digest`, prefix/port substituted) |
+| `start-viewer.sh <prefix> <port>` / `stop-viewer.sh <prefix>` | run stock `node viewer.js -c run/<prefix>/viewer.ini -n e2e`, wait for `/api/stats` 200 |
+| `ingest-arkime.sh <prefix> <pcap...>` | upstream `capture -c run/<prefix>/capture.ini -n e2e --flush -r <abs pcap>...` (in place, no `--copy`); config = `oracle/compare.ini` + `prefix`, `autoGenerateId=false`, `enablePacketLen=false` |
+| `ingest-ark.sh <prefix> <pcap...>` | same contract for ark-ingest; command template in `ARK_INGEST_CMD` (see below) |
+| `check.py` | the checks; writes a JSON report, exit 0 only if everything passed |
+| `compare-reports.py a.json b.json [--strict]` | parity between two reports |
+| `run-e2e.sh <prefix> <port> <report> <ingest-script> <pcap...>` | setup -> ingest -> start viewer -> check -> stop viewer |
+| `cleanup-prefix.sh <prefix>` | stop viewer, delete `<prefix>_*` indices + templates by exact name |
+| `baselines/upstream-sample10.json` | report of the upstream run below |
+
+## What check.py checks
+Ground truth = all `<prefix>_sessions3-*` docs read directly from ES. Global (once):
+- `GET /api/stats` node present, `GET /api/dstats` 200
+- `GET /api/files` lists every files doc of the node, and every session `fileId`
+- `GET /api/fields?array=true` (field list recorded)
+- `GET /api/sessions` with `date=-1` and with `startTime/stopTime` covering the data: exactly the ES session set
+- `GET /api/spiview` (facets incl. ipProtocol/node/protocol) counts match ES
+- `GET /api/connections` (source.ip -> destination.ip) node set == ES ip set
+- `GET /api/unique` (ipProtocol, destination.port, protocols) counts match ES
+- `GET /api/sessions/pcap/sessions.pcap?ids=...` parses; packets == sum(network.packets)
+- `POST /api/sessions/addtags` by id and by expression (with the `x-arkime-cookie` token like the UI),
+  read back via `tags == X` search and the detail page, then `removetags`
+
+Per session (all, or an even sample of `--sample 200`):
+- `GET /api/session/<id>` JSON, `GET /api/session/<node>/<id>/detail` (HTML renders, no error)
+- `GET .../packets` natural, hex and `showFrames=true` (no "Problem loading packets", no error alert;
+  frames shown == min(pcap packets, 200))
+- `GET /api/session/<node>/<id>.pcap`: valid pcap, packets == `network.packets`;
+  sha256 of packet bytes (`payload_sha256`) and of timestamps+orig_len (`ts_sha256`)
+- `GET /api/session/raw/<node>/<id>?type=src` (reassembled bytes hash)
+
+`compare-reports.py` matches sessions by (ipProtocol, firstPacket, {src, dst}); HARD = endpoint ok/fail
+parity, src/dst orientation, network.packets, lastPacket, pcap count + payload/ts hashes, both reports
+PASS, same session count. SOFT (fail only with `--strict`) = packets-pane HTML hashes, raw hash,
+spiview/unique/connections/files/stats/fields summaries.
+
+## Commands (upstream proof run, ~40 s per run)
+```bash
+cd /home/ubuntu/ark-ingest/e2e
+P=/home/ubuntu/arkime/tests/pcap
+PCAPS="$P/http-301-get.pcap $P/dns-mx.pcap $P/dns-udp.pcap $P/https2-301-get.pcap $P/openssl-tls1_1.pcap \
+       $P/smtp-zip.pcap $P/gre-erspan-vxlan.pcap $P/v6-http.pcap $P/icmp-frame-relay.pcap $P/sctp-www.pcap"
+
+# step by step
+./setup-prefix.sh e2ea
+./ingest-arkime.sh e2ea $PCAPS
+./start-viewer.sh e2ea 8931
+python3 check.py --viewer http://127.0.0.1:8931 --es http://localhost:9200 --prefix e2ea --out run/upstream.json
+./stop-viewer.sh e2ea
+
+# or in one go
+./run-e2e.sh e2ea 8931 run/upstream.json ./ingest-arkime.sh $PCAPS
+
+# ark-ingest (once it has a CLI); same pcaps, other prefix/port
+ARK_INGEST_CMD='/home/ubuntu/ark-ingest/target/release/ark-ingest -c {config} -n {node} {pcaps}' \
+  ./run-e2e.sh e2eo 8932 run/ark.json ./ingest-ark.sh $PCAPS
+python3 compare-reports.py run/upstream.json run/ark.json     # add --strict for full parity
+
+./cleanup-prefix.sh e2ea; ./cleanup-prefix.sh e2eo
+```
+`ARK_INGEST_CMD` placeholders: `{config}` (the same capture.ini as upstream), `{node}`, `{prefix}`, `{es}`,
+`{pcapdir}`, `{pcaps}`. ark-ingest must write the same ES docs (sessions3-*, files with `name` of a pcap
+the viewer can open — original in place or a rewritten file under `{pcapdir}` — stats, dstats, sequence,
+fields) using that node name.
+
+## Result on upstream capture (2026-11-21)
+10 pcaps -> 19 sessions (tcp, udp, icmp, icmpv6, sctp; http, dns, tls, http2, smtp, gre/erspan/vxlan, ipv6).
+All 9 global checks and 7 x 19 per-session checks PASS; two independent upstream runs (`e2ea`, `e2eb`)
+compare with 0 hard and 0 soft differences (`--strict`). Negative test: dropping one packetPos entry and
+deleting one session doc in `e2eb` made `check.py` fail (pcap 9 vs network.packets 10, sessions.pcap
+233 vs 234) and `compare-reports.py` report 8 hard differences.
