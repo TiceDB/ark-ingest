@@ -209,6 +209,6 @@ mod tests {
         let fl = F.get().unwrap();
         assert!(s.has_string(fl.query_host, b"WORKGROUP"));
         assert!(s.has_string(fl.query_type, b"NB"));
-        testutil::fuzz_seed(&q, |s, d| nbns_parser(s, d));
+        testutil::fuzz_seed(&q, nbns_parser);
     }
 }
