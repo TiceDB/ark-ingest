@@ -51,10 +51,27 @@ type Key = (u8, SessionId);
 pub trait PcapWriter: Send {
     /// File number for `file_idx` (creates the file record on first use, `first` = this packet's time).
     fn file_num(&mut self, file_idx: u32, ts_sec: i64, ts_usec: i64) -> u32;
+    /// Store a packet (Arkime `arkime_writer_write`) and return where it lives. Default = in place:
+    /// the input file's number and the record offset. Rewrite writers copy the bytes
+    /// (`src/writer.rs`). `session_started`/`session_present` refer to the file of the last `write`.
+    fn write(&mut self, p: &Packet) -> Written {
+        Written { num: self.file_num(p.file_idx, p.ts_sec, p.ts_usec), pos: p.file_pos, truncated: false }
+    }
     /// A session wrote its first packet (since its last save) into `file_idx`.
     fn session_started(&mut self, file_idx: u32);
     /// A session already present in another file wrote a packet into `file_idx`.
     fn session_present(&mut self, file_idx: u32);
+}
+
+/// Result of [`PcapWriter::write`].
+#[derive(Clone, Copy, Debug)]
+pub struct Written {
+    /// File number (`fileId`, `-num` marker in `packetPos`).
+    pub num: u32,
+    /// `packetPos` value.
+    pub pos: u64,
+    /// The stored copy was cut to 65535 bytes: tag the session `pcap-truncated-for-viewer`.
+    pub truncated: bool,
 }
 
 /// Counters for the end-of-run accounting.
@@ -549,9 +566,15 @@ impl Shard {
         let packets = s.packets[0] + s.packets[1];
         if packets <= s.stop_saving as u32 {
             self.stats.written_bytes += p.m.pktlen as u64;
+            let mut pos = p.file_pos as i64;
             if let Some(w) = self.writer.as_mut() {
-                // writer-inplace.c + packet.c: file markers (-fileNum) and fileId
-                let num = w.file_num(p.file_idx, p.ts_sec, p.ts_usec);
+                // writer-inplace.c / writer-simple.c + packet.c: file markers (-fileNum) and fileId
+                let wr = w.write(&p);
+                let num = wr.num;
+                pos = wr.pos as i64;
+                if wr.truncated {
+                    s.add_tag("pcap-truncated-for-viewer");
+                }
                 if s.last_file_num == 0 {
                     w.session_started(p.file_idx);
                     w.session_present(p.file_idx);
@@ -568,7 +591,7 @@ impl Shard {
                 }
             }
             // without a writer (--tests): writerFileNum is always 0, so no fileId/negative markers
-            s.file_pos.push(p.file_pos as i64);
+            s.file_pos.push(pos);
             if cfg.enable_packet_len {
                 s.file_len.push(16u16.wrapping_add(p.m.pktlen));
             }

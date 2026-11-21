@@ -147,6 +147,8 @@ pub struct Engine {
     pub totals: StreamTotals,
     /// Called every few thousand packets and at the end of each file (stats publishing).
     pub tick: Option<Box<dyn FnMut(&Engine)>>,
+    /// Read records with caplen > 0xffff (cut to 0xffff) instead of skipping them (rewrite storage).
+    pub keep_oversize: bool,
 }
 
 impl Engine {
@@ -160,6 +162,7 @@ impl Engine {
             pending: Vec::new(),
             totals: StreamTotals::default(),
             tick: None,
+            keep_oversize: false,
         })
     }
 
@@ -209,13 +212,16 @@ impl Engine {
     /// Process every record of an already opened reader.
     pub fn stream(&mut self, r: &mut PcapReader, file_idx: u32, sink: &mut dyn DocSink) -> FileResult {
         r.read_truncated_packets = self.cfg.read_truncated_packets;
+        r.keep_oversize = self.keep_oversize;
         let mut res = FileResult::default();
         while let Some(rec) = r.next_record() {
             res.records += 1;
             res.last_ts = Some((rec.ts_sec, rec.ts_usec));
             self.totals.packets_read += 1;
             self.totals.bytes_read += rec.data.len() as u64;
-            let p = Packet::new(rec.data, rec.ts_sec, rec.ts_usec, rec.pos, file_idx, rec.dlt);
+            let mut p = Packet::new(rec.data, rec.ts_sec, rec.ts_usec, rec.pos, file_idx, rec.dlt);
+            p.orig_len = rec.orig_len;
+            p.oversize = rec.oversize;
             self.packet(p, sink);
             if res.records & 0xfff == 0 {
                 self.run_tick();

@@ -225,6 +225,10 @@ const KNOWN_KEYS: &[&str] = &[
     "elasticsearchAPIKey", "elasticsearchBasicAuth", "compressES", "esBulkQuery", "noLockPcap", "hostname",
     "idMode", "idProvenance", "dstatsIntervals", "statsInterval", "esMaxInflightBulks", "esInflightBudgetMB",
     "esRetryForever", "esMaxAttempts", "deadLetterDir", "esRequestTimeout", "freeSpaceG",
+    // pcap storage (src/writer.rs)
+    "pcapWriteMethod", "pcapStorage", "rewriteNodeDir", "rewriteFsync", "simpleCompression", "simpleZstdLevel",
+    "simpleGzipLevel", "simpleCompressionBlockSize", "simpleEncoding", "simpleKEKId", "simpleDEKEncoding",
+    "maxFileSizeG", "maxFileTimeM",
 ];
 
 /// Settings used by the core engine. Parsers read their own keys through `raw`.
