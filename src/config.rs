@@ -1,0 +1,480 @@
+//! Arkime ini configuration (GKeyFile semantics, `[default]` overridden by `[<node>]`).
+
+use std::collections::HashMap;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rotate {
+    Hourly(u32), // hourly / hourlyN (N hours per bucket)
+    Daily,
+    Weekly,
+    Monthly,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionIdTracking {
+    None,
+    Vlan,
+    Vni,
+}
+
+/// Parsed key file: section -> key -> raw value.
+#[derive(Default, Clone, Debug)]
+pub struct KeyFile {
+    pub sections: Vec<(String, Vec<(String, String)>)>,
+}
+
+impl KeyFile {
+    pub fn parse(text: &str) -> KeyFile {
+        let mut kf = KeyFile::default();
+        let mut cur: Option<usize> = None;
+        for raw in text.lines() {
+            let line = raw.trim_start();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if line.starts_with('[') {
+                if let Some(end) = line.find(']') {
+                    let name = line[1..end].to_string();
+                    let idx = match kf.sections.iter().position(|(n, _)| *n == name) {
+                        Some(i) => i,
+                        None => {
+                            kf.sections.push((name, Vec::new()));
+                            kf.sections.len() - 1
+                        }
+                    };
+                    cur = Some(idx);
+                }
+                continue;
+            }
+            let Some(eq) = line.find('=') else { continue };
+            let key = line[..eq].trim().to_string();
+            let value = line[eq + 1..].trim_start().trim_end_matches(['\r', '\n']).to_string();
+            if let Some(i) = cur {
+                let sec = &mut kf.sections[i].1;
+                if let Some(e) = sec.iter_mut().find(|(k, _)| *k == key) {
+                    e.1 = value;
+                } else {
+                    sec.push((key, value));
+                }
+            }
+        }
+        kf
+    }
+
+    pub fn get(&self, section: &str, key: &str) -> Option<&str> {
+        self.sections
+            .iter()
+            .find(|(n, _)| n == section)
+            .and_then(|(_, kv)| kv.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str()))
+    }
+
+    pub fn section_keys(&self, section: &str) -> Vec<String> {
+        self.sections
+            .iter()
+            .find(|(n, _)| n == section)
+            .map(|(_, kv)| kv.iter().map(|(k, _)| k.clone()).collect())
+            .unwrap_or_default()
+    }
+}
+
+/// GKeyFile string unescaping (\s \n \t \r \\).
+fn unescape(v: &str) -> String {
+    let mut out = String::with_capacity(v.len());
+    let mut it = v.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '\\' {
+            match it.next() {
+                Some('s') => out.push(' '),
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some('r') => out.push('\r'),
+                Some('\\') => out.push('\\'),
+                Some(o) => {
+                    out.push('\\');
+                    out.push(o)
+                }
+                None => {}
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// GKeyFile string list: split on unescaped ';'.
+fn split_list(v: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut it = v.chars();
+    while let Some(c) = it.next() {
+        if c == '\\' {
+            match it.next() {
+                Some(';') => cur.push(';'),
+                Some('s') => cur.push(' '),
+                Some('n') => cur.push('\n'),
+                Some('t') => cur.push('\t'),
+                Some('\\') => cur.push('\\'),
+                Some(o) => {
+                    cur.push('\\');
+                    cur.push(o)
+                }
+                None => {}
+            }
+        } else if c == ';' {
+            out.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(c);
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// Typed accessor over the key file with Arkime's lookup order.
+#[derive(Clone, Debug)]
+pub struct RawConfig {
+    pub kf: KeyFile,
+    pub node: String,
+    pub node_class: Option<String>,
+}
+
+impl RawConfig {
+    fn lookup(&self, key: &str) -> Option<&str> {
+        if let Some(v) = self.kf.get(&self.node, key) {
+            return Some(v);
+        }
+        if let Some(c) = &self.node_class
+            && let Some(v) = self.kf.get(c, key)
+        {
+            return Some(v);
+        }
+        self.kf.get("default", key)
+    }
+
+    pub fn has(&self, key: &str) -> bool {
+        self.lookup(key).is_some()
+    }
+
+    pub fn str(&self, key: &str, d: Option<&str>) -> Option<String> {
+        match self.lookup(key) {
+            Some(v) => Some(unescape(v).trim().to_string()),
+            None => d.map(|s| s.to_string()),
+        }
+    }
+
+    pub fn str_list(&self, key: &str, d: Option<&str>) -> Option<Vec<String>> {
+        let list = match self.lookup(key) {
+            Some(v) => split_list(v),
+            None => d?.split(';').map(|s| s.to_string()).collect(),
+        };
+        Some(list.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
+    }
+
+    pub fn int(&self, key: &str, d: u32, min: u32, max: u32) -> u32 {
+        let mut value = match self.lookup(key) {
+            Some(v) => unescape(v).trim().parse::<i64>().map(|x| x as u32).unwrap_or(0),
+            None => d,
+        };
+        if value < min {
+            value = min;
+        }
+        if value > max {
+            value = max;
+        }
+        value
+    }
+
+    pub fn boolean(&self, key: &str, d: bool) -> bool {
+        match self.lookup(key) {
+            Some(v) => {
+                let v = v.trim();
+                v == "true" || v == "1"
+            }
+            None => d,
+        }
+    }
+
+    pub fn section_keys(&self, section: &str) -> Vec<String> {
+        self.kf.section_keys(section)
+    }
+
+    pub fn section_str(&self, section: &str, key: &str) -> Option<String> {
+        self.kf.get(section, key).map(|v| unescape(v).trim().to_string())
+    }
+}
+
+/// Keys this implementation understands (everything else warns once at startup).
+const KNOWN_KEYS: &[&str] = &[
+    "elasticsearch", "pcapDir", "geoLite2ASN", "geoLite2Country", "rirFile", "ouiFile", "parsersDir",
+    "pluginsDir", "smtpIpHeaders", "parseQSValue", "parseCookieValue", "icmpTimeout", "supportSha256",
+    "maxStreams", "sessionIdTracking", "trackESP", "parseSMTPHeaderAll", "parseHTTPHeaderRequestAll",
+    "parseHTTPHeaderResponseAll", "dnsOutputAnswers", "autoGenerateId", "enablePacketLen", "ja3Strings",
+    "maxReqBody", "enablePacketDedup", "ja4Raw", "parseDNSRecordAll", "saveUnknownPackets", "rotateIndex",
+    "packetThreads", "magicMode", "prefix", "gapPacketPos", "tcpTimeout", "udpTimeout", "sctpTimeout",
+    "espTimeout", "dhcpTimeout", "tcpSaveTimeout", "maxPackets", "fragsTimeout", "maxFrags", "snapLen",
+    "tcpClosingTimeout", "espSavePackets", "readTruncatedPackets", "disableIp4Defrag",
+    "trimEthernetPadding", "maxTcpOutOfOrderPackets", "maxSctpOutOfOrderPackets", "disableParsers",
+    "nodeClass", "reqBodyOnlyUtf8", "dbBulkSize", "maxESConns", "maxESRequests", "logEveryXPackets",
+    "maxPacketsInQueue", "pcapBufferSize", "pcapWriteSize", "plugins", "rootPlugins", "viewPort",
+    "dropUser", "dropGroup", "spiDataMaxIndices", "passwordSecret", "httpRealm", "interface",
+];
+
+/// Settings used by the core engine. Parsers read their own keys through `raw`.
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub raw: RawConfig,
+    pub node_name: String,
+    pub prefix: String,
+    pub rotate: Rotate,
+    pub max_packets: u32,
+    pub tcp_save_timeout: u32,
+    pub max_streams: [u32; 6],
+    pub frags_timeout: u32,
+    pub max_frags: u32,
+    pub snap_len: u32,
+    pub tcp_timeout: u32,
+    pub udp_timeout: u32,
+    pub icmp_timeout: u32,
+    pub sctp_timeout: u32,
+    pub esp_timeout: u32,
+    pub dhcp_timeout: u32,
+    pub tcp_closing_timeout: u32,
+    pub session_id_tracking: SessionIdTracking,
+    pub collapse: HashMap<u32, u32>,
+    pub track_esp: bool,
+    pub esp_save_packets: bool,
+    pub enable_packet_len: bool,
+    pub gap_packet_pos: bool,
+    pub auto_generate_id: u32,
+    pub ether_save_pcap: Vec<u64>, // 1024 words, bit per ethertype
+    pub ip_save_pcap: [u64; 4],
+    pub corrupt_save_pcap: bool,
+    pub read_truncated_packets: bool,
+    pub disable_ip4_defrag: bool,
+    pub trim_ethernet_padding: bool,
+    pub max_tcp_ooo: u32,
+    pub max_sctp_ooo: u32,
+    pub geo_country: Vec<String>,
+    pub geo_asn: Vec<String>,
+    pub rir_file: Option<String>,
+    pub oui_file: Option<String>,
+    pub disable_parsers: Vec<String>,
+    pub extra_tags: Vec<String>,
+}
+
+fn ipprotocol_lookup(s: &str) -> Option<i64> {
+    if let Ok(n) = s.parse::<i64>() {
+        return Some(n);
+    }
+    let n = match s.to_ascii_lowercase().as_str() {
+        "icmp" => 1,
+        "igmp" => 2,
+        "ipip" | "ipv4" => 4,
+        "tcp" => 6,
+        "udp" => 17,
+        "ipv6" => 41,
+        "gre" => 47,
+        "esp" => 50,
+        "ah" => 51,
+        "icmpv6" | "ipv6-icmp" => 58,
+        "ospf" => 89,
+        "pim" => 103,
+        "sctp" => 132,
+        _ => return None,
+    };
+    Some(n)
+}
+
+fn ethertype_lookup(s: &str) -> Option<i64> {
+    if let Some(h) = s.strip_prefix("0x") {
+        return i64::from_str_radix(h, 16).ok();
+    }
+    if let Ok(n) = s.parse::<i64>() {
+        return Some(n);
+    }
+    let n = match s.to_ascii_lowercase().as_str() {
+        "ip" | "ipv4" => 0x0800,
+        "arp" => 0x0806,
+        "ipv6" => 0x86dd,
+        "vlan" => 0x8100,
+        "mpls" => 0x8847,
+        "pppoe" => 0x8864,
+        "lldp" => 0x88cc,
+        _ => return None,
+    };
+    Some(n)
+}
+
+impl Config {
+    pub fn from_text(text: &str, node: &str) -> Result<Config, String> {
+        let kf = KeyFile::parse(text);
+        let mut raw = RawConfig { kf, node: node.to_string(), node_class: None };
+        raw.node_class = raw.str("nodeClass", None);
+
+        for (sec, kv) in &raw.kf.sections {
+            if sec != "default" && sec != node {
+                continue;
+            }
+            for (k, _) in kv {
+                if !KNOWN_KEYS.contains(&k.as_str()) {
+                    eprintln!("WARNING - ark-ingest ignores unknown config key '{k}' in [{sec}]");
+                }
+            }
+        }
+
+        let rotate = match raw.str("rotateIndex", Some("daily")).unwrap_or_default().as_str() {
+            "hourly" => Rotate::Hourly(1),
+            "hourly2" => Rotate::Hourly(2),
+            "hourly3" => Rotate::Hourly(3),
+            "hourly4" => Rotate::Hourly(4),
+            "hourly6" => Rotate::Hourly(6),
+            "hourly8" => Rotate::Hourly(8),
+            "hourly12" => Rotate::Hourly(12),
+            "daily" => Rotate::Daily,
+            "weekly" => Rotate::Weekly,
+            "monthly" => Rotate::Monthly,
+            o => return Err(format!("Unknown rotateIndex '{o}'")),
+        };
+
+        let mut prefix = raw.str("prefix", Some("arkime_")).unwrap_or_default();
+        if prefix.len() > 50 {
+            return Err("prefix can be at most 50 characters long".into());
+        }
+        if !prefix.is_empty() && !prefix.ends_with('_') {
+            prefix.push('_');
+        }
+
+        let packet_threads = raw.int("packetThreads", 1, 1, 64).max(1);
+        let max_streams_cfg = raw.int("maxStreams", 1_500_000, 1, 16_777_215);
+        let per = max_streams_cfg / packet_threads;
+        let max_streams = [
+            64u32.max((per as f64 * 1.25) as u32),
+            64u32.max(per / 20),
+            64u32.max(per / 200),
+            64u32.max(per / 20),
+            64u32.max(per / 200),
+            64u32.max(per / 20),
+        ];
+
+        let session_id_tracking = match raw.str("sessionIdTracking", Some("none")).unwrap_or_default().as_str() {
+            "none" => SessionIdTracking::None,
+            "vlan" => SessionIdTracking::Vlan,
+            "vni" => SessionIdTracking::Vni,
+            o => return Err(format!("sessionIdTracking must be none, vlan or vni not '{o}'")),
+        };
+
+        let mut collapse = HashMap::new();
+        for k in raw.section_keys("vlan-vni-collapse") {
+            let key: u32 = k.trim().parse::<i64>().unwrap_or(0) as u32 + 1;
+            if let Some(v) = raw.section_str("vlan-vni-collapse", &k) {
+                for x in v.split(',') {
+                    collapse.insert(x.trim().parse::<i64>().unwrap_or(0) as u32, key);
+                }
+            }
+        }
+
+        let auto_generate_id = match raw.str("autoGenerateId", Some("false")).unwrap_or_default().as_str() {
+            "consistent" => 2,
+            "sequential" => 3,
+            "true" | "1" => 1,
+            _ => 0,
+        };
+
+        let mut ether_save_pcap = vec![0u64; 1024];
+        let mut ip_save_pcap = [0u64; 4];
+        let mut corrupt_save_pcap = false;
+        if let Some(list) = raw.str_list("saveUnknownPackets", None) {
+            for s in list {
+                let s = s.as_str();
+                if s == "all" {
+                    ether_save_pcap.iter_mut().for_each(|w| *w = u64::MAX);
+                    ip_save_pcap = [u64::MAX; 4];
+                } else if s == "ip:all" {
+                    ip_save_pcap = [u64::MAX; 4];
+                } else if s == "ether:all" {
+                    ether_save_pcap.iter_mut().for_each(|w| *w = u64::MAX);
+                } else if let Some(v) = s.strip_prefix("ip:") {
+                    let n = ipprotocol_lookup(v).filter(|n| (0..=255).contains(n)).ok_or(format!("Bad saveUnknownPackets ip value: {s}"))?;
+                    ip_save_pcap[(n / 64) as usize] |= 1 << (n % 64);
+                } else if let Some(v) = s.strip_prefix("-ip:") {
+                    let n = ipprotocol_lookup(v).filter(|n| (0..=255).contains(n)).ok_or(format!("Bad saveUnknownPackets -ip value: {s}"))?;
+                    ip_save_pcap[(n / 64) as usize] &= !(1 << (n % 64));
+                } else if let Some(v) = s.strip_prefix("ether:") {
+                    let n = ethertype_lookup(v).filter(|n| (0..=0xffff).contains(n)).ok_or(format!("Bad saveUnknownPackets ether value: {s}"))?;
+                    ether_save_pcap[(n / 64) as usize] |= 1 << (n % 64);
+                } else if let Some(v) = s.strip_prefix("-ether:") {
+                    let n = ethertype_lookup(v).filter(|n| (0..=0xffff).contains(n)).ok_or(format!("Bad saveUnknownPackets -ether value: {s}"))?;
+                    ether_save_pcap[(n / 64) as usize] &= !(1 << (n % 64));
+                } else if s == "corrupt" {
+                    corrupt_save_pcap = true;
+                } else if s == "-corrupt" {
+                    corrupt_save_pcap = false;
+                } else {
+                    return Err(format!("Not sure what saveUnknownPackets {s} is"));
+                }
+            }
+        }
+
+        let cfg = Config {
+            node_name: node.to_string(),
+            prefix,
+            rotate,
+            max_packets: raw.int("maxPackets", 10000, 1, 0xffff),
+            tcp_save_timeout: raw.int("tcpSaveTimeout", 60 * 8, 10, 60 * 120),
+            max_streams,
+            frags_timeout: raw.int("fragsTimeout", 60 * 8, 60, 0xffff),
+            max_frags: raw.int("maxFrags", 10000, 100, 0xffffff),
+            snap_len: raw.int("snapLen", 16384, 1, 0xffff),
+            tcp_timeout: raw.int("tcpTimeout", 60 * 8, 10, 0xffff),
+            udp_timeout: raw.int("udpTimeout", 60, 10, 0xffff),
+            icmp_timeout: raw.int("icmpTimeout", 10, 1, 0xffff),
+            sctp_timeout: raw.int("sctpTimeout", 60, 10, 0xffff),
+            esp_timeout: raw.int("espTimeout", 600, 10, 0xffff),
+            dhcp_timeout: raw.int("dhcpTimeout", 60, 10, 0xffff),
+            tcp_closing_timeout: raw.int("tcpClosingTimeout", 5, 1, 255),
+            session_id_tracking,
+            collapse,
+            track_esp: raw.boolean("trackESP", false),
+            esp_save_packets: raw.boolean("espSavePackets", false),
+            enable_packet_len: raw.boolean("enablePacketLen", false),
+            gap_packet_pos: raw.boolean("gapPacketPos", true),
+            auto_generate_id,
+            ether_save_pcap,
+            ip_save_pcap,
+            corrupt_save_pcap,
+            read_truncated_packets: raw.boolean("readTruncatedPackets", false),
+            disable_ip4_defrag: raw.boolean("disableIp4Defrag", false),
+            trim_ethernet_padding: raw.boolean("trimEthernetPadding", false),
+            max_tcp_ooo: raw.int("maxTcpOutOfOrderPackets", 256, 64, 10000),
+            max_sctp_ooo: raw.int("maxSctpOutOfOrderPackets", 256, 64, 10000),
+            geo_country: raw.str_list("geoLite2Country", None).unwrap_or_default(),
+            geo_asn: raw.str_list("geoLite2ASN", None).unwrap_or_default(),
+            rir_file: raw.str("rirFile", None),
+            oui_file: raw.str("ouiFile", None),
+            disable_parsers: raw.str_list("disableParsers", Some("arp.so")).unwrap_or_default(),
+            extra_tags: Vec::new(),
+            raw,
+        };
+        if cfg.raw.boolean("enablePacketDedup", false) {
+            eprintln!("WARNING - enablePacketDedup is not implemented (wall-clock keyed in Arkime); ignored");
+        }
+        Ok(cfg)
+    }
+
+    /// True when the given parser (by Arkime .so name, e.g. "arp") is enabled.
+    pub fn parser_enabled(&self, name: &str) -> bool {
+        let so = format!("{name}.so");
+        !self.disable_parsers.iter().any(|d| *d == so)
+    }
+
+    pub fn ether_save(&self, t: u16) -> bool {
+        self.ether_save_pcap[(t / 64) as usize] & (1 << (t % 64)) != 0
+    }
+
+    pub fn ip_save(&self, t: u16) -> bool {
+        t < 256 && self.ip_save_pcap[(t / 64) as usize] & (1 << (t % 64)) != 0
+    }
+}
