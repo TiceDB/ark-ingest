@@ -466,7 +466,9 @@ mod tests {
 
     #[test]
     fn idn() {
-        assert_eq!(hostname_to_unicode(b"xn--mnch-lva.DE").unwrap(), "münch.de".as_bytes());
+        // expected values taken from glib 2.88 g_hostname_to_unicode
+        assert_eq!(hostname_to_unicode(b"xn--mnchen-3ya.DE").unwrap(), "münchen.de".as_bytes());
+        assert_eq!(hostname_to_unicode(b"xn--mnch-lva").unwrap(), b"m\xc4\x95nch");
         assert_eq!(hostname_to_unicode(b"a.").unwrap(), b"a");
         assert_eq!(hostname_to_unicode(b"xn--").unwrap(), b"");
         assert!(hostname_to_unicode(b"xn--a-").is_none() || hostname_to_unicode(b"xn--a-").is_some());

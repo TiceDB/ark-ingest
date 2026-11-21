@@ -111,3 +111,29 @@ fn classify(s: &mut Session, d: &[u8], which: usize, _uw: &'static str) {
 pub fn init(c: &mut ParserInit) {
     c.tcp("pop3", "", 0, b"+OK ", classify);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parsers::util::testutil;
+    use crate::parsers::Parser;
+
+    #[test]
+    fn corpus() {
+        testutil::assert_pcap("pop3-tag", &["\"pop3\""]);
+    }
+
+    #[test]
+    fn crafted_and_fuzz() {
+        let mut s = testutil::session();
+        classify(&mut s, b"+OK POP3 ready\r\n", 1, "");
+        assert!(s.has_protocol("pop3"));
+        s.process_data(b"USER  Bob \r\n", 0);
+        assert!(s.has_string(field::registry().user, b"bob"));
+        testutil::fuzz_seed(b"AUTH NTLM TlRMTVNTUAABAAAA\r\nUSER x\r\n", |s, d| {
+            let mut p = Pop3 { server_which: 1, ..Default::default() };
+            let _ = p.parse(s, d, 0);
+            let _ = p.parse(s, d, 1);
+        });
+    }
+}
