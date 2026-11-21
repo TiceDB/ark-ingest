@@ -738,7 +738,7 @@ pub fn save_session(cfg: &Config, ctx: &mut DocCtx, s: &mut Session, final_: boo
     out.push(b'}');
     ctx.saved += 1;
     ctx.saved_bytes += out.len() as u64;
-    Some(Doc { index: format!("{}sessions3-{}", cfg.prefix, suffix), id, body: out })
+    Some(Doc { index: format!("{}{}", cfg.sessions_index, suffix), id, body: out })
 }
 
 #[cfg(test)]
