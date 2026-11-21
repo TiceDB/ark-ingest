@@ -15,6 +15,9 @@
 - Parser framework + ports: `misc`, `gtp` (control classifier), `bgp`, `dhcp`.
 - Telecom group: `sip`, `stun`, `diameter`, `m3ua` (+ `tcap` sccp/tcap sub-parser, `camel`), `radius`, `pana`, `snmp`,
   `isakmp`, `ntp`, `ptp`, `nfs`, `rpc`, `tftp` (all their field groups 100% on the corpus).
+- TLS group: `tls` (JA3/JA3S/JA4/JA4_r, SNI, record merging), `certs` (cert object), `dtls`, `quic` (gQUIC CHLO, fbzero,
+  IETF Initial decryption), `ssh` (HASSH), `openvpn`; named functions tls_process_client_hello/server_hello/
+  server_certificate/single_certificate. Only remaining tls/cert diff: smtp-starttls (needs the smtp parser).
 - Windows group: `smb`, `dcerpc` (+ "dcerpc" sub-parser registry of interface UUIDs), `krb5`, `ldap`, `rdp` (+ rdpudp),
   `tds`, `mysql`, `postgresql`, `oracle`; shared helpers `parsers/util/asn1.rs` (BER + `Bsb` cursor + parse_time)
   and `parsers/util/ntlm.rs` (NTLMSSP decode, base64 variant, UCS-2/UTF-16LE conversion).
