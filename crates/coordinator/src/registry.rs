@@ -14,8 +14,7 @@ use tokio_postgres::Transaction;
 
 const DUP_LOCK_NS: i32 = 0x41524b44; // "ARKD"
 
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Default)]
 pub struct RegisterRequest {
     pub interface: String,
     pub path: String,
@@ -25,7 +24,6 @@ pub struct RegisterRequest {
     /// Seconds since the epoch; preferred over the tail scan.
     pub last_ts: Option<f64>,
     pub sequence: Option<i64>,
-    #[serde(default)]
     pub final_: bool,
     pub meta: Option<serde_json::Value>,
 }
@@ -248,7 +246,7 @@ pub async fn register(st: &AppState, req: RegisterRequest, source: &str) -> Resu
             &[&id, &req.interface, &key],
         )
         .await?;
-        recompute_overlaps(&tx, &req.interface).await?;
+        recompute_overlaps(&tx, &req.interface, None).await?;
         // New data supersedes a pending (not yet leased) max-wait finalize.
         tx.execute(
             "UPDATE jobs SET state = 'cancelled', error = 'superseded by new file', updated_at = now(),
@@ -306,15 +304,17 @@ async fn hash_file(path: &Path) -> Result<String> {
 
 /// Recompute overlap groups of the queued files of one interface. Files are visited in stream order;
 /// a file joins the current group when its first_ts is before the group's end (max known last_ts;
-/// an unknown last_ts is treated as first_ts, i.e. files are assumed contiguous until processed).
-pub async fn recompute_overlaps(tx: &Transaction<'_>, interface: &str) -> Result<()> {
+/// an unknown last_ts is treated as first_ts, i.e. files are assumed contiguous until processed) or
+/// equals the group's start. `reparse_job` selects the files of a re-parse instead of normal ingest.
+pub async fn recompute_overlaps(tx: &Transaction<'_>, interface: &str, reparse_job: Option<i64>) -> Result<()> {
     let rows = tx
         .query(
             "SELECT f.id, f.first_ts, f.last_ts, sf.overlap_group FROM stream_files sf
              JOIN files_ledger f ON f.id = sf.file_id
-             WHERE sf.interface_id = $1 AND f.status = 'queued' AND f.reparse_job_id IS NULL
+             WHERE sf.interface_id = $1 AND f.status = 'queued'
+               AND f.reparse_job_id IS NOT DISTINCT FROM $2
              ORDER BY sf.order_key",
-            &[&interface],
+            &[&interface, &reparse_job],
         )
         .await?;
     let files: Vec<(i64, Option<i64>, Option<i64>, Option<i64>)> =
@@ -332,17 +332,15 @@ pub async fn recompute_overlaps(tx: &Transaction<'_>, interface: &str) -> Result
 /// Pure overlap grouping over files already in stream order: (id, first_ts, last_ts) → (id, group).
 pub fn overlap_groups(files: &[(i64, Option<i64>, Option<i64>)]) -> Vec<(i64, i64)> {
     let mut out = vec![];
-    let mut group: Option<(i64, i64)> = None; // (group id, end)
+    let mut group: Option<(i64, i64, i64)> = None; // (group id, start, end)
     for &(id, first, last) in files {
         match (first, group) {
-            (Some(f), Some((g, end))) if f < end => {
-                let e = end.max(last.unwrap_or(f));
-                group = Some((g, e));
+            (Some(f), Some((g, start, end))) if f < end || f == start => {
+                group = Some((g, start, end.max(last.unwrap_or(f))));
                 out.push((id, g));
             }
             _ => {
-                let start = first.unwrap_or(i64::MAX);
-                group = first.map(|_| (id, last.unwrap_or(start).max(start)));
+                group = first.map(|f| (id, f, last.unwrap_or(f).max(f)));
                 out.push((id, id));
             }
         }
@@ -361,9 +359,10 @@ mod tests {
             (3, Some(20), Some(30)), // touches end: new group
             (4, Some(25), None),     // overlaps 3
             (5, Some(40), None),
-            (6, Some(40), None), // same start as 5 but unknown end: no overlap
-            (7, None, None),
+            (6, Some(40), None), // same start as 5: overlap
+            (7, Some(41), None), // unknown end of 5/6: assumed contiguous
+            (8, None, None),
         ];
-        assert_eq!(overlap_groups(&f), vec![(1, 1), (2, 1), (3, 3), (4, 3), (5, 5), (6, 6), (7, 7)]);
+        assert_eq!(overlap_groups(&f), vec![(1, 1), (2, 1), (3, 3), (4, 3), (5, 5), (6, 5), (7, 7), (8, 8)]);
     }
 }
