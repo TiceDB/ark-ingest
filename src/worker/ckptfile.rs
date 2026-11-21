@@ -18,7 +18,7 @@ use crate::shard::SesRec;
 
 const MAGIC: &[u8; 8] = b"ARKCKPT\x01";
 const PART_MAGIC: &[u8; 8] = b"ARKPART\x01";
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub enum CkKind {
