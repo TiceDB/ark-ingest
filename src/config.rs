@@ -225,7 +225,7 @@ const KNOWN_KEYS: &[&str] = &[
     "dropUser", "dropGroup", "spiDataMaxIndices", "passwordSecret", "httpRealm", "interface",
     "disablePython", "pythonMode", "pythonCallbackNameKeys",
     // ES output (src/esout.rs)
-    "elasticsearchAPIKey", "elasticsearchBasicAuth", "compressES", "esBulkQuery", "noLockPcap", "hostname",
+    "elasticsearchAPIKey", "elasticsearchBasicAuth", "compressES", "compressESLevel", "esBulkQuery", "noLockPcap", "hostname",
     "idMode", "idProvenance", "dstatsIntervals", "statsInterval", "esMaxInflightBulks", "esInflightBudgetMB",
     "esRetryForever", "esMaxAttempts", "deadLetterDir", "esRequestTimeout", "freeSpaceG",
     // pcap storage (src/writer.rs)

@@ -50,3 +50,17 @@ identical for 1/2/4 shards (`timeoutMode=exact`): mixed 280000 docs fd8fed26...,
   positions unless --dryrun (89,164 empty trailing mid-save segments). ark-ingest applies the rule in --dryrun too.
 - run-final.sh pitfall fixed before the final run: a helper's loop variable `t` clobbered the caller's thread count
   (bash dynamic scoping).
+
+## 2026-11-21 ES gzip level (`compressESLevel`, default 6 = upstream zlib `Z_DEFAULT_COMPRESSION`)
+Single runs, mixed.pcap ES mode, 1 thread, temporary ES 8.15 (1 GB heap) on the same 2-core box, 280,000 docs each,
+448 MB of uncompressed NDJSON. Client CPU = user time of ark-ingest (parse-only run: ~12.2 s).
+
+| level | bytes on the wire | vs upstream (53.1 MB) | client user CPU s | gzip CPU over level 1 |
+|---|---|---|---|---|
+| 1 (previous default) | 70.2 MB (15.7%) | +32% | 16.1 | - |
+| 3 | 55.0 MB (12.3%) | +4% | 18.5 | +2.4 s |
+| 6 (new default) | 51.9 MB (11.6%) | -2% | 21.1 | +5.0 s |
+
+Trade-off: level 6 matches upstream's wire size (slightly smaller) for ~5 CPU-s per 450 MB of documents
+(~11 ms per MB of raw NDJSON). Choose 1 when the client is CPU bound and the network is local; 3 gets most of the size
+gain at half the CPU. Wall times (52-71 s) were dominated by ES indexing and are not comparable between runs.

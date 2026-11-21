@@ -46,6 +46,8 @@ pub struct EsConfig {
     /// `submit` blocks while unresolved ops (queued + in flight) exceed this.
     pub in_flight_budget_bytes: usize,
     pub gzip: bool,
+    /// gzip level 0-9 (Arkime `compressESLevel`; upstream uses zlib's default 6).
+    pub gzip_level: u32,
     pub request_timeout: Duration,
     pub connect_timeout: Duration,
     pub retry_backoff_base: Duration,
@@ -73,6 +75,7 @@ impl EsConfig {
             max_in_flight_bulks: 4,
             in_flight_budget_bytes: 64 * 1024 * 1024,
             gzip: true,
+            gzip_level: 6,
             request_timeout: Duration::from_secs(120),
             connect_timeout: Duration::from_secs(10),
             retry_backoff_base: Duration::from_millis(250),
