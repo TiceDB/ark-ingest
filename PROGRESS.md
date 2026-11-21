@@ -130,7 +130,12 @@ ptp 8, rdp 8 (+ protocol 1208, tags 164, user 70 values spread over these).
   smtp-zip (upstream ES mode emits no email.sha256, so no sha256 lookup).
 - Robustness (`oracle/wise/robustness-test.sh`, http-* pcaps): WISE down + wiseMaxHold=3 -> 15/15 docs saved, all
   tagged `wise-failed`; 2 s delay + first 3 POSTs 503 -> 15/15 docs identical to a direct run, no `wise-failed`.
-- Not done: rules reload on file change; `filenameOps`; wise_retry backfill job (needs the control DB).
+- WISE backfill (PLAN §4.7/§8.2, docs/DEPLOY.md §8): worker records `wise-failed` docs + their lookups in
+  `wise_retry` (complete / `POST /v1/wise_retry`); `reenrich` job API in the coordinator (claim/results/finish,
+  attempts, status + metrics, delete-job cleanup); `ark-ingest reenrich` (+ `--sweep`, `--print-lookups`,
+  helm CronJob `reenrich.enabled`). `wtest.py --only wise`: WISE down -> 271/310 tagged; backfill -> 310/310
+  docs identical to a WISE-up run, tag gone, WISE fields registered.
+- Not done: rules reload on file change; `filenameOps`.
 
 ## Phase 5: memory model + multi-threading (done)
 - Compact sessions: 88 B resident slot + boxed body, fingerprint table, sparse interned fields, varint packet
