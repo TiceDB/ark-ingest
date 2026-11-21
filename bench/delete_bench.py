@@ -16,6 +16,11 @@ Then measures (wall time, ES container CPU from the cgroup, docs/store/segments 
   expunge_group        same on the group index
   grouped_drop         DELETE of one whole group index (a dedicated group)
 Everything is deleted by exact name at the end (also on error). Results: JSON lines to --out.
+Target ES = $ES (default http://localhost:9200). The numbers in docs/DELETION.md come from a dedicated
+container (the shared dev ES had no heap headroom for a multi-GB load):
+  sudo docker run -d --name delbench-es -p 127.0.0.1:9201:9200 -e discovery.type=single-node \
+    -e xpack.security.enabled=false -e "ES_JAVA_OPTS=-Xms2g -Xmx2g" --memory 3500m elasticsearch:8.15.0
+  ES=http://localhost:9201 delete_bench.py --es-container delbench-es --base base.json
 """
 import argparse
 import json
@@ -59,26 +64,43 @@ class Bench:
         self.templates = [f'{self.p}bench_sessions3_template', f'{self.p}bench_sessions3_ecs_template']
         self.cpu_stat, _ = container_paths(a.es_container)
         self.results = []
+        self.retries = 0
+
+    def heap_guard(self, limit=90):
+        """Pause while the (shared, small-heap) ES node is above `limit` % heap."""
+        for _ in range(120):
+            try:
+                n = es('GET', '/_nodes/stats/jvm?filter_path=nodes.*.jvm.mem.heap_used_percent')['nodes']
+                if max(v['jvm']['mem']['heap_used_percent'] for v in n.values()) < limit:
+                    return
+            except Exception:  # noqa: BLE001
+                pass
+            time.sleep(5)
 
     # -------------------------------------------------------------- setup / teardown
     def setup(self):
         for src, dst in zip(('arkime_sessions3_template', 'arkime_sessions3_ecs_template'), self.templates):
-            t = es('GET', f'/_template/{src}')[src]
+            with urllib.request.urlopen(f'{self.a.template_es}/_template/{src}', timeout=60) as r:
+                t = json.loads(r.read())[src]
             t['index_patterns'] = [f'{self.p}*sessions3-*']
             t.setdefault('settings', {}).setdefault('index', {}).setdefault('routing', {}) \
                 .setdefault('allocation', {})['total_shards_per_node'] = '-1'
             es('PUT', f'/_template/{dst}', t)
-        common = {'number_of_replicas': 0, 'refresh_interval': '-1', 'routing.allocation.total_shards_per_node': -1}
+        # refresh 30s (not -1): keeps indexing buffers small on a small-heap node
+        common = {'number_of_replicas': 0, 'refresh_interval': '30s', 'routing.allocation.total_shards_per_node': -1}
         es('PUT', f'/{self.shared}', {'settings': {'index': dict(common, number_of_shards=self.a.shards)}})
         for g in self.groups:
             es('PUT', f'/{g}', {'settings': {'index': dict(common, number_of_shards=1)}})
 
     def cleanup(self):
-        for i in [self.shared] + self.groups:
+        names = ','.join([self.shared] + self.groups)
+        for attempt in range(60):
             try:
-                es('DELETE', f'/{i}?ignore_unavailable=true')
+                es('DELETE', f'/{names}?ignore_unavailable=true')
+                break
             except Exception as e:  # noqa: BLE001
-                print('cleanup', i, e)
+                print('cleanup retry', e)
+                time.sleep(5)
         for t in self.templates:
             try:
                 es('DELETE', f'/_template/{t}')
@@ -103,17 +125,25 @@ class Bench:
                 b = q.get()
                 if b is None:
                     return
-                for attempt in range(20):
+                attempt = 0
+                while True:  # never drop a bulk: back off on 429 / circuit breaker
+                    self.heap_guard()
                     try:
                         r = es('POST', '/_bulk', b, ndjson=True)
                         if r.get('errors'):
                             bad = [it for it in r['items'] if it['index'].get('error')]
-                            if any(it['index'].get('status') == 429 for it in bad):
+                            retry = [it for it in bad if it['index'].get('status') == 429]
+                            if retry:  # resend only the rejected items
+                                lines = b.splitlines(keepends=True)
+                                b = ''.join(lines[2 * k] + lines[2 * k + 1] for k, it in enumerate(r['items'])
+                                            if it['index'].get('status') == 429)
                                 raise RuntimeError('429')
                             errors.append(bad[0]['index']['error'])
                         break
                     except Exception:  # noqa: BLE001
-                        time.sleep(2 + attempt)
+                        attempt += 1
+                        self.retries += 1
+                        time.sleep(min(30, 2 * attempt))
 
         th = [threading.Thread(target=sender, daemon=True) for _ in range(self.a.senders)]
         for t in th:
@@ -154,12 +184,10 @@ class Bench:
         el = time.time() - t0
         if errors:
             print('bulk errors (first):', errors[0])
-        for i in [self.shared] + self.groups:
-            es('PUT', f'/{i}/_settings', {'index': {'refresh_interval': '30s'}})
         es('POST', f'/{self.shared},{",".join(self.groups)}/_refresh')
         self.wait_merges()
         self.record('load', {'docs_per_layout': n, 'wall_s': round(el, 1), 'docs_per_s': round(2 * n / el),
-                             'bulk_errors': len(errors)})
+                             'bulk_errors': len(errors), 'bulk_retries': self.retries})
 
     def wait_merges(self):
         for _ in range(600):
@@ -180,7 +208,8 @@ class Bench:
                   {'query': {'term': {'node': node}}})['count']
 
     def timed(self, fn):
-        es('POST', '/_refresh')  # settle
+        self.heap_guard(88)
+        es('POST', f'/{self.p}*sessions3-*/_refresh')  # settle
         time.sleep(3)
         c0 = es_cpu_usec(self.cpu_stat)
         t0 = time.time()
@@ -241,8 +270,11 @@ class Bench:
         finally:
             if not a.keep:
                 self.cleanup()
-                left = es('GET', f'/_cat/indices/{self.p}*?h=index&format=json')
-                print('left over indices:', [x['index'] for x in left])
+                try:
+                    left = es('GET', f'/_cat/indices/{self.p}*?h=index&format=json')
+                    print('left over indices:', [x['index'] for x in left])
+                except Exception as e:  # noqa: BLE001
+                    print('left over check failed:', e)
 
 
 def main():
@@ -253,9 +285,12 @@ def main():
     ap.add_argument('--interfaces', type=int, default=50)
     ap.add_argument('--groups', type=int, default=10)
     ap.add_argument('--shards', type=int, default=10, help='primaries of the shared daily index')
-    ap.add_argument('--bulk', type=int, default=4000, help='docs per layout per bulk request')
-    ap.add_argument('--senders', type=int, default=2)
-    ap.add_argument('--es-container', default='arkime-elasticsearch')
+    ap.add_argument('--bulk', type=int, default=1000, help='docs per layout per bulk request')
+    ap.add_argument('--senders', type=int, default=1)
+    ap.add_argument('--es-container', default='arkime-elasticsearch',
+                    help='docker container of the ES the ES env var points to (CPU from its cgroup)')
+    ap.add_argument('--template-es', default='http://localhost:9200',
+                    help='ES holding arkime_sessions3_template / _ecs_template (db.pl init) to copy mappings from')
     ap.add_argument('--no-expunge', action='store_true')
     ap.add_argument('--keep', action='store_true', help='do not delete the indices at the end')
     ap.add_argument('--out', default='delete-results.jsonl')
