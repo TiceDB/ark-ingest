@@ -528,6 +528,10 @@ pub struct Session {
     pub pending_close: bool,
     /// Deferred push onto the tcp long-open queue.
     pub want_tcpq: bool,
+    /// Opaque per-session state owned by an extension (the Python host); dropped with the session.
+    pub ext: Option<Box<dyn std::any::Any + Send>>,
+    /// Pending `Session::replace_current_parser` request of the parser currently running.
+    pub parser_replace: Option<crate::parsers::ParserReplace>,
 }
 
 impl Session {
@@ -581,6 +585,8 @@ impl Session {
             v6: false,
             pending_close: false,
             want_tcpq: false,
+            ext: None,
+            parser_replace: None,
         }
     }
 

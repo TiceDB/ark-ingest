@@ -66,6 +66,16 @@ pub trait FieldObject: Send {
     fn key(&self) -> Vec<u8>;
     /// Append the JSON representation of this object.
     fn save(&self, out: &mut Vec<u8>);
+    /// Like `save` but with the session's (save-time) first packet second, for objects whose JSON
+    /// depends on the session (cert `remainingDays`). Defaults to `save`.
+    fn save_session(&self, out: &mut Vec<u8>, _first_packet_sec: i64) {
+        self.save(out)
+    }
+    /// Arkime's object hash function value. Objects are emitted in Arkime's 13-bucket hash order
+    /// (bucket `hash % 13` ascending, then hash descending, then insertion). Default 0 keeps insertion order.
+    fn hash32(&self) -> u32 {
+        0
+    }
 }
 
 #[derive(Clone, Debug)]
