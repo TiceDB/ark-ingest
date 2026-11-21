@@ -12,6 +12,9 @@
 #   CARGO_BUILD_JOBS=1     parallel rustc jobs for image builds
 #   WITH_VIEWER=0          also deploy the stock viewer (image VIEWER_IMAGE, loaded into kind)
 #   VIEWER_IMAGE=arkime-viewer:latest
+#   WITH_KEDA=0            install KEDA (chart kedacore/keda $KEDA_VERSION) and enable the ScaledObjects;
+#                          workers then start at 0 replicas and scale on the Postgres backlog
+#   KEDA_VERSION=2.21.1
 #   TEST_PCAP=             pcap copied to /data/incoming/kindtest/ and registered via the manifest API
 #   DOCKER="sudo docker"   docker command (kind uses $KIND_EXPERIMENTAL_PROVIDER/docker from PATH)
 set -euo pipefail
@@ -79,8 +82,20 @@ fi
 k apply -f "$HERE/postgres.yaml"
 k rollout status deploy/ark-pg --timeout=180s
 
+if [[ "${WITH_KEDA:-0}" == 1 ]]; then
+  log "KEDA ${KEDA_VERSION:-2.21.1}"
+  helm repo add kedacore https://kedacore.github.io/charts >/dev/null 2>&1 || true
+  helm repo update kedacore >/dev/null
+  helm --kube-context "$KCTX" upgrade --install keda kedacore/keda --version "${KEDA_VERSION:-2.21.1}" \
+    -n keda --create-namespace --wait --timeout 6m \
+    --set resources.operator.requests.cpu=20m --set resources.operator.requests.memory=64Mi \
+    --set resources.metricServer.requests.cpu=20m --set resources.metricServer.requests.memory=64Mi \
+    --set resources.webhooks.requests.cpu=10m --set resources.webhooks.requests.memory=32Mi
+fi
+
 log "helm install"
 helm_args=(-f "$HERE/values-kind.yaml" --set "elasticsearch.url=$ES_URL")
+[[ "${WITH_KEDA:-0}" == 1 ]] && helm_args+=(--set keda.enabled=true --set keda.pollingInterval=10 --set keda.cooldownPeriod=60)
 if [[ "$WITH_VIEWER" == 1 ]]; then
   repo="${VIEWER_IMAGE%%:*}"; tag="${VIEWER_IMAGE##*:}"
   helm_args+=(--set viewer.enabled=true --set viewer.image.registry= --set "viewer.image.repository=$repo"
