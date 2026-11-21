@@ -33,6 +33,9 @@ spec:
         ark-ingest/class: {{ $class }}
         {{- with $.Values.worker.podLabels }}{{ toYaml . | nindent 8 }}{{ end }}
       annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: {{ $.Values.worker.metricsPort | quote }}
+        prometheus.io/path: /metrics
         checksum/config: {{ include (print $.Template.BasePath "/configmap-ingest.yaml") $ | sha256sum }}
         {{- with $.Values.worker.podAnnotations }}{{ toYaml . | nindent 8 }}{{ end }}
     spec:
@@ -49,7 +52,7 @@ spec:
           image: {{ include "ark.image" (dict "ctx" $ "image" $.Values.images.ingest) }}
           imagePullPolicy: {{ $.Values.images.ingest.pullPolicy }}
           {{- if $.Values.worker.placeholder }}
-          # PLACEHOLDER: `ark-ingest worker` (lease loop) is not implemented yet; see worker.placeholder.
+          # PLACEHOLDER (worker.placeholder=true): idle pods for exercising the deployment without ingest.
           args:
             - sh
             - -c
@@ -94,6 +97,10 @@ spec:
               value: "1"
             - name: ARK_CHECKPOINT_DIR
               value: {{ $.Values.sharedFs.checkpointDir | quote }}
+            - name: ARK_METRICS_LISTEN
+              value: "0.0.0.0:{{ $.Values.worker.metricsPort }}"
+          ports:
+            - { name: metrics, containerPort: {{ $.Values.worker.metricsPort }} }
             {{- with $.Values.worker.extraEnv }}{{ toYaml . | nindent 12 }}{{ end }}
           resources: {{ toYaml $w.resources | nindent 12 }}
           securityContext: {{ toYaml $.Values.securityContext | nindent 12 }}

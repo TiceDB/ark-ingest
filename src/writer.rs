@@ -267,7 +267,12 @@ struct State {
     pub closed: Vec<ClosedFile>,
     error: Option<String>,
     stats: RewriteStats,
+    /// Caller-provided file numbers (lease worker: numbers recorded in the ledger before use).
+    num_alloc: Option<NumAlloc>,
 }
+
+/// `(input idx) -> Some(file number)` to use instead of a fresh `fn-<node>` sequence number.
+pub type NumAlloc = Box<dyn FnMut(u32) -> Option<u32> + Send>;
 
 /// The `PcapWriter` of ES / dry-run modes. Cheap to clone (shared state): one handle goes into the
 /// shard, the caller keeps one for `set_input` / `finish_input` / `finish`.
@@ -300,6 +305,7 @@ impl Storage {
             closed: Vec::new(),
             error: None,
             stats: RewriteStats::default(),
+            num_alloc: None,
         }))))
     }
 
@@ -310,6 +316,16 @@ impl Storage {
     /// Dry run only: write the rewritten files anyway (tests; default off without ES).
     pub fn set_write_files(&self, on: bool) {
         self.st().write_files = on;
+    }
+
+    /// Numbers for rewritten outputs: asked first with the input index (None = next sequence number).
+    pub fn set_num_allocator(&self, f: NumAlloc) {
+        self.st().num_alloc = Some(f);
+    }
+
+    /// Is input `idx` currently rewritten (from the start, or since an oversize record)?
+    pub fn input_rewritten(&self, idx: u32) -> bool {
+        self.st().inputs.get(idx as usize).is_some_and(|i| i.rewrite)
     }
 
     pub fn mode(&self) -> StorageMode {
@@ -387,7 +403,10 @@ impl Storage {
 }
 
 impl State {
-    fn next_num(&mut self) -> Result<u32, String> {
+    fn next_num(&mut self, idx: u32) -> Result<u32, String> {
+        if let Some(n) = self.num_alloc.as_mut().and_then(|f| f(idx)) {
+            return Ok(n);
+        }
         match &self.es {
             Some(es) => es.next_file_num(),
             None => {
@@ -406,7 +425,7 @@ impl State {
         if o.dir.is_empty() {
             return Err("pcapDir must be set to rewrite pcap files".into());
         }
-        let num = self.next_num()?;
+        let num = self.next_num(key.0)?;
         let first_sec = p.ts_sec.max(0) as u64;
         let name = arkime_file_name(&o.dir, &o.node, first_sec, num, o.extension());
         let out = if self.write_files {
