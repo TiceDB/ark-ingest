@@ -317,7 +317,8 @@ pub async fn recompute_overlaps(tx: &Transaction<'_>, interface: &str, reparse_j
             &[&interface, &reparse_job],
         )
         .await?;
-    let files: Vec<(i64, Option<i64>, Option<i64>, Option<i64>)> =
+    type Row4 = (i64, Option<i64>, Option<i64>, Option<i64>);
+    let files: Vec<Row4> =
         rows.iter().map(|r| (r.get(0), r.get(1), r.get(2), r.get(3))).collect();
     for (id, group) in overlap_groups(&files.iter().map(|f| (f.0, f.1, f.2)).collect::<Vec<_>>()) {
         let cur = files.iter().find(|f| f.0 == id).and_then(|f| f.3);

@@ -3,6 +3,12 @@
 //!
 //! Usage: compare_arkime <arkime-file> <zstd|gzip|none> [sessions.json] [fileNum]
 //! sessions.json: an ES `_search` response with `_source.packetPos` (gap0).
+//!
+//! Reference files were produced with (ES prefix pcapw, cwd arkime/tests):
+//!   capture -c cfg.ini -n pcapwnode -r pcap/arkime_synthetic.pcap --copy
+//! with pcapWriteMethod=simple, simpleCompression=zstd|gzip|none,
+//! packetThreads=1. Result (2026-11-21): all three files byte-identical,
+//! all 1761 session packetPos values match, gap0 re-encoding identical.
 
 use arkime_pcap::*;
 use std::io::Read;
