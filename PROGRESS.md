@@ -16,11 +16,15 @@
 - Telecom group: `sip`, `stun`, `diameter`, `m3ua` (+ `tcap` sccp/tcap sub-parser, `camel`), `radius`, `pana`, `snmp`,
   `isakmp`, `ntp`, `ptp`, `nfs`, `rpc`, `tftp` (all their field groups 100% on the corpus).
 - TLS group: `tls` (JA3/JA3S/JA4/JA4_r, SNI, record merging), `certs` (cert object), `dtls`, `quic` (gQUIC CHLO, fbzero,
-  IETF Initial decryption), `ssh` (HASSH), `openvpn`. Remaining tls/cert/ssh diffs come from sessions where an unported
-  parser hands TLS to the classifier (http CONNECT, socks, smtp STARTTLS, adb) or a single cert (opcua).
+  IETF Initial decryption), `ssh` (HASSH), `openvpn`; named functions tls_process_client_hello/server_hello/
+  server_certificate/single_certificate. Only remaining tls/cert diff: smtp-starttls (needs the smtp parser).
 - Windows group: `smb`, `dcerpc` (+ "dcerpc" sub-parser registry of interface UUIDs), `krb5`, `ldap`, `rdp` (+ rdpudp),
   `tds`, `mysql`, `postgresql`, `oracle`; shared helpers `parsers/util/asn1.rs` (BER + `Bsb` cursor + parse_time)
   and `parsers/util/ntlm.rs` (NTLMSSP decode, base64 variant, UCS-2/UTF-16LE conversion).
+- ICS group: `modbus`, `bacnet`, `enip` (+ `cip` protocol), `dnp3`, `s7comm` (+ `s7comm-plus`), `synchrophasor`,
+  `c1222`, `opcua`, `mqtt`, `adb`; shared helper `parsers/util/bsb.rs` (BSB reader with C error semantics);
+  named-function registry `ParserInit::add_named_func` / `parsers::call_named_func` (opcua -> "tls_process_single_certificate").
+  ARP/ES-IS/IS-IS/OSPF/IGMP/PIM/LLDP/XID/ESP/AH were already complete in the core (no separate parser files).
 - CLI `--tests` output, multiple `-r` files as one stream; `scripts/parity.sh`.
 - Tests: reader, JSON escaping, session ids, decode, gmtime; fuzz-style garbled/truncated corpus test; multi-file stream test.
 
@@ -43,11 +47,15 @@
 - All remaining protocol/tags/user differences come from unported parsers.
 
 ## Unported parser groups (golden field values affected)
-http 3027, tls 806, email/smtp 532, dcerpc 198, dns 178, ntlm 158, stun 151, sip 148, mqtt 138, snmp 130, adb 116,
+tls 806, email/smtp 532, dcerpc 198, dns 178, ntlm 158, stun 151, sip 148, mqtt 138, snmp 130, adb 116,
 smb 114, isakmp 104, bacnet 82, nbns 80, diameter 78, cert 76, radius 70, synchrophasor 70, modbus 66, enip 62,
 ntp 54, ssh 54, socks 52, s7comm 52, camel 40, sccp 40, c1222 36, krb5 34, dnp3 32, ldap 30, quic 28, ssdp 28,
 m3ua 28, websocket 25, irc 20, postgresql 20, ftp 20, tcap 20, opcua 16, tftp 12, pana 12, oracle 12, mysql 11,
 ptp 8, rdp 8 (+ protocol 1208, tags 164, user 70 values spread over these).
+
+## Ported groups
+- http (http, http2, websocket, socks): all http/websocket/socks values match except `http.host` values the
+  tls parser adds from SNI (tls is unported). Shared helpers: util/http_parser.rs, util/hpack.rs, util/magic.rs, util/glib.rs.
 
 ## Next
 - Port protocol parsers against `src/parsers` (see ARCHITECTURE.md), starting with http, tls/certs, dns, smtp.

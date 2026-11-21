@@ -324,6 +324,8 @@ pub struct Session {
     pub pq_ops: Vec<(usize, Option<u64>)>,
     /// Session is (possibly) present in a priority queue.
     pub in_pq: bool,
+    /// Pending `Session::replace_current_parser` request of the parser currently running.
+    pub parser_replace: Option<crate::parsers::ParserReplace>,
 }
 
 impl Session {
@@ -387,6 +389,7 @@ impl Session {
             want_tcpq: false,
             pq_ops: Vec::new(),
             in_pq: false,
+            parser_replace: None,
         }
     }
 
