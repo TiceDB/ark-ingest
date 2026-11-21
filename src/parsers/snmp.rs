@@ -2,8 +2,8 @@
 
 use std::sync::OnceLock;
 
-use super::util::asn1::{decode_oid, get_tlv};
-use super::util::bsb::{hex_lower, Bsb};
+use super::util::asn1::{decode_oid, get_tlv, Bsb};
+use super::util::bsb::hex_lower;
 use super::{Parser, ParserInit, ParserRc};
 use crate::field::{self, flags, FieldId, FieldType};
 use crate::session::Session;

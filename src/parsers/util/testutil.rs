@@ -1,4 +1,5 @@
-//! Test helpers for parser unit tests: initialised globals, bare sessions, corpus pcap runs and a fuzz loop.
+//! Test helpers for parser unit tests: an initialised global registry, bare sessions,
+//! running corpus pcaps, and a fuzz loop.
 
 use crate::config::Config;
 use crate::engine::{Engine, VecSink};
@@ -16,20 +17,15 @@ pub fn init() {
     crate::engine::init_globals(&cfg()).unwrap();
 }
 
-/// A fresh session with the given L4 protocol (6/17/132) and ports (globals initialised).
-pub fn session_with(ip_protocol: u8, port1: u16, port2: u16) -> Session {
+/// A fresh TCP session (globals initialised).
+pub fn session() -> Session {
     init();
     let mut id = [0u8; 40];
     id[0] = 16;
-    let mp = match ip_protocol {
-        6 => MProto::Tcp,
-        132 => MProto::Sctp,
-        _ => MProto::Udp,
-    };
-    let mut s = Session::new(SessionId(id), mp, 10000, 0);
-    s.port1 = port1;
-    s.port2 = port2;
-    s.ip_protocol = ip_protocol;
+    let mut s = Session::new(SessionId(id), MProto::Tcp, 10000, 0);
+    s.port1 = 40000;
+    s.port2 = 445;
+    s.ip_protocol = 6;
     s
 }
 
@@ -47,13 +43,64 @@ pub fn run_pcap(name: &str) -> Option<Vec<String>> {
     Some(sink.0.into_iter().map(|d| String::from_utf8_lossy(&d.body).into_owned()).collect())
 }
 
-/// Assert that some document of `pcap` contains every needle (skipped when the corpus is absent).
+/// Assert that some document of `pcap` contains every needle.
 pub fn assert_pcap(pcap: &str, needles: &[&str]) {
     let Some(docs) = run_pcap(pcap) else { return };
     let all = docs.join("\n");
     for n in needles {
         assert!(all.contains(n), "{pcap}: missing {n}");
     }
+}
+
+/// Feed truncated prefixes of `seed` and pseudo-random buffers (also seed-prefixed mutations) to `f`.
+pub fn fuzz_seed(seed: &[u8], mut f: impl FnMut(&mut Session, &[u8])) {
+    let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut rnd = move || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    for n in 0..=seed.len() {
+        f(&mut session(), &seed[..n]);
+    }
+    for i in 0..400 {
+        let len = (rnd() % 300) as usize;
+        let mut d: Vec<u8> = (0..len).map(|_| rnd() as u8).collect();
+        if i % 2 == 0 && !seed.is_empty() {
+            d = seed.to_vec();
+            for _ in 0..1 + rnd() % 8 {
+                let j = (rnd() as usize) % d.len();
+                d[j] = rnd() as u8;
+            }
+        }
+        let mut s = session();
+        f(&mut s, &d);
+        f(&mut s, &d);
+    }
+}
+
+pub fn fuzz(f: impl FnMut(&mut Session, &[u8])) {
+    fuzz_seed(&[], f)
+}
+
+// ---- telecom helpers ----
+
+/// A fresh session with the given L4 protocol (6/17/132) and ports (globals initialised).
+pub fn session_with(ip_protocol: u8, port1: u16, port2: u16) -> Session {
+    init();
+    let mut id = [0u8; 40];
+    id[0] = 16;
+    let mp = match ip_protocol {
+        6 => MProto::Tcp,
+        132 => MProto::Sctp,
+        _ => MProto::Udp,
+    };
+    let mut s = Session::new(SessionId(id), mp, 10000, 0);
+    s.port1 = port1;
+    s.port2 = port2;
+    s.ip_protocol = ip_protocol;
+    s
 }
 
 /// Feed every prefix of `seed`, mutated copies of it and pseudo-random buffers through classifier `f`
