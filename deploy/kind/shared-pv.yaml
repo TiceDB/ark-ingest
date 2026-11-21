@@ -1,0 +1,13 @@
+# hostPath PV standing in for an RWX filesystem (single-node cluster only).
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: ark-shared-pv
+spec:
+  capacity: { storage: 50Gi }
+  accessModes: [ReadWriteMany]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ark-shared
+  hostPath:
+    path: /data
+    type: Directory
