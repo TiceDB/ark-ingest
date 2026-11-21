@@ -10,7 +10,7 @@ use common::*;
 use serde_json::{Value, json};
 use std::time::Duration;
 
-const ES: &str = "http://localhost:9200";
+const ES: common::EsUrl = common::EsUrl;
 const SESS: &[&str] = &[
     "coordtestg_g001_sessions3-251120",
     "coordtestg_g001_sessions3-251121",
