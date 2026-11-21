@@ -67,7 +67,7 @@ python3 "$REPO/scripts/grouped-indices.py" --es "$ES_URL" --prefix "$PREFIX" lis
 python3 "$REPO/scripts/grouped-indices.py" --es "$ES_URL" --prefix "$PREFIX" retention --days 30 --dry-run | head -3
 
 # --- stock viewer + checks ----------------------------------------------------------------------
-export E2E_VIEWER_EXTRA="$EXTRA"
+export E2E_VIEWER_DEFAULTS="$EXTRA"
 "$E2E_DIR/start-viewer.sh" "$PREFIX" "$VPORT"
 python3 "$E2E_DIR/check.py" --viewer "http://127.0.0.1:$VPORT" --es "$ES_URL" --prefix "$PREFIX" \
   --node if-ifa,if-ifb --tag-wait 90 --sessions-index "${PREFIX}_g*_sessions3-*" --out "$RD/grouped-before.json"

@@ -48,22 +48,25 @@ fn expected_record(p: &(u32, u32, Vec<u8>, u32)) -> Vec<u8> {
     r
 }
 
-fn modes() -> Vec<(&'static str, Compression, bool)> {
+fn modes() -> Vec<(&'static str, Compression, Option<DekEncoding>)> {
+    let gcm = Some(DekEncoding::Aes256Gcm);
     vec![
-        ("none", Compression::None, false),
-        ("zstd", Compression::ZSTD, false),
-        ("gzip", Compression::GZIP, false),
-        ("aes-none", Compression::None, true),
-        ("aes-zstd", Compression::ZSTD, true),
-        ("aes-gzip", Compression::GZIP, true),
+        ("none", Compression::None, None),
+        ("zstd", Compression::ZSTD, None),
+        ("gzip", Compression::GZIP, None),
+        ("aes-none", Compression::None, gcm),
+        ("aes-zstd", Compression::ZSTD, gcm),
+        ("aes-gzip", Compression::GZIP, gcm),
+        // Arkime's default simpleDEKEncoding
+        ("aes-zstd-cbcdek", Compression::ZSTD, Some(DekEncoding::Aes192Cbc)),
     ]
 }
 
-fn write_file(c: Compression, enc: bool, pkts: &[(u32, u32, Vec<u8>, u32)]) -> (Vec<u8>, FileMeta, FileStats, Vec<PacketWrite>) {
+fn write_file(c: Compression, enc: Option<DekEncoding>, pkts: &[(u32, u32, Vec<u8>, u32)]) -> (Vec<u8>, FileMeta, FileStats, Vec<PacketWrite>) {
     let mut o = WriterOptions::new(1, 65535);
     o.compression = c;
-    if enc {
-        o.encryption = Some(Encryption { kek: Kek { id: KEK_ID.into(), passphrase: KEK.into() }, material: None });
+    if let Some(dek_encoding) = enc {
+        o.encryption = Some(Encryption { kek: Kek { id: KEK_ID.into(), passphrase: KEK.into() }, dek_encoding, material: None });
     }
     let mut w = PcapWriter::new(Vec::new(), o).unwrap();
     let writes: Vec<_> = pkts.iter().map(|p| w.write_packet(p.0, p.1, &p.2, p.3).unwrap()).collect();
@@ -87,8 +90,9 @@ fn parse_pcap(b: &[u8]) -> Vec<Vec<u8>> {
 fn roundtrip_all_modes() {
     let pkts = corpus(600, 0x1234_5678_9abc_def1);
     let expected: Vec<_> = pkts.iter().map(expected_record).collect();
-    for (name, c, enc) in modes() {
-        let (buf, meta, stats, writes) = write_file(c, enc, &pkts);
+    for (name, c, dek) in modes() {
+        let enc = dek.is_some();
+        let (buf, meta, stats, writes) = write_file(c, dek, &pkts);
         assert_eq!(stats.filesize, buf.len() as u64, "{name}");
         assert_eq!(stats.packets, pkts.len() as u32);
         assert_eq!(stats.packets_size, 24 + expected.iter().map(|e| e.len() as u64).sum::<u64>());
@@ -148,7 +152,7 @@ fn decrypt(meta: &FileMeta, data: &[u8]) -> Vec<u8> {
 #[test]
 fn files_doc_fields() {
     let pkts = corpus(5, 7);
-    let (_, meta, stats, _) = write_file(Compression::ZSTD, true, &pkts);
+    let (_, meta, stats, _) = write_file(Compression::ZSTD, Some(DekEncoding::Aes256Gcm), &pkts);
     let p = FileDocParams {
         num: 42,
         name: "/data/n1-231114-00000042.arkime",
@@ -183,6 +187,13 @@ fn files_doc_fields() {
             "finishTimestamp": 5, "lastTimestamp": pkts[4].0 as u64 * 1000, "sessionsStarted": 3, "sessionsPresent": 4}})
     );
     assert_eq!(files_doc_id("n1", 42), "n1-42");
+
+    // aes-192-cbc DEK (Arkime default): only `dek`, no dekEncoding/salt/iv/tag.
+    let (_, meta, _, _) = write_file(Compression::ZSTD, Some(DekEncoding::Aes192Cbc), &pkts);
+    let d = files_doc(&p, &meta);
+    let o = d.as_object().unwrap();
+    assert!(!o.contains_key("dekEncoding") && !o.contains_key("dekSalt") && !o.contains_key("dekTag"));
+    assert_eq!(d["dek"].as_str().unwrap().len(), 96);
 }
 
 // ---------------------------------------------------------------------------
@@ -211,10 +222,11 @@ fn viewer_compat() {
     let mut files = Vec::new();
     let mut session = PacketPosEncoder::new(PacketPosMode::Gap0);
     let mut session_expect: Vec<(u32, u64, String)> = Vec::new();
-    for (i, (name, c, enc)) in modes().into_iter().enumerate() {
+    for (i, (name, c, dek)) in modes().into_iter().enumerate() {
+        let enc = dek.is_some();
         let num = 100 + i as u32;
         let pkts = corpus(400, 0xfeed + i as u64);
-        let (buf, meta, _, writes) = write_file(c, enc, &pkts);
+        let (buf, meta, _, writes) = write_file(c, dek, &pkts);
         let path = dir.join(format!("{name}{}", meta.extension()));
         std::fs::write(&path, &buf).unwrap();
         let mut doc = files_doc(

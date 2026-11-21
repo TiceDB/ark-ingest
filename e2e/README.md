@@ -21,6 +21,7 @@ Node is `e2e` (`E2E_NODE`), viewer user `admin`/`admin` (digest auth), node 22 i
 | `run-e2e.sh <prefix> <port> <report> <ingest-script> <pcap...>` | setup -> ingest -> start viewer -> check -> stop viewer |
 | `cleanup-prefix.sh <prefix>` | stop viewer, delete `<prefix>_*` indices + templates by exact name |
 | `baselines/upstream-sample10.json` | report of the upstream run below |
+| `make-rewrite-inputs.sh`, `mkpcapng.py`, `baselines/upstream-rewrite12.json` | rewrite-mode e2e (below) |
 
 ## What check.py checks
 Ground truth = all `<prefix>_sessions3-*` docs read directly from ES. Global (once):
@@ -76,6 +77,27 @@ python3 compare-reports.py run/upstream.json run/ark.json     # add --strict for
 `{pcapdir}`, `{pcaps}`, `{rpcaps}` (`-r <abs>` each), `{statsjson}`. `COMPARE_INI` overrides the base config. ark-ingest must write the same ES docs (sessions3-*, files with `name` of a pcap
 the viewer can open — original in place or a rewritten file under `{pcapdir}` — stats, dstats, sequence,
 fields) using that node name.
+
+## Rewrite mode (2026-11-21)
+`make-rewrite-inputs.sh <dir>` builds `adb-nflog.pcapng` (adb.pcap LINKTYPE 228 + nflog.pcap 239, two IDBs, via
+`mkpcapng.py`) and `http-no-length.pcap.zst`. Baseline `baselines/upstream-rewrite12.json` = upstream capture in place
+on the 10 pcaps + adb.pcap, nflog.pcap, http-no-length.pcap (22 sessions). `E2E_VIEWER_EXTRA=<file>` appends e.g. a
+`[keks]` section to the viewer config; `COMPARE_INI` gives ark-ingest the same section.
+```bash
+IN=$(./make-rewrite-inputs.sh run/rwinputs | tail -1); B=$PWD/../target/release/ark-ingest
+ARK_INGEST_CMD="$B -c {config} -n {node} -o pcapWriteMethod=rewrite --stats-json {statsjson} {rpcaps}" \
+  ./run-e2e.sh rwa 8942 run/rw-ark12.json ./ingest-ark.sh $PCAPS $IN
+python3 compare-reports.py baselines/upstream-rewrite12.json run/rw-ark12.json
+# encrypted: viewer and ingest both get [keks] rwkek1=...
+printf '\n[keks]\nrwkek1=e2e kek passphrase one\n' > run/rw-keks.ini; cat ../oracle/compare.ini run/rw-keks.ini > run/rw-enc.ini
+COMPARE_INI=run/rw-enc.ini E2E_VIEWER_EXTRA=run/rw-keks.ini ARK_INGEST_CMD="$B -c {config} -n {node} \
+  -o pcapWriteMethod=rewrite -o simpleEncoding=aes-256-ctr -o simpleKEKId=rwkek1 --stats-json {statsjson} {rpcaps}" \
+  ./run-e2e.sh rwc 8944 run/rw-enc.json ./ingest-ark.sh $PCAPS $IN
+```
+Results: 0 hard differences for forced rewrite on the 10 pcaps (vs `upstream-sample10.json`, 19 sessions) and, on
+the 12 inputs (22 sessions, 13 rewritten files), for rewrite/zstd, aes-256-ctr + aes-192-cbc DEK (Arkime default),
+aes-256-ctr + aes-256-gcm DEK with gzip, and default `auto` (3 rewritten files, rest in place). Soft differences:
+only the files list and spiview `fileand` (file names).
 
 ## Result on upstream capture (2026-11-21)
 10 pcaps -> 19 sessions (tcp, udp, icmp, icmpv6, sctp; http, dns, tls, http2, smtp, gre/erspan/vxlan, ipv6).
