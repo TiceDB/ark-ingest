@@ -16,6 +16,16 @@
 - CLI `--tests` output, multiple `-r` files as one stream; `scripts/parity.sh`.
 - Tests: reader, JSON escaping, session ids, decode, gmtime; fuzz-style garbled/truncated corpus test; multi-file stream test.
 
+## ES output (done)
+- `ark-ingest -c X -n N -r F...` writes to ES like capture: template version check (>= 83), fields load +
+  registration, `fn-<node>` sequence (seeded at 100), in-place files docs (refresh before sessions, reliable
+  close update), session bulk through `crates/es-sink` (`create`, 409 = dup), stats every 2 s + dstats.
+- `--dryrun` builds identical docs and discards them; `--stats-json <path>` + final accounting line
+  (`packets_read = packets_in_sessions + Σ discards`, docs ok/dup/dead-lettered; exit 4 on dead letters).
+- e2e (stock viewer, 10 pcaps/19 sessions): upstream vs ark-ingest 0 hard differences, also with gap0;
+  remaining soft diffs are protocol values of unported parsers. Re-ingest of the same pcaps: 19/19 dup,
+  doc count unchanged. bench scan.pcap ES mode: exactly 500000 docs.
+
 ## Parity (198 corpus pcaps, 905 golden sessions)
 - Overall: 904/905 sessions matched, 0 extra; field values 45605/54135 = 84.24%; 32/198 files identical.
 - Core-only (`--ignore $(cat scripts/core-ignore.txt)`, i.e. unported parser groups + protocol/tags/user):
@@ -34,4 +44,4 @@ ptp 8, rdp 8 (+ protocol 1208, tags 164, user 70 values spread over these).
 ## Next
 - Port protocol parsers against `src/parsers` (see ARCHITECTURE.md), starting with http, tls/certs, dns, smtp.
 - Shared parser helpers: ASN.1 BER, NTLM decode, basic magic sniffing.
-- Multi-shard threading, ES sink, ledger/checkpoints (later phases of PLAN.md).
+- Multi-shard threading, ledger/checkpoints, rewrite mode for pcapng/compressed inputs (later phases of PLAN.md).
