@@ -440,10 +440,34 @@ impl Shard {
             _ => {}
         }
         s.parsers_save(true);
+        if let Some(h) = crate::parsers::session_hooks() {
+            (h.pre_save)(&mut s, true);
+            match (h.hold)(*s) {
+                Some(x) => s = Box::new(x),
+                None => return,
+            }
+        }
+        self.finish_save(*s);
+    }
+
+    /// Second half of `arkime_session_save` (also `arkime_session_decr_outstanding` reaching zero).
+    fn finish_save(&mut self, mut s: Session) {
         if let Some(d) = db::save_session(&self.cfg, &mut self.doc_ctx, &mut s, true) {
             self.docs.push(d);
         }
         s.parsers_free();
+        if let Some(h) = crate::parsers::session_hooks() {
+            (h.free)(&mut s);
+        }
+    }
+
+    /// Save sessions that were held by outstanding references and have been released.
+    fn save_released(&mut self, all: bool) {
+        if let Some(h) = crate::parsers::session_hooks() {
+            for s in (h.released)(all) {
+                self.finish_save(s);
+            }
+        }
     }
 
     /// `arkime_session_mid_save`
@@ -452,6 +476,9 @@ impl Shard {
         {
             let Body::Ram(s) = &mut self.slab.get_mut(i).body else { panic!("mid-save of a free slot") };
             s.parsers_save(false);
+            if let Some(h) = crate::parsers::session_hooks() {
+                (h.pre_save)(s, false);
+            }
             if s.root_id == RootId::None {
                 s.root_id = RootId::Pending;
             }
@@ -496,6 +523,7 @@ impl Shard {
 
     /// `arkime_session_process_commands` (timeouts driven by packet time).
     pub fn process_commands(&mut self) {
+        self.save_released(false);
         let lps = self.last_packet_secs;
         for _ in 0..10 {
             let h = self.closing.head;
@@ -548,6 +576,7 @@ impl Shard {
                 emit(&mut self.docs);
             }
         }
+        self.save_released(true);
         emit(&mut self.docs);
     }
 

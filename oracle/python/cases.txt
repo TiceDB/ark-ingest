@@ -1,0 +1,11 @@
+# name | plugins (;-separated) | pcaps (comma separated, relative to arkime/tests/pcap) | extra -o options
+pythontest | pythontest.py | aerospike.pcap |
+pythonpacketcb | pythonpacketcb.py | python-packet-cb.pcap |
+pythongilrepro | pythongilrepro.py | http-301-get.pcap |
+pyline | pylineproto.py | http-301-get.pcap,http-content-gzip.pcap,smtp-data-250.pcap,pop3-tag.pcap,ftp.pcap |
+pyline-namekeys | pylineproto-loop.py | http-301-get.pcap,smtp-data-250.pcap | pythonCallbackNameKeys=true
+pyudp | pyudpstate.py | dns-udp.pcap,nbns.pcap,SNMPv2c_get_requests.pcap,wireshark-dhcpv6.pcap |
+pypresave | pypresave.py | http-301-get.pcap,dns-udp.pcap,icmp-frame-relay.pcap,sctp-www.pcap,v6-http.pcap |
+pyrobust | pyrobust.py | http-301-get.pcap,http-content-gzip.pcap |
+all-namekeys | pythontest.py;pylineproto.py;pyudpstate.py;pypresave.py;pyrobust.py | http-301-get.pcap,dns-udp.pcap,aerospike.pcap | pythonCallbackNameKeys=true
+all | pythontest.py;pylineproto.py;pyudpstate.py;pypresave.py;pyrobust.py | http-301-get.pcap,dns-udp.pcap,aerospike.pcap,v6-http.pcap |

@@ -38,3 +38,61 @@ or where Arkime behaviour looks like a bug that we currently *match*.
   the UDP/TCP classifiers register a parser without checking `has_parser` (duplicate parsers, harmless because fields are GHASH).
 * ldap.c: after an ExtendedResponse (op 24) the remaining buffer is handed to the other parsers *and* still parsed as LDAP.
 * `arkime_field_define` extras (`category`, `aliases`) are viewer-only and not stored by the Rust registry.
+* pana.c: the AVP padded length is a uint16 (`(avpLen + 3) & ~3`), so AVP lengths 65533..65535 skip 0 bytes and the
+  AVP body is re-read as headers (matched).
+* radius.c: the classifier registers the parser on every classify call (deduped in C by func/uw); ark-ingest checks `has_parser`.
+* isakmp.c: CERT payloads go to the named function `tls_process_single_certificate` (registered by the tls group via
+  `ParserInit::add_named_func`); without it IKE certificates produce no cert fields.
+* camel.c: the TBCD digit buffer is 32 bytes incl. NUL; 32+ digit numbers overflow and are dropped (matched).
+* tls.c: a ClientHello whose cipher list is cut short records cipher `0` (the failed `BSB_IMPORT_u16` leaves `c = 0`) in JA3/JA4.
+* tls.c/dtls.c: an SNI extension shorter than its headers passes the length checks with `sni == 0 == remaining`, so an empty
+  `http.host` value is added and JA4 gets `d`; QUIC/OpenVPN SNI also lands in `http.host` (the TLS host field), not `quic.host`.
+* tls.c: JA3S/JA3 are only emitted when no export buffer overflowed (13000 bytes); JA4_r is dropped when longer than 4095 bytes.
+* certs.c: `remainingDays` mixes int64/uint64 (unsigned division); certs are deduped on serial + issuer/subject only (alt names
+  are ignored), and emitted in Arkime's 13-bucket object-hash order (`FieldObject::hash32`).
+* certs.c `publicAlgorithm`/`curve` use OpenSSL `OBJ_txt2nid`+`OBJ_nid2sn`; ark-ingest has a table generated from OpenSSL 3.5
+  `obj_mac.h` (SN, else LN) — an OID unknown to that table is `unknown` exactly like an OID unknown to OpenSSL.
+* quic.c: `quic_2445_udp_parser` loops over frames but returns on the first one (ported as a single check).
+
+## Not ported (no open-source provider)
+* Named functions `tls_process_certificate_wInfo` (ja4plus: ja4x/ja4s), `ssh_counting200`, `dtls_process_server_hello` and the
+  internal `cert.alt` rules field (`arkime_field_by_exp_add_internal`, needs the rules engine).
+* adb.c: on port 5037, a client-server frame whose 4-byte length is not hex clears `isClientServer` but keeps the
+  buffered bytes, which are then parsed as transport messages (usually dropped by the magic check).
+* bacnet.c: object-name extraction scans byte-by-byte for anything that looks like a CharacterString tag, so a
+  property value byte 0x38-0x3f/0x70-0x77 can produce a bogus `bacnet.objectName`.
+* synchrophasor.c: the UDP parser unregisters on the first datagram that is shorter than 16 bytes or lacks the 0xAA sync.
+* opcua.c: SenderCertificate parsing needs the certs parser to register "tls_process_single_certificate" via
+  `add_named_func` (until then `cert` fields from OPN messages are missing).
+* http.c: `magicMode` both/libmagic/libmagicnotext fall back to the built-in basic table (libmagic is not linked); `none` disables.
+* http.c: header names are truncated to 39 bytes (`char header[40]`) before lookup/tagging; a header line without a colon is
+  appended to the next header's name (http_parser only calls on_header_field again).
+* http.c: `g_base64_decode_inplace` does not NUL terminate, so a Basic credential without ':' keeps trailing base64 text.
+* http.c: Digest auth skips only 5 bytes of "digest" (`str += 5`); harmless because it then searches for "username".
+* http.c: the final-save EOF flush runs both http_parsers with `http->which` left at the last direction parsed, so an
+  EOF-terminated body's md5 may be attributed to the wrong side.
+* http.c: X-Forwarded-For parts are passed to `inet_aton` unstripped, so "a, b" drops `b` (leading space).
+* http2.c: HPACK is a Rust reimplementation of nghttp2's inflater (same error/stickiness semantics, header-by-header processing).
+
+## Python host (`src/python`, API 608)
+Parity: `oracle/python/run.sh compare` (upstream capture with `disablePython=false` on Arkime's own
+`tests/plugins/python*.py` + our parsers in `oracle/python/plugins`) — 28/28 files identical.
+
+| Area | Arkime | ark-ingest |
+|---|---|---|
+| Interpreters | one sub-interpreter per packet thread and per reader thread, every script run in each | `pythonMode=single`: one interpreter, scripts run once (module globals shared by packet and session callbacks) |
+| Callback registry key | `"<name>:<__name__>"`: a second registration with the same key (e.g. a loop registering one function on several patterns, or two scripts both naming their hook `pre_save`) is silently dropped and the first registration calls the newest function | keyed by registration (every call registers); `pythonCallbackNameKeys=true` restores Arkime's behaviour (covered by the `*-namekeys` parity cases) |
+| Handles | raw pointers as ints; any int is dereferenced | opaque ids validated on every call: sessions while one of their callbacks runs or while held by `incref`, parser-buf/packet/batch handles during their callback; anything else raises `ValueError("Invalid Arkime handle")` |
+| memoryviews | point into packet memory; a kept view reads freed memory later | view of a private copy, `release()`d after the callback (a kept view raises `ValueError`) |
+| `run_ethernet_cb`/`run_ip_cb` data | any buffer | must be (a slice of) the memoryview of the running packet callback, else `ValueError` |
+| Unknown field expression (`field_get`, `add_*`, `get`) | process exits (`expr ... wasn't defined`) | -1 / False / None with a one-time warning |
+| `arkime_session.get(s, int)` | TypeError (field must be str) | accepted (stub documents `int | str`) |
+| Callback exceptions | `PyErr_Print` to stderr (corrupts `--tests` output) | logged to stdout with script name and traceback, rate limited (first 10 per script+callback kind, then powers of 2), counted in the final `python:` stats line |
+| Registration after start up (classifiers, save hooks, packet callbacks) | allowed from packet threads (racy) | ignored with a warning |
+| `incref` without `decref` (e.g. hook raised in between) | session never saved, capture never exits | held sessions are saved at end of input with a warning |
+| `decref` without `incref` | uint16 wraps, session never saved | ignored with a warning |
+| Parser return < -1 | added to the uint8 `consumed` counter | treated as 0 |
+| Packet callback returning an out-of-range PacketRC | out-of-bounds stats write | treated as CORRUPT with a warning; `DONT_PROCESS_OR_FREE` == `DONT_PROCESS` |
+| Getter fields of other parsers (`dns.host`, `cert.alt`, ...) | supported | not yet (core getters `ip.*`, `port.*`, `tcpflags.*`, `tcp.synSet`, `packets.*`, `databytes.*`, `communityId`, `dst.ip:port` are) |
+| `arkime_packet.get` `readerPos`, `writerFileNum`, `writerFilePos`, `copied` | reader index / writer state | 0 |
+| `.py` in `parsersDir` | loaded interleaved with `.so` files | loaded after the Rust parsers (sorted), plugins after `[custom-fields]` like Arkime |
