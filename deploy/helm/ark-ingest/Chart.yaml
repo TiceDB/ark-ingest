@@ -1,0 +1,11 @@
+apiVersion: v2
+name: ark-ingest
+description: >-
+  ark-ingest - Arkime-compatible offline PCAP ingest at scale: coordinator (ledger, stream leases),
+  worker classes with KEDA autoscaling, optional CloudNativePG Postgres and a stock Arkime viewer.
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+kubeVersion: ">=1.25.0-0"
+keywords: [arkime, pcap, elasticsearch, opensearch]
+home: https://github.com/arkime/arkime

@@ -1,0 +1,129 @@
+{{- if .Values.viewer.enabled }}
+{{- $fullname := include "ark.fullname" . -}}
+{{- $v := .Values.viewer -}}
+{{- $secretName := $v.existingSecret | default (printf "%s-viewer" $fullname) -}}
+{{- if not $v.existingSecret }}
+{{- $old := lookup "v1" "Secret" .Release.Namespace $secretName }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $secretName }}
+  labels:
+    {{- include "ark.labels" (dict "ctx" . "component" "viewer") | nindent 4 }}
+type: Opaque
+data:
+  {{- if $old }}
+  passwordSecret: {{ index $old.data "passwordSecret" }}
+  serverSecret: {{ index $old.data "serverSecret" }}
+  {{- else }}
+  passwordSecret: {{ randAlphaNum 32 | b64enc }}
+  serverSecret: {{ randAlphaNum 32 | b64enc }}
+  {{- end }}
+---
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $fullname }}-viewer
+  labels:
+    {{- include "ark.labels" (dict "ctx" . "component" "viewer") | nindent 4 }}
+data:
+  # Stock Arkime viewer, shared-FS mode (PLAN §7.9). Secrets come from ARKIME__* env vars.
+  config.ini: |
+    [default]
+    elasticsearch={{ .Values.elasticsearch.url }}
+    prefix={{ .Values.elasticsearch.prefix }}
+    pcapDir={{ .Values.sharedFs.pcapDir }}
+    viewHost=0.0.0.0
+    viewPort={{ $v.config.viewPort }}
+    isLocalViewRegExp={{ $v.config.isLocalViewRegExp }}
+    freeSpaceG={{ $v.config.freeSpaceG }}
+    {{- with $v.config.queryExtraIndices }}
+    queryExtraIndices={{ . }}
+    {{- end }}
+    {{- with $v.extraConfig }}
+    {{- . | nindent 4 }}
+    {{- end }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $fullname }}-viewer
+  labels:
+    {{- include "ark.labels" (dict "ctx" . "component" "viewer") | nindent 4 }}
+spec:
+  replicas: {{ $v.replicas }}
+  selector:
+    matchLabels:
+      {{- include "ark.selectorLabels" (dict "ctx" . "component" "viewer") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "ark.selectorLabels" (dict "ctx" . "component" "viewer") | nindent 8 }}
+      annotations:
+        checksum/config: {{ printf "%s%s%s" $v.config $v.extraConfig .Values.elasticsearch.url | sha256sum }}
+    spec:
+      automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets: {{ toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: viewer
+          image: {{ include "ark.image" (dict "ctx" . "image" $v.image) }}
+          imagePullPolicy: {{ $v.image.pullPolicy }}
+          command: ["/opt/arkime/bin/docker.sh", "viewer"{{ if $v.addAdmin }}, "--add-admin"{{ end }}]
+          env:
+            - name: ARKIME__passwordSecret
+              valueFrom: { secretKeyRef: { name: {{ $secretName }}, key: passwordSecret } }
+            - name: ARKIME__serverSecret
+              valueFrom: { secretKeyRef: { name: {{ $secretName }}, key: serverSecret } }
+            {{- if .Values.elasticsearch.existingSecret }}
+            - name: ES_USERNAME
+              valueFrom: { secretKeyRef: { name: {{ .Values.elasticsearch.existingSecret }}, key: {{ .Values.elasticsearch.usernameKey }} } }
+            - name: ES_PASSWORD
+              valueFrom: { secretKeyRef: { name: {{ .Values.elasticsearch.existingSecret }}, key: {{ .Values.elasticsearch.passwordKey }} } }
+            - name: ARKIME__elasticsearchBasicAuth
+              value: "$(ES_USERNAME):$(ES_PASSWORD)"
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: {{ $v.config.viewPort }}
+          readinessProbe:
+            tcpSocket: { port: http }
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          resources: {{ toYaml $v.resources | nindent 12 }}
+          volumeMounts:
+            - { name: config, mountPath: /opt/arkime/etc/config.ini, subPath: config.ini, readOnly: true }
+            # Same path as the workers: files docs hold absolute pcap paths (PLAN §4.13).
+            - { name: shared, mountPath: {{ .Values.sharedFs.mountPath }}, readOnly: true }
+      volumes:
+        - name: config
+          configMap:
+            name: {{ $fullname }}-viewer
+        {{- include "ark.sharedVolume" . | nindent 8 }}
+      {{- with $v.nodeSelector }}
+      nodeSelector: {{ toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $v.tolerations }}
+      tolerations: {{ toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $v.affinity }}
+      affinity: {{ toYaml . | nindent 8 }}
+      {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}-viewer
+  labels:
+    {{- include "ark.labels" (dict "ctx" . "component" "viewer") | nindent 4 }}
+spec:
+  type: {{ $v.service.type }}
+  selector:
+    {{- include "ark.selectorLabels" (dict "ctx" . "component" "viewer") | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ $v.service.port }}
+      targetPort: http
+{{- end }}
