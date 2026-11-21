@@ -91,6 +91,11 @@ pub fn init_globals(cfg: &Config) -> Result<(), String> {
     parsers::install(cls);
     let g = GeoDb::load(&cfg.geo_country, &cfg.geo_asn, cfg.rir_file.as_deref(), cfg.oui_file.as_deref())?;
     geo::install(g);
+    // plugins (WISE bootstraps its fields), extraOps/override/packet-drop tables, rules, then the remap table
+    crate::wise::init(cfg)?;
+    crate::ipconf::init(cfg, &cfg.extra_ops)?;
+    crate::rules::init(cfg)?;
+    crate::fieldops::load_remap(cfg);
     Ok(())
 }
 

@@ -326,6 +326,13 @@ pub struct Session {
     pub in_pq: bool,
     /// Pending `Session::replace_current_parser` request of the parser currently running.
     pub parser_replace: Option<crate::parsers::ParserReplace>,
+    /// WISE: routing token for lookup results (0 = never looked up) and outstanding lookups
+    /// (`outstandingQueries`).
+    pub wise_token: u64,
+    pub wise_outstanding: u32,
+    /// `hstring->uw` of STR_HASH values added with `add_string_uw` (field pos, value, uw), e.g. http.md5's
+    /// body magic used for WISE `md5;contentType` lookups.
+    pub str_uw: Vec<(u32, Vec<u8>, &'static str)>,
 }
 
 impl Session {
@@ -390,6 +397,9 @@ impl Session {
             pq_ops: Vec::new(),
             in_pq: false,
             parser_replace: None,
+            wise_token: 0,
+            wise_outstanding: 0,
+            str_uw: Vec::new(),
         }
     }
 
@@ -457,6 +467,7 @@ impl Session {
         let ftype = info.ftype;
         let dbl = info.db_field.len() as u32;
         let fl = info.flags;
+        let rule_v = if crate::rules::field_set_enabled(pos) { Some(v.clone()) } else { None };
         let slot = self.slot(pos);
         match slot {
             None => {
@@ -500,6 +511,9 @@ impl Session {
             },
         }
         self.json_incr(pos, 6 + 2 * len as u32);
+        if let Some(rv) = rule_v {
+            crate::rules::field_set(self, pos, crate::rules::SetVal::Str(&rv));
+        }
         true
     }
 
@@ -511,6 +525,24 @@ impl Session {
     /// Like `add_string` but marks a STR_HASH value as utf8 (`hstring->utf8 = 1`).
     pub fn add_string_utf8(&mut self, id: FieldId, s: &[u8]) -> bool {
         self.str_add_impl(id, s, true)
+    }
+
+    /// `arkime_field_string_uw_add`: like `add_string`, remembering `uw` (STR_HASH only) for WISE.
+    pub fn add_string_uw(&mut self, id: FieldId, s: &[u8], uw: Option<&'static str>) -> bool {
+        let added = self.str_add_impl(id, s, false);
+        if added
+            && let (Some(uw), Some(pos)) = (uw, id.idx())
+        {
+            let v = c_strndup(&s[..s.len().min(MAX_ELEMENT_SIZE)]);
+            self.str_uw.push((pos as u32, v, uw));
+        }
+        added
+    }
+
+    /// The `uw` of a STR_HASH value added with `add_string_uw`.
+    pub fn string_uw(&self, id: FieldId, v: &[u8]) -> Option<&'static str> {
+        let pos = id.idx()? as u32;
+        self.str_uw.iter().find(|(p, x, _)| *p == pos && x == v).map(|x| x.2)
     }
 
     pub fn add_str(&mut self, id: FieldId, s: &str) -> bool {
@@ -596,6 +628,9 @@ impl Session {
             },
         }
         self.json_incr(pos, 13);
+        if crate::rules::field_set_enabled(pos) {
+            crate::rules::field_set(self, pos, crate::rules::SetVal::Int(i as u32));
+        }
         true
     }
 
@@ -636,6 +671,9 @@ impl Session {
             },
         }
         self.json_incr(pos, 15);
+        if crate::rules::field_set_enabled(pos) {
+            crate::rules::field_set(self, pos, crate::rules::SetVal::Float(f.to_bits()));
+        }
         true
     }
 
@@ -673,6 +711,9 @@ impl Session {
             },
         }
         self.json_incr(pos, incr);
+        if crate::rules::field_set_enabled(pos) {
+            crate::rules::field_set(self, pos, crate::rules::SetVal::Ip(&v));
+        }
         true
     }
 

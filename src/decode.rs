@@ -498,6 +498,13 @@ impl Decoder {
                 len = ip_len;
             }
         }
+        if crate::ipconf::has_packet_drops() {
+            let a = crate::iptrie::v4mapped([p.at(off + 12), p.at(off + 13), p.at(off + 14), p.at(off + 15)]);
+            let b = crate::iptrie::v4mapped([p.at(off + 16), p.at(off + 17), p.at(off + 18), p.at(off + 19)]);
+            if crate::ipconf::packet_drop(&a, &b) {
+                return Rc::IpDropped;
+            }
+        }
         if off >= 2048 {
             return Rc::Corrupt;
         }
@@ -578,6 +585,17 @@ impl Decoder {
             if p.m.pktlen as i32 > trim {
                 p.m.pktlen -= trim as u16;
                 len = ip_len + 40;
+            }
+        }
+        if crate::ipconf::has_packet_drops() {
+            let mut a = [0u8; 16];
+            let mut b = [0u8; 16];
+            for k in 0..16 {
+                a[k] = p.at(off + 8 + k);
+                b[k] = p.at(off + 24 + k);
+            }
+            if crate::ipconf::packet_drop(&a, &b) {
+                return Rc::IpDropped;
             }
         }
         let mut ip_hdr_len: i32 = 40;

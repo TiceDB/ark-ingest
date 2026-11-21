@@ -18,6 +18,8 @@ zstd = "0.14.4"
 es-sink = { path = "crates/es-sink" }
 blake3 = "1.8.7"
 libc = "0.2.191"
+unsafe-libyaml = "0.2.11"
+ureq = { version = "2", default-features = false }
 
 [workspace]
 members = [".", "crates/es-sink"]

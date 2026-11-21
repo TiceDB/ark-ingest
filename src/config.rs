@@ -224,6 +224,11 @@ const KNOWN_KEYS: &[&str] = &[
     "elasticsearchAPIKey", "elasticsearchBasicAuth", "compressES", "esBulkQuery", "noLockPcap", "hostname",
     "idMode", "idProvenance", "dstatsIntervals", "statsInterval", "esMaxInflightBulks", "esInflightBudgetMB",
     "esRetryForever", "esMaxAttempts", "deadLetterDir", "esRequestTimeout", "freeSpaceG",
+    // rules, field ops, WISE (src/rules.rs, src/ipconf.rs, src/wise.rs)
+    "rulesFiles", "dontSaveBPFs", "minPacketsSaveBPFs", "overrideIpsFiles", "packetDropIpsFiles", "wiseURL",
+    "wiseHost", "wisePort", "wiseMaxConns", "wiseMaxRequests", "wiseMaxCache", "wiseCacheSecs",
+    "wiseTcpTupleLookups", "wiseUdpTupleLookups", "wiseLogEvery", "wiseRequestTimeout", "wiseExcludeDomains",
+    "wiseMaxHold", "wiseMaxParked",
 ];
 
 /// Settings used by the core engine. Parsers read their own keys through `raw`.
@@ -267,6 +272,8 @@ pub struct Config {
     pub oui_file: Option<String>,
     pub disable_parsers: Vec<String>,
     pub extra_tags: Vec<String>,
+    /// `--op FieldExpr=value` (config.extraOps), run on every new session
+    pub extra_ops: Vec<String>,
 }
 
 fn ipprotocol_lookup(s: &str) -> Option<i64> {
@@ -324,7 +331,7 @@ impl Config {
             }
             for (k, _) in kv {
                 if !KNOWN_KEYS.contains(&k.as_str()) {
-                    eprintln!("WARNING - ark-ingest ignores unknown config key '{k}' in [{sec}]");
+                    println!("WARNING - ark-ingest ignores unknown config key '{k}' in [{sec}]");
                 }
             }
         }
@@ -460,6 +467,7 @@ impl Config {
             oui_file: raw.str("ouiFile", None),
             disable_parsers: raw.str_list("disableParsers", Some("arp.so")).unwrap_or_default(),
             extra_tags: Vec::new(),
+            extra_ops: Vec::new(),
             raw,
         };
         if cfg.raw.boolean("enablePacketDedup", false) {
