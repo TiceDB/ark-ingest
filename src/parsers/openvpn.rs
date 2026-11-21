@@ -67,7 +67,7 @@ impl OpenVpn {
                 let body = hb.ptr(hlen);
                 let Some(body) = body.filter(|_| hb.not_error()) else { return UNREG };
                 match htype {
-                    1 => tls::process_client_hello(s, &hb.base()[hstart..hstart + hlen + 4]),
+                    1 => tls::process_client_hello(s, &hb.buf()[hstart..hstart + hlen + 4]),
                     2 => tls::process_server_hello(s, body),
                     11 => certs::process_server_certificate(s, body),
                     _ => {}
@@ -94,10 +94,10 @@ impl OpenVpn {
         }
         b.skip(8);
         if self.hmac_size != 0 {
-            b.skip(self.hmac_size as i64 + 8);
+            b.skip(self.hmac_size as usize + 8);
         }
         let arrlen = b.u8().unwrap_or(0);
-        b.skip(arrlen as i64 * 4);
+        b.skip(arrlen as usize * 4);
         if arrlen > 0 {
             b.skip(8);
         }
@@ -219,7 +219,7 @@ mod tests {
     fn random_no_panic() {
         let mut seed = 5u64;
         for i in 0..300usize {
-            let mut s = testutil::session(if i % 2 == 0 { 6 } else { 17 });
+            let mut s = testutil::session_proto(if i % 2 == 0 { 6 } else { 17 });
             let mut ov = OpenVpn {
                 tls: ParserBuf::new(2048, BUF_MAX),
                 tcp: if i % 2 == 0 { Some(ParserBuf::new(2048, BUF_MAX)) } else { None },
@@ -238,5 +238,13 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn corpus_openvpn() {
+        crate::parsers::util::testutil::assert_pcap(
+            "openvpn_synthetic",
+            &["\"openvpn\"", "\"ja3\":[\"feb53fe05f3e7852942a6e3cb98e8b45\"]", "\"ja4\":[\"t12d030200_f81807f6db74_b9a491fefe05\"]"],
+        );
     }
 }

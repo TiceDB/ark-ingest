@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use sha1::{Digest, Sha1};
 
 use super::ParserInit;
-use super::util::asn1::{self, get_tlv};
+use super::util::asn1;
 use super::util::bsb::Bsb;
 use super::util::oids::oid_short_name;
 use crate::field::{flags, FieldId, FieldObject, FieldType};
@@ -271,6 +271,19 @@ fn process_publickey(ci: &mut CertsInfo, data: &[u8]) {
     }
 }
 
+/// `arkime_parsers_asn_get_tlv` with the C NULL return as `None`.
+#[derive(Clone, Copy)]
+struct T<'a> {
+    pc: u32,
+    tag: u32,
+    value: &'a [u8],
+}
+
+fn get_tlv<'a>(b: &mut Bsb<'a>) -> Option<T<'a>> {
+    let t = asn1::get_tlv(b);
+    t.value.map(|value| T { pc: t.pc, tag: t.tag, value })
+}
+
 fn field() -> FieldId {
     CERTS_FIELD.get().copied().unwrap_or(FieldId::NONE)
 }
@@ -352,7 +365,7 @@ pub fn process_server_certificate(s: &mut Session, data: &[u8]) {
         if process_single_cert(s, &c[3..3 + clen]).is_err() {
             break;
         }
-        b.skip(clen as i64 + 3);
+        b.skip(clen + 3);
     }
 }
 
@@ -429,5 +442,27 @@ mod tests {
             let mut cn = CertName::default();
             process_depth(&mut cn, &mut Bsb::new(&d), 0);
         }
+    }
+
+    #[test]
+    fn corpus_certs() {
+        crate::parsers::util::testutil::assert_pcap(
+            "https-generalizedtime",
+            &[
+                "\"certCnt\":2",
+                "\"hash\":\"59:4d:51:83:75:d0:9c:29:82:26:58:5f:ec:83:7b:60:ce:33:ba:d8\"",
+                "\"serial\":\"2e8f3b9cbc17eacb6459a3b8c0b598fb\"",
+                "\"notBefore\":1415717263000",
+                "\"remainingDays\":344",
+            ],
+        );
+    }
+
+    #[test]
+    fn fuzz_single_cert() {
+        crate::parsers::util::testutil::fuzz_seed(b"\x30\x82\x01\x00\x30\x81\xf0\xa0\x03\x02\x01\x02\x02\x01\x05", |s, d| {
+            let _ = process_single_cert(s, d);
+            process_server_certificate(s, d);
+        });
     }
 }

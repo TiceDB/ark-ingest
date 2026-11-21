@@ -127,14 +127,14 @@ fn server_hello(s: &mut Session, data: &[u8]) {
             let id = hex_lower(&b.work()[..skiplen]);
             s.add_string(f.dst_id, id.as_bytes());
         }
-        b.skip(skiplen as i64);
+        b.skip(skiplen);
     }
     let cipher = b.u16().unwrap_or(0);
     match cipher_name(cipher) {
         Some(c) => s.add_str(f.cipher, c),
         None => s.add_str(f.cipher, &format!("0x{cipher:04x}")),
     };
-    if ver < 0x0700 || ver >= 0x7f16 {
+    if !(0x0700..0x7f16).contains(&ver) {
         b.skip(1);
     }
     let mut ja3 = BsbOut::new(13000);
@@ -161,7 +161,7 @@ fn server_hello(s: &mut Session, data: &[u8]) {
             if etype == 0x10 && elen == 5 && eb.remaining() >= 5 && eb.work()[..5] == *b"\x00\x03\x02\x68\x32" {
                 s.add_protocol("http2");
             }
-            eb.skip(elen as i64);
+            eb.skip(elen);
         }
         if !eja3.is_empty() {
             eja3.rewind(1);
@@ -194,7 +194,7 @@ fn server_handshake_record(s: &mut Session, data: &[u8]) -> bool {
             14 => return true,
             _ => {}
         }
-        r.skip(hlen as i64);
+        r.skip(hlen);
     }
     false
 }
@@ -239,7 +239,7 @@ fn client_hello(s: &mut Session, data: &[u8]) {
             let id = hex_lower(&cb.work()[..skiplen as usize]);
             s.add_string(f.src_id, id.as_bytes());
         }
-        cb.skip(skiplen);
+        cb.skip(skiplen as usize);
 
         skiplen = cb.u16().map(|v| v as i64).unwrap_or(skiplen);
         while cb.not_error() && skiplen >= 2 {
@@ -252,12 +252,12 @@ fn client_hello(s: &mut Session, data: &[u8]) {
             }
             skiplen -= 2;
         }
-        cb.skip(skiplen);
+        cb.skip(skiplen as usize);
         ja3.rewind(1);
         ja3.u8(b',');
 
         skiplen = cb.u8().map(|v| v as i64).unwrap_or(skiplen);
-        cb.skip(skiplen);
+        cb.skip(skiplen as usize);
 
         if cb.remaining() >= 6 {
             let mut etotlen = cb.u16().unwrap_or(0) as usize;
@@ -267,7 +267,7 @@ fn client_hello(s: &mut Session, data: &[u8]) {
                 let etype = eb.u16().unwrap_or(0);
                 let elen = eb.u16().unwrap_or(0) as usize;
                 if is_grease(etype as u32) {
-                    eb.skip(elen as i64);
+                    eb.skip(elen);
                     continue;
                 }
                 ja4_num_extensions += 1;
@@ -363,13 +363,13 @@ fn client_hello(s: &mut Session, data: &[u8]) {
                     }
                     0xffce => {
                         s.add_tag("tls:has_esni");
-                        eb.skip(elen as i64);
+                        eb.skip(elen);
                     }
                     0xfe0d => {
                         s.add_tag("tls:has_ech");
-                        eb.skip(elen as i64);
+                        eb.skip(elen);
                     }
-                    _ => eb.skip(elen as i64),
+                    _ => eb.skip(elen),
                 }
             }
             if !eja3.is_empty() {
@@ -691,5 +691,34 @@ mod tests {
         let (ja4, raw) = build_ja4(b't', b"13", b'd', &mut ciphers, n, &mut exts, &algos, *b"h2", 5061);
         assert_eq!(std::str::from_utf8(&ja4).unwrap(), "t13d1516h2_8daaf6152771_e5627efa2ab1");
         assert!(raw.unwrap().starts_with(b"t13d1516h2_002f,0035,009c"));
+    }
+
+    #[test]
+    fn corpus_https() {
+        crate::parsers::util::testutil::assert_pcap(
+            "https-generalizedtime",
+            &[
+                "\"ja3\":[\"8ca01c116f7fa9e77c6e1800eac1bec2\"]",
+                "\"ja3s\":[\"9168bbacb9fd42f7f7cf95dc89c9d30c\"]",
+                "\"host\":[\"mail.yandex.com\"]",
+                "\"cipher\":[\"TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256\"]",
+            ],
+        );
+    }
+
+    #[test]
+    fn fuzz_hello() {
+        use crate::parsers::util::testutil;
+        testutil::init();
+        let seed = b"\x01\x00\x00\x30\x03\x03aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\x00\x00\x02\x13\x01\x01\x00\x00\x09\x00\x00\x00\x05\x00\x03\x00\x00\x01";
+        testutil::fuzz_seed(seed, |s, d| {
+            client_hello(s, d);
+            server_hello(s, d);
+            server_handshake_record(s, d);
+            let mut t = Tls { pb: ParserBuf::new(2048, 65535) };
+            let _ = t.parse(s, d, 0);
+            let _ = t.parse(s, d, 1);
+            t.save(s, true);
+        });
     }
 }
