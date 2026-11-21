@@ -90,7 +90,7 @@ pub struct ScannerConfig {
     pub follow_symlinks: bool,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase", default)]
 pub struct ManifestConfig {
     /// Manifest paths must start with one of these prefixes (empty = any absolute path). Default `[]`.
@@ -272,11 +272,6 @@ impl Default for ScannerConfig {
             require_done_marker: false,
             follow_symlinks: false,
         }
-    }
-}
-impl Default for ManifestConfig {
-    fn default() -> Self {
-        ManifestConfig { allowed_path_prefixes: vec![] }
     }
 }
 impl Default for RegistrationConfig {

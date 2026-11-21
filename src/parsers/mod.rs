@@ -15,6 +15,8 @@ use crate::config::Config;
 use crate::field::FieldRegistry;
 use crate::session::Session;
 
+pub mod util;
+
 /// What a parser did with the bytes it was handed (`arkime_packet_process_data` semantics).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ParserRc {
@@ -550,15 +552,22 @@ macro_rules! register_parsers {
     };
 }
 
-pub mod util;
-
 register_parsers! {
     bgp,
+    dcerpc,
     dhcp,
     dns,
     gtp,
+    krb5,
+    ldap,
     misc,
+    mysql,
+    oracle,
+    postgresql,
+    rdp,
+    smb,
     smtp,
+    tds,
 }
 
 /// Initialise every enabled parser (respecting `disableParsers`).
