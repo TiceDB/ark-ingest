@@ -740,9 +740,44 @@ def test_grouped():
         env.cleanup()
 
 
+def test_budget():
+    """Stuck at 100 % of the memory budget with nothing spillable (tests/python/pypin.py pins every HTTP/TLS/DNS
+    session with an unpicklable attribute): the standard worker checkpoints and releases its lease with reason
+    budget_exhausted, the coordinator promotes the stream to class large, and a large worker resumes from that
+    checkpoint and finishes."""
+    mash, mixed = inputs()
+    extra = f'disablePython=false\nplugins=pypin.py\npluginsDir={REPO}/tests/python\nstuckSeconds=1\n'
+    env = Env('budget', 'wkbudget', ttl=60, extra_cfg=extra)
+    try:
+        env.submit('b', mixed, final=True)
+        env.start_worker('w-small', '--memory-budget', '16m')
+        logp = f'{env.dir}/logs/w-small.log'
+        t0 = time.time()
+        while 'lease released (budget_exhausted)' not in open(logp).read():
+            if time.time() - t0 > 300:
+                raise RuntimeError('no budget_exhausted release')
+            time.sleep(0.2)
+        cls = env.interface('b').get('class')
+        env.start_worker('w-large', '--class', 'large', '--memory-budget', '2g')
+        env.wait_idle(['b'])  # ttl=60: a lease that was not released would block for a minute
+        small = open(logp).read()
+        large = open(f'{env.dir}/logs/w-large.log').read()
+        stuck = 'nothing left to spill' in small
+        closed = 'could not be serialised and were saved at the checkpoint' in small
+        resumed = 'checkpoint Some("b/' in large
+        n = len(es_docs('wkbudget', 'if-b'))
+        bad = ledger_ok(env)
+        dead = env.deadletters()
+        ok = stuck and closed and cls == 'large' and resumed and n > 0 and not bad and dead == 0
+        return check('budget', ok, f'stuck_warning={stuck} closed_at_checkpoint={closed} class_after_release={cls} '
+                                   f'large_resumed_from_checkpoint={resumed} docs={n} ledger_bad={bad} deadletters={dead}')
+    finally:
+        env.cleanup()
+
+
 TESTS = {'split': test_split, 'chaos': test_chaos, 'dups': test_dups, 'overlap': test_overlap,
          'finalize': test_finalize, 'multi': test_multi, 'late': test_late, 'drafts': test_drafts,
-         'sigterm': test_sigterm, 'grouped': test_grouped}
+         'sigterm': test_sigterm, 'grouped': test_grouped, 'budget': test_budget}
 
 
 def main():
