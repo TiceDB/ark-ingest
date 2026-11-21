@@ -38,3 +38,9 @@ or where Arkime behaviour looks like a bug that we currently *match*.
   the UDP/TCP classifiers register a parser without checking `has_parser` (duplicate parsers, harmless because fields are GHASH).
 * ldap.c: after an ExtendedResponse (op 24) the remaining buffer is handed to the other parsers *and* still parsed as LDAP.
 * `arkime_field_define` extras (`category`, `aliases`) are viewer-only and not stored by the Rust registry.
+* pana.c: the AVP padded length is a uint16 (`(avpLen + 3) & ~3`), so AVP lengths 65533..65535 skip 0 bytes and the
+  AVP body is re-read as headers (matched).
+* radius.c: the classifier registers the parser on every classify call (deduped in C by func/uw); ark-ingest checks `has_parser`.
+* isakmp.c: CERT payloads go to the named function `tls_process_single_certificate` (registered by the tls group via
+  `ParserInit::add_named_func`); without it IKE certificates produce no cert fields.
+* camel.c: the TBCD digit buffer is 32 bytes incl. NUL; 32+ digit numbers overflow and are dropped (matched).
