@@ -13,6 +13,7 @@ pub(crate) struct Client {
     next_url: AtomicUsize,
     auth: Option<String>,
     gzip: bool,
+    gzip_level: u32,
     backoff_base: Duration,
     backoff_max: Duration,
     rng: AtomicU64,
@@ -64,6 +65,7 @@ impl Client {
             next_url: AtomicUsize::new(0),
             auth,
             gzip: cfg.gzip,
+            gzip_level: cfg.gzip_level.min(9),
             backoff_base: cfg.retry_backoff_base,
             backoff_max: cfg.retry_backoff_max,
             rng: AtomicU64::new(seed),
@@ -114,7 +116,7 @@ impl Client {
             Some(b) => {
                 req = req.set("Content-Type", content_type);
                 if self.gzip && b.len() > 256 {
-                    let mut enc = GzEncoder::new(Vec::with_capacity(b.len() / 4), Compression::fast());
+                    let mut enc = GzEncoder::new(Vec::with_capacity(b.len() / 4), Compression::new(self.gzip_level));
                     enc.write_all(b).map_err(|e| e.to_string())?;
                     let z = enc.finish().map_err(|e| e.to_string())?;
                     let sent = Sent { raw: b.len(), wire: z.len() };
