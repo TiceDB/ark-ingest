@@ -5,7 +5,7 @@
 //! * `process_single_certificate` = "tls_process_single_certificate" (one raw DER cert, for isakmp/opcua)
 //!
 //! "tls_process_certificate_wInfo" (only provided by the closed ja4plus plugin) is not called.
-//! The internal `cert.alt` rules field (`arkime_field_by_exp_add_internal`) is not ported (no rules engine).
+//! The internal `cert.alt` rules field (`arkime_field_by_exp_add_internal`) is `fieldops::Internal::Ext`.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -124,7 +124,26 @@ impl CertsInfo {
     }
 }
 
+static CERT_ALT: OnceLock<crate::fieldops::Internal> = OnceLock::new();
+
+/// `certs_getcb_alt`: alt names of every certificate of the session.
+fn getcb_alt(s: &Session) -> Option<Vec<Vec<u8>>> {
+    let f = s.field(*CERTS_FIELD.get()?)?;
+    let crate::field::FieldVal::Object(m) = &f.val else { return None };
+    let mut v = Vec::new();
+    for o in m.values() {
+        if let Some(c) = o.as_any().and_then(|a| a.downcast_ref::<CertsInfo>()) {
+            v.extend(c.alt.iter().map(|x| x.s.clone()));
+        }
+    }
+    Some(v)
+}
+
 impl FieldObject for CertsInfo {
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+
     /// certinfo_cmp: serial, list counts and issuer/subject strings.
     fn key(&self) -> Vec<u8> {
         let mut k = Vec::with_capacity(64);
@@ -205,6 +224,10 @@ fn alt_names(s: &mut Session, ci: &mut CertsInfo, b: &mut Bsb, last_oid: &mut St
         } else if !last_oid.is_empty() && t.tag == 2 {
             if utf8_validate(t.value) {
                 ci.alt.push(CStr { s: ascii_strdown(t.value), utf8: true });
+                if let Some(&i) = CERT_ALT.get() {
+                    let v = ci.alt.last().unwrap().s.clone();
+                    crate::rules::internal_set(s, i, &v);
+                }
             } else {
                 s.add_tag("bad-altname");
             }
@@ -382,6 +405,7 @@ pub fn init(c: &mut ParserInit) {
     // arkime_field_object_register("cert", ...)
     let cf = r.define("cert", "notreal", "cert", "cert", "cert", "Certificates info", FieldType::Object, flags::CNT | flags::NODB);
     let _ = CERTS_FIELD.set(cf);
+    let _ = CERT_ALT.set(crate::fieldops::add_internal("cert.alt", getcb_alt));
     let fake = flags::FAKE;
     r.define("cert", "integer", "cert.cnt", "Cert Cnt", "certCnt", "Count of certificates", FieldType::Int, fake);
     r.define("cert", "lotermfield", "cert.alt", "Alt Name", "cert.alt", "Certificate alternative names", FieldType::Int, flags::CNT | fake);

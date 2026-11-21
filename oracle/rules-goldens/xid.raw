@@ -1,0 +1,4 @@
+{"sessions3": [
+  {"header":{"index":{"_index":"tests_sessions3-26m01"}},
+  "body":{"packetRange":{"gte":1769858655540,"lte":1769858655542},"firstPacket":1769858655540,"lastPacket":1769858655542,"length":2,"ipProtocol":0,"ethertype":6,"@timestamp":1795244478292,"source":{"bytes":40,"packets":2,"mac-cnt":1,"mac":["6a:70:c5:af:f1:f9"]},"destination":{"bytes":0,"packets":0,"mac-cnt":1,"mac":["ff:ff:ff:ff:ff:ff"]},"network":{"packets":2,"bytes":40},"client":{"bytes":0},"server":{"bytes":0},"totDataBytes":0,"segmentCnt":1,"node":"test","packetPos":[24,60],"packetLen":[36,36],"fileId":[],"protocolCnt":1,"protocol":["xid"],"rule":{"intCnt":1,"int":[42]},"sample":{"md5Cnt":1,"md5":["OpValue"]},"tagsCnt":3,"tags":["extratag1","extratag2","rule-v6-not-tcp"]}}
+]}
