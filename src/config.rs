@@ -220,6 +220,7 @@ const KNOWN_KEYS: &[&str] = &[
     "nodeClass", "reqBodyOnlyUtf8", "dbBulkSize", "maxESConns", "maxESRequests", "logEveryXPackets",
     "maxPacketsInQueue", "pcapBufferSize", "pcapWriteSize", "plugins", "rootPlugins", "viewPort",
     "dropUser", "dropGroup", "spiDataMaxIndices", "passwordSecret", "httpRealm", "interface",
+    "disablePython", "pythonMode", "pythonCallbackNameKeys",
 ];
 
 /// Settings used by the core engine. Parsers read their own keys through `raw`.

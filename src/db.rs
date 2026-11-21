@@ -203,6 +203,9 @@ fn make_id(prefix: &str, s: &Session) -> String {
 
 /// `arkime_db_save_session`. Returns the document (if any) and releases non-linked fields.
 pub fn save_session(cfg: &Config, s: &mut Session, final_: bool) -> Option<Doc> {
+    if let Some(h) = crate::parsers::session_hooks() {
+        (h.save)(s, final_); // `arkime_session_save` named funcs run before anything else
+    }
     if s.stop_spi {
         return None;
     }
