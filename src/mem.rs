@@ -128,6 +128,54 @@ pub fn heap() -> i64 {
     TOTAL.load(Relaxed)
 }
 
+static EXTERNAL: std::sync::OnceLock<fn() -> u64> = std::sync::OnceLock::new();
+
+/// Register a heap that does not go through the Rust allocator (the embedded Python heap).
+pub fn set_external_heap(f: fn() -> u64) {
+    let _ = EXTERNAL.set(f);
+}
+
+/// Bytes of the external (Python) heap.
+pub fn external_heap() -> i64 {
+    EXTERNAL.get().map(|f| f() as i64).unwrap_or(0)
+}
+
+/// Rust heap + external heap.
+fn heap_all() -> i64 {
+    heap() + external_heap()
+}
+
+static BUDGET: std::sync::OnceLock<Budget> = std::sync::OnceLock::new();
+
+/// Install the process budget (first call wins) and start the RSS sampler thread.
+pub fn install_budget(limit: u64) -> &'static Budget {
+    let b = BUDGET.get_or_init(|| Budget::new(limit));
+    static SAMPLER: std::sync::Once = std::sync::Once::new();
+    SAMPLER.call_once(|| {
+        let _ = std::thread::Builder::new().name("mem-sampler".into()).spawn(|| {
+            set_tag(Tag::Other);
+            loop {
+                if let Some(b) = BUDGET.get() {
+                    b.sample();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        });
+    });
+    b
+}
+
+/// The process budget (None before `install_budget`).
+pub fn budget() -> Option<&'static Budget> {
+    BUDGET.get()
+}
+
+/// Resolve a `memoryBudget` setting: absolute size, or a percentage of the cgroup limit (host RAM if none).
+pub fn resolve_budget(setting: &str) -> u64 {
+    let base = cgroup_limit().filter(|&l| l < host_ram()).unwrap_or_else(host_ram);
+    parse_size(setting, base).unwrap_or(base / 10 * 8)
+}
+
 pub fn heap_peak() -> i64 {
     PEAK.load(Relaxed)
 }
@@ -256,15 +304,15 @@ impl Budget {
 
     /// Refresh the RSS sample (a /proc read; call every few ms, not per packet).
     pub fn sample(&self) {
+        self.rss_heap.store(heap_all(), Relaxed);
         self.rss.store(rss(), Relaxed);
-        self.rss_heap.store(heap(), Relaxed);
     }
 
     /// Estimated bytes in use: the last RSS sample plus heap growth since (when the allocator is tracked).
     pub fn used(&self) -> u64 {
         let r = self.rss.load(Relaxed) as i64;
         if enabled() {
-            let d = heap() - self.rss_heap.load(Relaxed);
+            let d = heap_all() - self.rss_heap.load(Relaxed);
             (r + d).max(0) as u64
         } else {
             r as u64

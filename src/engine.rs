@@ -196,6 +196,10 @@ pub struct Engine {
     file_seen: Vec<bool>,
     /// Input-file provenance (shared with every shard's DocCtx).
     pub provenance: Provenance,
+    stuck_secs: u64,
+    stuck_warned: bool,
+    /// Time spent with admission blocked by memory pressure.
+    pub blocked_ms: u64,
 }
 
 /// Heap/RSS/open sessions at one point in time.
@@ -215,6 +219,7 @@ impl MemSnap {
 fn shard_main(k: usize, cfg: Arc<Config>, rx: Receiver<Vec<Msg>>, out: Sender<Out>, wf: Option<WriterFactory>, ctx: DocCtx, live: Arc<ShardLive>) {
     mem::set_tag(mem::Tag::Session);
     let mut sh = Shard::new(cfg);
+    sh.index = k;
     sh.live = live;
     sh.writer = wf.map(|f| f());
     sh.doc_ctx = ctx.for_shard(k);
@@ -223,7 +228,16 @@ fn shard_main(k: usize, cfg: Arc<Config>, rx: Receiver<Vec<Msg>>, out: Sender<Ou
             let _ = out.send(Out::Docs(std::mem::take(docs)));
         }
     };
-    while let Ok(batch) = rx.recv() {
+    loop {
+        let batch = match rx.recv_timeout(std::time::Duration::from_millis(5)) {
+            Ok(b) => b,
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                // idle (e.g. the dispatcher is blocked on memory pressure): spill
+                sh.maybe_spill();
+                continue;
+            }
+            Err(_) => return,
+        };
         for m in batch {
             match m {
                 Msg::Pkt(p, a, b) => sh.on_packet(p, a, b),
@@ -244,6 +258,9 @@ fn shard_main(k: usize, cfg: Arc<Config>, rx: Receiver<Vec<Msg>>, out: Sender<Ou
 impl Engine {
     pub fn new(cfg: Config) -> Result<Engine, String> {
         init_globals(&cfg)?;
+        mem::set_external_heap(python_heap_bytes);
+        let limit = mem::resolve_budget(&cfg.memory_budget);
+        mem::install_budget(limit);
         let mut n = cfg.packet_threads.max(1);
         if n > 1 && !cfg.raw.boolean("disablePython", true) {
             eprintln!("WARNING - Python parsers run with packetThreads=1 (pythonMode=single)");
@@ -273,6 +290,9 @@ impl Engine {
             main_writer: None,
             file_seen: Vec::new(),
             provenance,
+            stuck_secs: cfg.raw.int("stuckSeconds", 30, 1, 86400) as u64,
+            stuck_warned: false,
+            blocked_ms: 0,
         };
         if n == 1 {
             let mut sh = Box::new(Shard::new(cfg));
@@ -392,8 +412,55 @@ impl Engine {
         (fp[1] % self.nshards as u64) as usize
     }
 
+    /// Admission control (PLAN §4.6.1): while memory use is above the block threshold, stop reading and
+    /// let the shards spill. Never drops anything; if nothing can be spilled for `stuckSeconds` the
+    /// input is admitted anyway (with a warning) rather than deadlocking.
+    fn admit(&mut self, sink: &mut dyn DocSink) {
+        let Some(b) = mem::budget() else { return };
+        if b.pressure() < mem::Pressure::Block {
+            return;
+        }
+        let t0 = std::time::Instant::now();
+        let mut last_progress = t0;
+        let mut last_used = b.used();
+        while b.pressure() >= mem::Pressure::Block {
+            if let Some(sh) = self.inline.as_mut() {
+                if sh.maybe_spill() > 0 {
+                    last_progress = std::time::Instant::now();
+                }
+                self.drain_inline(sink);
+                b.sample();
+            } else {
+                for k in 0..self.workers.len() {
+                    self.send(k, sink);
+                }
+                self.drain_out(sink);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                let u = b.used();
+                if u + (1 << 20) < last_used {
+                    last_progress = std::time::Instant::now();
+                }
+                last_used = last_used.min(u);
+            }
+            if last_progress.elapsed().as_secs() >= self.stuck_secs {
+                if !self.stuck_warned {
+                    eprintln!(
+                        "WARNING - memory budget {} MB exhausted and nothing left to spill ({} MB in use, {} unspillable sessions); continuing over budget",
+                        b.limit >> 20,
+                        b.used() >> 20,
+                        self.shard_totals().unspillable
+                    );
+                    self.stuck_warned = true;
+                }
+                break;
+            }
+        }
+        self.blocked_ms += t0.elapsed().as_millis() as u64;
+    }
+
     /// Feed one raw record.
     pub fn packet(&mut self, p: Packet, sink: &mut dyn DocSink) {
+        self.admit(sink);
         self.decoder.batch(p, &mut self.pending);
         let pend = std::mem::take(&mut self.pending);
         for mut p in pend {

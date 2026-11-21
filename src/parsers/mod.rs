@@ -29,7 +29,9 @@ pub enum ParserRc {
 }
 
 /// Per-session protocol parser state. `which` is the direction (0 = client/src, 1 = server/dst).
-pub trait Parser: Send {
+/// Parser state is spillable when its type derives `serde::{Serialize, Deserialize}` and `init` calls
+/// `crate::spill::register_parser::<T>()` (see ARCHITECTURE.md "Spillable parser state").
+pub trait Parser: std::any::Any + Send {
     fn parse(&mut self, s: &mut Session, data: &[u8], which: usize) -> ParserRc;
     /// Called before every save (`final == false` for mid-saves).
     fn save(&mut self, _s: &mut Session, _final: bool) {}

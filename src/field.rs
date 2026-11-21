@@ -61,7 +61,8 @@ impl FieldId {
 }
 
 /// Serializer for OBJECT fields (dns, cert, ...). Implementations append the JSON object (including braces).
-pub trait FieldObject: Send {
+/// Objects are spillable when the type derives serde and is registered with `crate::spill::register_object::<T>()`.
+pub trait FieldObject: std::any::Any + Send {
     /// Equality/dedup key (Arkime's object hash+cmp).
     fn key(&self) -> Vec<u8>;
     /// Append the JSON representation of this object.
@@ -590,4 +591,37 @@ pub fn intern_sweep() {
 /// Number of interned values on this thread.
 pub fn interned() -> usize {
     INTERNER.try_with(|c| c.borrow().map.len()).unwrap_or(0)
+}
+
+/// Re-share a restored single-value field of an INTERN field (same key as when it was first added).
+pub(crate) fn reintern(f: Field) -> FieldRc {
+    let Some(info) = try_registry().and_then(|r| r.infos.get(f.pos())) else { return FieldRc::new(f) };
+    if info.flags & flags::INTERN == 0 || f.count() != 1 {
+        return FieldRc::new(f);
+    }
+    let (kind, flag, val): (FieldType, u8, Vec<u8>) = match &f.val {
+        FieldVal::Str(v) => (FieldType::Str, 0, v.clone()),
+        FieldVal::StrArray(a) => (FieldType::StrArray, 0, a[0].clone()),
+        FieldVal::StrHash(m) => {
+            let (k, u) = m.first().expect("one");
+            (FieldType::StrHash, *u as u8, k.clone())
+        }
+        FieldVal::StrGHash(m) => (FieldType::StrGHash, 0, m[0].clone()),
+        FieldVal::Int(i) => (FieldType::Int, 0, i.to_le_bytes().to_vec()),
+        FieldVal::IntArray(a) => (info.ftype, 0, a[0].to_le_bytes().to_vec()),
+        FieldVal::IntHash(s) => (info.ftype, 0, s[0].to_le_bytes().to_vec()),
+        FieldVal::Float(x) => (FieldType::Float, 0, x.to_bits().to_le_bytes().to_vec()),
+        FieldVal::FloatArray(a) => (FieldType::FloatArray, 0, a[0].to_bits().to_le_bytes().to_vec()),
+        FieldVal::FloatGHash(s) => (FieldType::FloatGHash, 0, s[0].to_le_bytes().to_vec()),
+        FieldVal::Ip(a) => (FieldType::Ip, 0, a.to_vec()),
+        FieldVal::IpGHash(s) => (FieldType::IpGHash, 0, s[0].to_vec()),
+        FieldVal::Object(_) => return FieldRc::new(f),
+    };
+    if kind != info.ftype {
+        return FieldRc::new(f);
+    }
+    match InternKey::new(f.pos(), f.json_size, kind as u8, flag, &val) {
+        Some(k) => intern(&k, || f),
+        None => FieldRc::new(f),
+    }
 }
