@@ -1,0 +1,46 @@
+//! ark-coordinator: the ark-ingest control plane (PLAN §4.1–4.3, §4.8, §4.10, §4.11, §4.14, §8).
+//!
+//! HTTP API (JSON; packet times are ns since the epoch unless noted):
+//! - `POST /v1/files` manifest `{interface, path, sha256?, first_ts?, last_ts? (seconds), sequence?,
+//!   final?, meta?}` → 201/200 `{file_id, status, existing, duplicate_of, node, error}` after commit.
+//! - `GET /v1/files?status=a,b&interface=&after_id=&limit=`, `GET /v1/files/{id}`
+//! - `POST /v1/lease {worker_id, class, capacity?, max_files?, max_bytes?}` → `{leases:[Lease]}`
+//! - `POST /v1/lease/{stream}/heartbeat {gen}`; `.../complete {gen, files:[{file_id, status,
+//!   accounting?, blake3_full?, last_ts?, packets?, arkime_file_num?, error?}], checkpoint_ref,
+//!   watermark, state: waiting|finalized, deadletters?}`; `.../release {gen, reason, checkpoint_ref?}`
+//!   — stale generations get 409.
+//! - `GET /v1/status`, `GET /v1/interfaces`, `GET|PATCH /v1/interfaces/{id}`,
+//!   `POST /v1/interfaces/{id}/delete {delete_pcaps?}`, `POST /v1/reparse {interface, from, to}`
+//!   (seconds), `POST /v1/groups/rebalance`, `GET /v1/jobs`, `GET /v1/jobs/{id}`, `/metrics`, `/healthz`.
+
+pub mod api;
+pub mod config;
+pub mod db;
+pub mod error;
+pub mod es;
+pub mod interfaces;
+pub mod jobs;
+pub mod lease;
+pub mod leader;
+pub mod maxwait;
+pub mod metrics;
+pub mod naming;
+pub mod pcapinfo;
+pub mod registry;
+pub mod scanner;
+pub mod state;
+
+pub use config::Config;
+pub use state::AppState;
+
+/// Connect, migrate and build the shared state.
+pub async fn init(cfg: Config) -> anyhow::Result<AppState> {
+    let pool = db::make_pool(&cfg.database)?;
+    let applied = db::migrate(&pool, &cfg.database).await?;
+    if !applied.is_empty() {
+        tracing::info!(?applied, "applied migrations");
+    }
+    let st = AppState::new(cfg, pool)?;
+    interfaces::sync_config(&st).await?;
+    Ok(st)
+}

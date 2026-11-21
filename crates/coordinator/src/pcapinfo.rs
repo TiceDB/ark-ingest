@@ -31,7 +31,7 @@ struct IfDesc {
 }
 
 impl IfDesc {
-    fn to_ns(&self, units: u64) -> i64 {
+    fn ns(self, units: u64) -> i64 {
         let ns: i128 = if self.binary {
             ((units as i128) * 1_000_000_000) >> self.resol.min(127)
         } else if self.resol <= 9 {
@@ -263,7 +263,7 @@ impl NgSection {
         let ifid = self.u32(&body[0..4]) as usize;
         let units = ((self.u32(&body[4..8]) as u64) << 32) | self.u32(&body[8..12]) as u64;
         let d = self.ifs.get(ifid)?;
-        Some((d.to_ns(units), d.linktype))
+        Some((d.ns(units), d.linktype))
     }
 }
 
@@ -307,7 +307,7 @@ fn inspect_pcapng(
             sections += 1;
             let s = NgSection { le, ifs: vec![] };
             let blen = s.u32(&bh[4..8]);
-            if !(28..=MAX_NG_BLOCK).contains(&blen) || blen % 4 != 0 {
+            if !(28..=MAX_NG_BLOCK).contains(&blen) || !blen.is_multiple_of(4) {
                 return Err(bad("pcapng: bad SHB length"));
             }
             io::copy(&mut stream.as_mut().take(blen as u64 - 12), &mut io::sink())?;
@@ -317,7 +317,7 @@ fn inspect_pcapng(
         let s = sec.as_mut().ok_or_else(|| bad("pcapng: block before SHB"))?;
         let btype = s.u32(&bh[0..4]);
         let blen = s.u32(&bh[4..8]);
-        if !(12..=MAX_NG_BLOCK).contains(&blen) || blen % 4 != 0 {
+        if !(12..=MAX_NG_BLOCK).contains(&blen) || !blen.is_multiple_of(4) {
             return Err(bad("pcapng: bad block length"));
         }
         let mut body = vec![0u8; blen as usize - 12];
@@ -348,7 +348,7 @@ fn inspect_pcapng(
                     let ifid = s.u16(&body[0..2]) as usize;
                     let units = ((s.u32(&body[4..8]) as u64) << 32) | s.u32(&body[8..12]) as u64;
                     if let Some(d) = s.ifs.get(ifid) {
-                        first = Some((d.to_ns(units), d.linktype));
+                        first = Some((d.ns(units), d.linktype));
                         break;
                     }
                 }
@@ -385,7 +385,7 @@ fn pcapng_tail_ts(path: &Path, le: bool, ifs: &[IfDesc]) -> io::Result<Option<i6
         f.seek(SeekFrom::Start(pos - 4))?;
         f.read_exact(&mut t)?;
         let blen = s.u32(&t) as u64;
-        if blen < 12 || blen % 4 != 0 || blen > pos || blen > MAX_NG_BLOCK as u64 {
+        if blen < 12 || !blen.is_multiple_of(4) || blen > pos || blen > MAX_NG_BLOCK as u64 {
             return Ok(None);
         }
         let start = pos - blen;
@@ -447,10 +447,10 @@ mod tests {
     #[test]
     fn ifdesc_units() {
         let us = IfDesc { linktype: 1, resol: 6, binary: false, offset_s: 0 };
-        assert_eq!(us.to_ns(1_500_000), 1_500_000_000);
+        assert_eq!(us.ns(1_500_000), 1_500_000_000);
         let ns = IfDesc { linktype: 1, resol: 9, binary: false, offset_s: 10 };
-        assert_eq!(ns.to_ns(5), 10_000_000_005);
+        assert_eq!(ns.ns(5), 10_000_000_005);
         let b = IfDesc { linktype: 1, resol: 10, binary: true, offset_s: 0 };
-        assert_eq!(b.to_ns(1024), 1_000_000_000);
+        assert_eq!(b.ns(1024), 1_000_000_000);
     }
 }
