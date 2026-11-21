@@ -117,6 +117,22 @@ ptp 8, rdp 8 (+ protocol 1208, tags 164, user 70 values spread over these).
 - Open: throughput penalty of heavy spilling (mixed at 50%: 8.5x wall time; RSS-driven pressure overshoots
   because of malloc fragmentation); exact-mode sweep caps cannot reproduce Arkime's per-packet caps with N>1.
 
+## Phase 9: index layout + per-interface deletion (done, docs/DELETION.md)
+- `indexMode=shared|grouped` (+ `indexGroup`, CLI `--index-group N`): grouped writes
+  `<prefix>g<NNN>_sessions3-<suffix>` (session and flow docs); coordinator leases carry `group_no`.
+- `scripts/grouped-indices.py`: clone sessions3 + ECS templates for `<prefix>g*_sessions3-*` (re-applyable,
+  `_meta` preserved, `--update-existing`), viewer `queryExtraIndices` line, `list`, `retention --days N`.
+- Coordinator delete job: dedicated groups are dropped by index name (re-checked under the group lock,
+  groups with a deleting member are never assigned/rebalanced into), shared groups get delete_by_query on
+  the group indices only (+ shared indices), optional expunge forcemerge; `tests/delete_grouped_es.rs`.
+- node = interface (`if-<id>`): stats `<node>`, files `<node>-<num>`, `sequence fn-<node>`, dstats
+  `<node>-<slot>-<iv>` with `dstatsIntervals` — all per node, all removed by the delete job (verified e2e).
+- Stock-viewer e2e `e2e/grouped-e2e.sh`: coordinator (grouped) + lease worker + ark-ingest for 2 interfaces
+  in 2 groups, check.py PASS (time-range list, detail/packets/pcap/raw, tags on `x@` ids, stats/files per
+  node); delete of `ifa` drops group 1, then check.py PASS with `ifa` absent from viewer and ES
+  (sessions, files, stats, dstats, sequence). Parity after merging master: 905/905, 100.00%.
+- Deletion benchmark `bench/delete_bench.py` (5 M docs, 50 interfaces, 10 groups): see docs/DELETION.md.
+
 ## Next
 - Port protocol parsers against `src/parsers` (see ARCHITECTURE.md), starting with http, tls/certs, dns, smtp.
 - Shared parser helpers: ASN.1 BER, NTLM decode, basic magic sniffing.
