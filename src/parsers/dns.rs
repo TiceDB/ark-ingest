@@ -308,7 +308,95 @@ fn save_hosts(out: &mut Vec<u8>, set: &IndexSet<Vec<u8>>, key: &str) {
     out.extend_from_slice(b"],");
 }
 
+// ---- internal rules/WISE fields (arkime_field_by_exp_add_internal in dns.c) -------------------------
+
+use crate::fieldops::Internal;
+
+/// host, host.dns.nameserver, host.dns.mailserver, puny, status, opcode, query.type, query.class, query.host
+static INTERNALS: OnceLock<[Internal; 9]> = OnceLock::new();
+const I_HOST: usize = 0;
+const I_NS: usize = 1;
+const I_MX: usize = 2;
+const I_PUNY: usize = 3;
+const I_STATUS: usize = 4;
+const I_OPCODE: usize = 5;
+const I_QTYPE: usize = 6;
+const I_QCLASS: usize = 7;
+const I_QHOST: usize = 8;
+
+fn rules_set(s: &mut Session, which: usize, v: &[u8]) {
+    if let Some(i) = INTERNALS.get() {
+        crate::rules::internal_set(s, i[which], v);
+    }
+}
+
+fn collect(s: &Session, f: impl Fn(&Dns, &mut IndexSet<Vec<u8>>)) -> Option<Vec<Vec<u8>>> {
+    let fl = s.field(F.get()?.dns)?;
+    let crate::field::FieldVal::Object(m) = &fl.val else { return None };
+    let mut set = IndexSet::new();
+    for o in m.values() {
+        if let Some(d) = o.as_any().and_then(|a| a.downcast_ref::<Dns>()) {
+            f(d, &mut set);
+        }
+    }
+    Some(set.into_iter().collect())
+}
+
+fn getcb_host(s: &Session) -> Option<Vec<Vec<u8>>> {
+    collect(s, |d, o| {
+        if let Some(h) = &d.query.hostname {
+            o.insert(h.clone());
+        }
+        o.extend(d.hosts.iter().cloned());
+    })
+}
+fn getcb_ns(s: &Session) -> Option<Vec<Vec<u8>>> {
+    collect(s, |d, o| o.extend(d.ns_hosts.iter().cloned()))
+}
+fn getcb_mx(s: &Session) -> Option<Vec<Vec<u8>>> {
+    collect(s, |d, o| o.extend(d.mx_hosts.iter().cloned()))
+}
+fn getcb_puny(s: &Session) -> Option<Vec<Vec<u8>>> {
+    collect(s, |d, o| o.extend(d.puny.iter().cloned()))
+}
+fn getcb_status(s: &Session) -> Option<Vec<Vec<u8>>> {
+    collect(s, |d, o| {
+        if let Some(r) = d.rcode {
+            o.insert(r.as_bytes().to_vec());
+        }
+    })
+}
+fn getcb_opcode(s: &Session) -> Option<Vec<Vec<u8>>> {
+    collect(s, |d, o| {
+        o.insert(d.query.opcode.as_bytes().to_vec());
+    })
+}
+fn getcb_qtype(s: &Session) -> Option<Vec<Vec<u8>>> {
+    collect(s, |d, o| {
+        if let Some(t) = d.query.typ {
+            o.insert(t.as_bytes().to_vec());
+        }
+    })
+}
+fn getcb_qclass(s: &Session) -> Option<Vec<Vec<u8>>> {
+    collect(s, |d, o| {
+        if let Some(t) = d.query.class {
+            o.insert(t.as_bytes().to_vec());
+        }
+    })
+}
+fn getcb_qhost(s: &Session) -> Option<Vec<Vec<u8>>> {
+    collect(s, |d, o| {
+        if let Some(h) = &d.query.hostname {
+            o.insert(h.clone());
+        }
+    })
+}
+
 impl FieldObject for Dns {
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
     fn key(&self) -> Vec<u8> {
         let q = &self.query;
         obj_key(q.packet_uid, q.opcode_id, q.class_id, q.type_id, q.host())
@@ -614,8 +702,18 @@ fn add_host(s: &mut Session, dns: &mut Dns, which: HostSet, json_len: &mut u32, 
     };
     if set.insert(host.clone()) {
         *json_len += HOST_IP_JSON_LEN;
+        rules_set(s, match which {
+            HostSet::Hosts => I_HOST,
+            HostSet::Ns => I_NS,
+            HostSet::Mx => I_MX,
+        }, &host);
     }
+    let np = dns.puny.len();
     add_puny(dns, string);
+    if dns.puny.len() > np {
+        let p = dns.puny.last().unwrap().clone();
+        rules_set(s, I_PUNY, &p);
+    }
     Some(host)
 }
 
@@ -832,14 +930,29 @@ pub fn dns_parser(s: &mut Session, kind: u8, data: &[u8]) {
             rcode: None,
             header_flags: 0,
         };
+        let mut sets: Vec<(usize, Vec<u8>)> = vec![(I_OPCODE, dns.query.opcode.as_bytes().to_vec())];
+        if let Some(c) = dns.query.class {
+            sets.push((I_QCLASS, c.as_bytes().to_vec()));
+        }
+        if let Some(t) = dns.query.typ {
+            sets.push((I_QTYPE, t.as_bytes().to_vec()));
+        }
         if let Some(h) = &hostname {
             if utf8_validate(crate::field::c_strndup(h).as_slice()) && dns.hosts.insert(crate::field::c_strndup(h)) {
                 json_len += HOST_IP_JSON_LEN;
+                sets.push((I_HOST, crate::field::c_strndup(h)));
             }
             add_puny(&mut dns, &raw_name);
+            if let Some(p) = dns.puny.last() {
+                sets.push((I_PUNY, p.clone()));
+            }
+            sets.push((I_QHOST, h.clone()));
         }
         if !s.add_object(fid, Box::new(dns), json_len) {
             return;
+        }
+        for (w, v) in sets {
+            rules_set(s, w, &v);
         }
     }
 
@@ -871,6 +984,7 @@ pub fn dns_parser(s: &mut Session, kind: u8, data: &[u8]) {
 
     let mut rcode_id = (data[3] & 0xf) as usize;
     dns.rcode = Some(RCODES[rcode_id]);
+    rules_set(s, I_STATUS, RCODES[rcode_id].as_bytes());
     let parse_all = f().parse_all;
 
     'records: for (rt, &record_num) in counts.iter().enumerate() {
@@ -1245,6 +1359,20 @@ pub fn init(c: &mut ParserInit) {
     use flags::*;
     let parse_all = c.cfg.raw.boolean("parseDNSRecordAll", false);
     let output_answers = c.cfg.raw.boolean("dnsOutputAnswers", true);
+    {
+        use crate::fieldops::add_internal as ai;
+        let _ = INTERNALS.set([
+            ai("dns.host", getcb_host),
+            ai("host.dns.nameserver", getcb_ns),
+            ai("host.dns.mailserver", getcb_mx),
+            ai("dns.puny", getcb_puny),
+            ai("dns.status", getcb_status),
+            ai("dns.opcode", getcb_opcode),
+            ai("dns.query.type", getcb_qtype),
+            ai("dns.query.class", getcb_qclass),
+            ai("dns.query.host", getcb_qhost),
+        ]);
+    }
 
     // arkime_field_object_register("dns", "DNS Query/Responses", ...)
     let dns = c.fields.define("dns", "notreal", "dns", "dns", "dns", "DNS Query/Responses", Object, CNT | NODB);
