@@ -23,6 +23,11 @@ The Arkime C sources at `da152a668` are the spec; every module names the C file 
 | `parsers/` | `parsers.c` + parsers | Classifier/parser framework and protocol parsers |
 | `engine.rs` | `main.c` | Wiring: reader -> decoder -> shard -> `DocSink`; global init |
 | `writer.rs` | `writer-simple.c`, `writer-inplace.c` | PCAP storage: `Storage` (the shard's `PcapWriter`) decides per input file in place vs rewrite (`pcapWriteMethod` inplace/rewrite/auto) and writes Arkime writer-simple files through `crates/arkime-pcap` |
+| `fieldops.rs` | `field.c` 1639-1966 | Field ops (`FieldExpr=value`), pseudo-fields `_dontSaveSPI` ... `_maxPackets`, int ops `=N`/`<N`/`>N`/`min`/`max`, `[custom-fields-remap]`, internal rule fields (`ip.src`, `port.dst`, `tcpflags.*`, `<f>.cnt`, parser-registered `cert.alt`/`dns.host`...), `_dropBy*` drop hash |
+| `rules.rs` | `rules.c` | Rules YAML (libyaml event API via unsafe-libyaml), all `when` types + `everyPacket`, fieldSet index, `dontSaveBPFs`/`minPacketsSaveBPFs` |
+| `bpf.rs` | `rules.c` (pcap_compile/bpf_filter) | libpcap's compiler loaded with `dlopen` only when a BPF is configured; classic-BPF interpreter in Rust |
+| `ipconf.rs`, `iptrie.rs` | `config.c`, `db.c`, `packet.c`, `patricia.c` | `[override-ips]` (geo/asn/rir/tags/ops at save), `[packet-drop-ips]` (decoder discard `ip_dropped`), extraOps (`--op`), prefix tables |
+| `wise.rs` | `plugins/wise.c` | WISE v2 client: bootstrap, batching, cache, runtime fields, lossless retry/hold |
 | `esout.rs` | `db.c`, `writer-inplace.c` | ES mode: template check, fields load/register (`arkime_fields.tsv`), sequence, in-place files docs, session sink (`crates/es-sink`), stats/dstats thread; dry-run sink |
 
 Modes (`main.rs`): `--tests` (Arkime test JSON), `--dryrun` (ES documents built and discarded), default ES.
@@ -149,3 +154,36 @@ scripts/parity.sh --show 10 --only aerospike,dns-tcp         # per-file diffs
 ```
 Outputs go to `out/parity/<name>.raw` and `out/parity-summary.json`.
 `compare.py` matches sessions by identity and breaks ties by first `packetPos` (Arkime's flush order is hash order).
+
+## Rules, field ops, WISE (Phase 8)
+
+Hooks (all no-ops unless configured, so default output is unchanged):
+* `Shard::process_packet`: `_dropBy*` drop hash (TCP, before the session lookup), `extraTags`/`class:<nodeClass>`/extraOps +
+  `rules::session_create` on new sessions, sessionSetup rules (first packet per direction while `stopSaving` is unset),
+  everyPacket rules.
+* `Session::add_*`: fieldSet rules for fields used by fieldSet rules (`rules::field_set_enabled`); parsers report
+  values of their internal fields with `rules::internal_set` (certs `cert.alt`, dns `dns.host` ...; register them with
+  `fieldops::add_internal(exp, getter)` and `FieldObject::as_any` for the getter).
+* `parsers::classify_*`: afterClassify rules. `db::save_session`: override-ips lookups (tags/ops) during GEO lookups.
+* Saves: `parsers_save` -> Python pre_save -> WISE `pre_save` (lookups; cached answers applied immediately) ->
+  beforeMiddleSave/beforeFinalSave rules -> document.
+
+Outstanding-query holds: a final save with WISE lookups outstanding (`Session::wise_outstanding`) is *parked*: the
+session is detached from the table/queues, TCP buffers freed; only the document state (fields, parsers until their
+free) waits. When the last answer arrives it goes through the Python hold (`SessionHooks::hold`), then
+`finish_save` (beforeFinalSave rules, document, parser free). Mid-save lookups are tracked by token in `wise_live`
+and land in the next segment (like Arkime). Results are polled once per packet (`process_commands`); the 1 s batch
+timer is driven from there; `wiseMaxParked` (default 100000) parked documents block the packet loop (back-pressure);
+end of input waits for all answers.
+
+WISE requests run on `wiseMaxConns` worker threads (ureq); a failing request (connect error, non-200, malformed reply)
+is retried with exponential backoff (100 ms .. 5 s) until `wiseMaxHold` seconds (default 600) since it was created,
+then its waiters get `wise-failed`. Field definitions in replies create fields at runtime: the registry is
+copy-on-write (`field::define_runtime`, old snapshots leaked so `&'static` references stay valid); ES mode registers
+them in `<prefix>fields` through `field::on_new_field`.
+
+Parity tooling: `oracle/rules/gen.sh golden|ours` (upstream `--tests` with `oracle/rules/rules.ini.in`),
+`oracle/wise/run-wise.sh start` (stock wiseService.js with file sources in `oracle/wise/data`),
+`oracle/wise/gen.sh golden|golden-base|ours` (upstream needs ES mode: capture `--tests` implies dryRun, which
+disables wise.so), `oracle/delta.py` (compares the *feature delta* per session, independent of base differences),
+`oracle/wise/robustness-test.sh` (outage + slow/flaky server).
