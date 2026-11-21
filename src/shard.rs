@@ -87,6 +87,8 @@ pub struct ShardLive {
     pub unspillable: AtomicU64,
     pub unspillable_bytes: AtomicU64,
     pub unspillable_total: AtomicU64,
+    /// sessions in RAM that could be spilled
+    pub resident: AtomicU64,
     /// totals: spill writes / restores
     pub spill_writes: AtomicU64,
     pub spill_restores: AtomicU64,
@@ -112,6 +114,7 @@ impl ShardLive {
             t.unspillable += g(&l.unspillable);
             t.unspillable_bytes += g(&l.unspillable_bytes);
             t.unspillable_total += g(&l.unspillable_total);
+            t.resident += g(&l.resident);
             t.spill_writes += g(&l.spill_writes);
             t.spill_restores += g(&l.spill_restores);
         }
@@ -134,6 +137,7 @@ pub struct ShardTotals {
     pub unspillable: u64,
     pub unspillable_bytes: u64,
     pub unspillable_total: u64,
+    pub resident: u64,
     pub spill_writes: u64,
     pub spill_restores: u64,
 }
@@ -345,6 +349,7 @@ impl Shard {
         l.unspillable.store(self.pinned, Relaxed);
         l.unspillable_bytes.store(self.pinned_bytes, Relaxed);
         l.unspillable_total.store(self.pinned_total, Relaxed);
+        l.resident.store(self.resident.count as u64, Relaxed);
         l.spill_writes.store(self.spill_writes, Relaxed);
         l.spill_restores.store(self.spill_restores, Relaxed);
     }
