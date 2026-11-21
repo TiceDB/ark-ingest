@@ -17,7 +17,7 @@ mod packetpos;
 mod reader;
 mod writer;
 
-pub use crypto::{EncryptionInfo, Kek, KeyMaterial};
+pub use crypto::{DekEncoding, EncryptionInfo, Kek, KeyMaterial};
 pub use filesdoc::{arkime_file_name, files_close_update, files_doc, files_doc_id, FileDocParams};
 pub use packetpos::{decode_packet_pos, PacketPosEncoder, PacketPosError, PacketPosMode};
 pub use reader::PcapReader;
