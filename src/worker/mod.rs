@@ -152,6 +152,7 @@ pub fn main(args: &[String]) -> i32 {
         shutdown: &SHUTDOWN,
         budget_released: Mutex::new(HashSet::new()),
         fields_done: Mutex::new(HashSet::new()),
+        late_handed_back: Mutex::new(HashSet::new()),
     });
     eprintln!("INFO - worker {worker_id} class {class} streams {streams} coordinator {coord_url}");
     let active = Arc::new(AtomicUsize::new(0));

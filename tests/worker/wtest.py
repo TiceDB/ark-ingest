@@ -613,8 +613,119 @@ def test_multi(n_if=20, files_per=3, kills=8):
         ref.cleanup()
 
 
+def test_late():
+    """Late files: lateFilePolicy=separate (tag late-data) and reparse-window (coordinator re-parse job)."""
+    mash, mixed = inputs()
+    env = Env('late', 'wklate')
+    try:
+        d = f'{env.dir}/in'
+        sh(sys.executable, MK, 'split', mixed, f'{d}/p', '4')
+        parts = sorted(glob.glob(f'{d}/p*.pcap'))
+        ok = True
+        for iface, pol in (('sep', 'separate'), ('rpw', 'reparse-window')):
+            # copies per interface (dupScope=global would skip the second interface's files)
+            mine = []
+            for p in parts:
+                cp = f'{d}/{iface}-' + os.path.basename(p)
+                with open(p, 'rb') as a, open(cp, 'wb') as b:
+                    b.write(a.read())
+                    b.write(iface.encode())  # trailing bytes: different content, counted as file tail
+                mine.append(cp)
+            env.submit(iface, mine[1])
+            r = requests.patch(f'{env.url}/v1/interfaces/{iface}', json={'policies': {'lateFilePolicy': pol, 'lateSlackSeconds': 0}})
+            assert r.ok, r.text
+            for i, p in enumerate(mine[2:]):
+                env.submit(iface, p, final=i == len(mine) - 3)
+            env.start_worker(f'w-{iface}')
+            env.wait_idle([iface])
+            before = es_docs('wklate', f'if-{iface}')
+            env.submit(iface, mine[0], final=True)  # older than everything already finalized
+            env.wait_idle([iface], timeout=300)
+            after = es_docs('wklate', f'if-{iface}')
+            late = [s for s in after.values() if 'late-data' in s.get('tags', [])]
+            jobs = [j for j in requests.get(f'{env.url}/v1/jobs').json().get('jobs', []) if j.get('interface') == iface and j['kind'] == 'reparse']
+            new = len(after) - len(before)
+            if pol == 'separate':
+                ok &= check('late/separate', len(late) > 0 and len(late) == new and not jobs, f'{new} new docs, {len(late)} tagged late-data')
+            else:
+                done = [j for j in jobs if j['state'] == 'done']
+                ok &= check('late/reparse-window', len(done) == 1 and not late and new > 0,
+                            f'jobs={[(j["id"], j["state"], j["progress"]) for j in jobs]} new docs={new} late-tagged={len(late)}')
+        ok &= check('late/ledger', not ledger_ok(env, allowed=('done', 'done_with_warnings')), f'bad={ledger_ok(env, allowed=("done", "done_with_warnings"))}')
+        return ok
+    finally:
+        env.cleanup()
+
+
+def test_drafts():
+    """drafts=true (draftAfter=0): held sessions get ingest-draft docs, replaced by the final docs."""
+    mash, mixed = inputs()
+    env = Env('drafts', 'wkdraft', extra_cfg='drafts=true\ndraftAfter=0')
+    try:
+        d = f'{env.dir}/in'
+        sh(sys.executable, MK, 'split', mixed, f'{d}/p', '3')
+        parts = sorted(glob.glob(f'{d}/p*.pcap'))
+        run_single(env, 'ref', [mixed])
+        want = norm_content(es_docs('wkdraft', 'if-ref'))
+        for p in parts[:2]:
+            env.submit('dr', p)
+        env.start_worker('w-dr', '--max-files', '1')
+        t0 = time.time()
+        while time.time() - t0 < 120 and not all(f['status'] == 'done' for f in env.files('dr')):
+            time.sleep(0.5)
+        time.sleep(2)
+        mid = es_docs('wkdraft', 'if-dr')
+        drafts = sum(1 for s in mid.values() if 'ingest-draft' in s.get('tags', []))
+        env.submit('dr', parts[2], final=True)
+        env.wait_idle(['dr'])
+        got = es_docs('wkdraft', 'if-dr')
+        left = sum(1 for s in got.values() if 'ingest-draft' in s.get('tags', []))
+        x, y = diff_multisets(want, norm_content(got))
+        return check('drafts', drafts > 0 and left == 0 and x == 0 and y == 0, f'drafts while held={drafts} left after final={left} only-ref={x} only-drafted={y}')
+    finally:
+        env.cleanup()
+
+
+def test_sigterm():
+    """SIGTERM mid-file: checkpoint + release within the grace period; the next worker resumes; same docs."""
+    mash, mixed = inputs()
+    env = Env('sigterm', 'wkterm', ttl=60)
+    try:
+        big = data('mixed60.pcap', 'slice', '/home/ubuntu/bench-data/mixed.pcap', f'{DATA}/mixed60.pcap', '60')
+        run_single(env, 'ref', [big])
+        want = norm_content(es_docs('wkterm', 'if-ref'))
+        d = f'{env.dir}/in'
+        sh(sys.executable, MK, 'split', big, f'{d}/p', '2')
+        parts = sorted(glob.glob(f'{d}/p*.pcap'))
+        for i, p in enumerate(parts):
+            env.submit('t', p, final=i == len(parts) - 1)
+        terms = 0
+        for k in range(3):
+            env.start_worker('w-t', '--max-files', '1')
+            logp = f'{env.dir}/logs/w-t.log'
+            n0 = open(logp).read().count('INFO - lease t ')
+            while open(logp).read().count('INFO - lease t ') == n0:
+                time.sleep(0.02)
+            time.sleep(0.3)
+            t0 = time.time()
+            env.kill('w-t', signal.SIGTERM)
+            terms += 1
+            dt = time.time() - t0
+            log(f'sigterm {k}: exit after {dt:.2f}s')
+        env.start_worker('w-t')
+        env.wait_idle(['t'])  # ttl=60: only works if the leases were released, not expired
+        got = norm_content(es_docs('wkterm', 'if-t'))
+        logtxt = open(f'{env.dir}/logs/w-t.log').read()
+        rel = logtxt.count('lease released (shutdown)')
+        x, y = diff_multisets(want, got)
+        return check('sigterm', x == 0 and y == 0 and rel >= 1, f'{terms} SIGTERMs, {rel} released with a checkpoint, only-ref={x} only-got={y}')
+    finally:
+        env.cleanup()
+
+
 TESTS = {'split': test_split, 'chaos': test_chaos, 'dups': test_dups, 'overlap': test_overlap,
-         'finalize': test_finalize, 'multi': test_multi}
+         'finalize': test_finalize, 'multi': test_multi, 'late': test_late, 'drafts': test_drafts,
+         'sigterm': test_sigterm}
 
 
 def main():

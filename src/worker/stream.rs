@@ -39,6 +39,8 @@ pub struct Ctx {
     pub budget_released: Mutex<HashSet<String>>,
     /// ES prefixes whose fields were registered by this process.
     pub fields_done: Mutex<HashSet<String>>,
+    /// Late files handed back for a re-parse window (a second time they are processed separately).
+    pub late_handed_back: Mutex<HashSet<i64>>,
 }
 
 // ------------------------------------------------------------------------------- state
@@ -723,10 +725,16 @@ impl<'a> Run<'a> {
             }
             return Ok(());
         }
-        let late = g.iter().any(|f| f.late) && self.lease.kind != "reparse";
-        if late && self.pol.late == LatePolicy::ReparseWindow {
-            let from = g.iter().filter_map(|f| f.first_ts).min().unwrap_or(0) as f64 / 1e9;
-            let to = g.iter().filter_map(|f| f.last_ts.or(f.first_ts)).max().unwrap_or(0) as f64 / 1e9;
+        let late = g.iter().any(|f| f.late) && self.lease.kind != "reparse" && !self.in_late;
+        let handed_back = g.iter().any(|f| self.ctx.late_handed_back.lock().unwrap().contains(&f.file_id));
+        if handed_back {
+            eprintln!("WARNING - {}: late file(s) came back after a re-parse request; processing them as a separate mini-stream", self.lease.stream);
+        }
+        if late && self.pol.late == LatePolicy::ReparseWindow && !handed_back {
+            // whole seconds, widened (the API takes float seconds)
+            let from = (g.iter().filter_map(|f| f.first_ts).min().unwrap_or(0).div_euclid(1_000_000_000) - 1) as f64;
+            let to = (g.iter().filter_map(|f| f.last_ts.or(f.first_ts)).max().unwrap_or(0).div_euclid(1_000_000_000) + 2) as f64;
+            self.ctx.late_handed_back.lock().unwrap().extend(g.iter().map(|f| f.file_id));
             for f in g {
                 self.results.push(json!({"file_id": f.file_id, "status": "queued"}));
                 self.st.progress.push(FileProg { file_id: f.file_id, idx: u32::MAX, records: 0, done: true, result: Some(json!({"file_id": f.file_id, "status": "queued"}).to_string()) });
