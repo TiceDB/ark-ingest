@@ -1,0 +1,488 @@
+//! Streaming pcap / pcapng readers with exact per-record file offsets
+//! (capture/reader-scheme.c). Inputs may be gzip or zstd compressed.
+//!
+//! Records never panic on garbage: truncated tails are dropped (and counted),
+//! oversized records (> 0xffff) are skipped like Arkime, corrupt pcapng blocks end the file.
+
+use std::fs::File;
+use std::io::{self, BufReader, Read};
+
+pub const PACKET_MAX_LEN: u32 = 0xffff;
+
+#[derive(Debug, Clone)]
+pub struct Record {
+    pub ts_sec: i64,
+    pub ts_usec: i64,
+    pub data: Vec<u8>,
+    /// Byte offset of the record header (pcap) / block (pcapng) in the uncompressed file.
+    pub pos: u64,
+    /// Data link type for this record (DLT value as Arkime uses it).
+    pub dlt: u32,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct ReaderStats {
+    pub records: u64,
+    pub skipped_oversize: u64,
+    pub truncated_tail_bytes: u64,
+    pub caplen_lt_len: u64,
+    pub error: Option<String>,
+}
+
+/// Open a file (plain, .gz or .zst detected by magic) as a byte stream.
+pub fn open_input(path: &str) -> io::Result<Box<dyn Read + Send>> {
+    let mut f = File::open(path)?;
+    let mut magic = [0u8; 4];
+    let n = read_full(&mut f, &mut magic)?;
+    drop(f);
+    let f = BufReader::with_capacity(1 << 20, File::open(path)?);
+    if n >= 2 && magic[0] == 0x1f && magic[1] == 0x8b {
+        return Ok(Box::new(BufReader::with_capacity(1 << 20, flate2::read::MultiGzDecoder::new(f))));
+    }
+    if n >= 4 && magic == [0x28, 0xb5, 0x2f, 0xfd] {
+        return Ok(Box::new(BufReader::with_capacity(1 << 20, zstd::stream::read::Decoder::new(File::open(path)?)?)));
+    }
+    Ok(Box::new(f))
+}
+
+fn read_full<R: Read + ?Sized>(r: &mut R, buf: &mut [u8]) -> io::Result<usize> {
+    let mut n = 0;
+    while n < buf.len() {
+        match r.read(&mut buf[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(n)
+}
+
+/// linktype -> DLT mapping used for pcapng (packet.c arkime_packet_linktype_to_dlt, Linux values).
+pub fn linktype_to_dlt(lt: u32) -> u32 {
+    if lt <= 10 {
+        return lt;
+    }
+    match lt {
+        100 => 11, // ATM_RFC1483
+        101 => 12, // RAW
+        102 => 15, // SLIP_BSDOS
+        103 => 16, // PPP_BSDOS
+        104 => 104,
+        106 => 19,
+        50 => 50,
+        51 => 51,
+        246 => 246,
+        258 => 258,
+        o => o,
+    }
+}
+
+struct Iface {
+    dlt: u32,
+    tsresol: u64,
+}
+
+enum Kind {
+    Unknown,
+    Pcap { swap: bool, nano: bool, dlt: u32 },
+    PcapNg { swap: bool, ifaces: Vec<Iface> },
+    Done,
+}
+
+pub struct PcapReader {
+    r: Box<dyn Read + Send>,
+    pos: u64,
+    kind: Kind,
+    pub stats: ReaderStats,
+    pub read_truncated_packets: bool,
+}
+
+impl PcapReader {
+    pub fn new(r: Box<dyn Read + Send>) -> Self {
+        PcapReader { r, pos: 0, kind: Kind::Unknown, stats: ReaderStats::default(), read_truncated_packets: true }
+    }
+
+    pub fn open(path: &str) -> io::Result<Self> {
+        Ok(Self::new(open_input(path)?))
+    }
+
+    /// Read exactly n bytes; returns the number actually read (short on EOF).
+    fn take(&mut self, buf: &mut [u8]) -> usize {
+        let n = read_full(&mut self.r, buf).unwrap_or(0);
+        self.pos += n as u64;
+        n
+    }
+
+    fn skip(&mut self, mut n: u64) -> u64 {
+        let mut tmp = [0u8; 8192];
+        let mut done = 0;
+        while n > 0 {
+            let k = n.min(tmp.len() as u64) as usize;
+            let got = self.take(&mut tmp[..k]);
+            done += got as u64;
+            if got < k {
+                break;
+            }
+            n -= k as u64;
+        }
+        done
+    }
+
+    fn fail(&mut self, msg: String) -> Option<Record> {
+        if self.stats.error.is_none() {
+            self.stats.error = Some(msg);
+        }
+        self.kind = Kind::Done;
+        None
+    }
+
+    fn start(&mut self) -> Option<()> {
+        let mut h = [0u8; 24];
+        let n = self.take(&mut h);
+        if n >= 4 && h[..4] == [0x0a, 0x0d, 0x0d, 0x0a] {
+            if n < 12 {
+                self.kind = Kind::Done;
+                return None;
+            }
+            let bom = u32::from_le_bytes([h[8], h[9], h[10], h[11]]);
+            let swap = match bom {
+                0x1A2B3C4D => false,
+                0x4D3C2B1A => true,
+                _ => {
+                    self.fail(format!("Invalid pcapNG byte_order_magic 0x{bom:08x}"));
+                    return None;
+                }
+            };
+            let tl = rd32(&h[4..8], swap);
+            if tl > 0xffff {
+                self.fail(format!("pcapNG block_total_length {tl} exceeds maximum"));
+                return None;
+            }
+            if (tl as u64) > n as u64 {
+                let rest = tl as u64 - n as u64;
+                if self.skip(rest) < rest {
+                    self.kind = Kind::Done;
+                    return None;
+                }
+            }
+            // A header shorter than 24 bytes is a malformed SHB; Arkime would still read 24.
+            self.kind = Kind::PcapNg { swap, ifaces: Vec::new() };
+            if tl < 24 {
+                return self.fail("pcapNG SHB too short".into()).map(|_| ());
+            }
+            return Some(());
+        }
+        if n < 24 {
+            self.kind = Kind::Done;
+            if n > 0 {
+                self.stats.truncated_tail_bytes += n as u64;
+            }
+            return None;
+        }
+        let magic = u32::from_le_bytes([h[0], h[1], h[2], h[3]]);
+        let (swap, nano) = match magic {
+            0xa1b2c3d4 => (false, false),
+            0xd4c3b2a1 => (true, false),
+            0xa1b23c4d => (false, true),
+            0x4d3cb2a1 => (true, true),
+            _ => {
+                self.fail(format!("Unknown magic {magic:x}"));
+                return None;
+            }
+        };
+        let dlt = rd32(&h[20..24], swap);
+        self.kind = Kind::Pcap { swap, nano, dlt };
+        Some(())
+    }
+
+    pub fn next_record(&mut self) -> Option<Record> {
+        loop {
+            match self.kind {
+                Kind::Unknown => {
+                    self.start()?;
+                }
+                Kind::Done => return None,
+                Kind::Pcap { swap, nano, dlt } => return self.next_pcap(swap, nano, dlt),
+                Kind::PcapNg { .. } => {
+                    if let Some(r) = self.next_ng() {
+                        return Some(r);
+                    }
+                    if matches!(self.kind, Kind::Done) {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+
+    fn next_pcap(&mut self, swap: bool, nano: bool, dlt: u32) -> Option<Record> {
+        loop {
+            let start = self.pos;
+            let mut h = [0u8; 16];
+            let n = self.take(&mut h);
+            if n < 16 {
+                self.stats.truncated_tail_bytes += n as u64;
+                self.kind = Kind::Done;
+                return None;
+            }
+            let sec = rd32(&h[0..4], swap) as i64;
+            let mut usec = rd32(&h[4..8], swap) as i64;
+            let caplen = rd32(&h[8..12], swap);
+            let len = rd32(&h[12..16], swap);
+            if nano {
+                usec /= 1000;
+            }
+            if caplen != len {
+                self.stats.caplen_lt_len += 1;
+            }
+            if caplen > PACKET_MAX_LEN {
+                self.stats.skipped_oversize += 1;
+                let got = self.skip(caplen as u64);
+                if got < caplen as u64 {
+                    self.stats.truncated_tail_bytes += 16 + got;
+                    self.kind = Kind::Done;
+                    return None;
+                }
+                continue;
+            }
+            let mut data = vec![0u8; caplen as usize];
+            let got = self.take(&mut data);
+            if got < caplen as usize {
+                self.stats.truncated_tail_bytes += 16 + got as u64;
+                self.kind = Kind::Done;
+                return None;
+            }
+            self.stats.records += 1;
+            return Some(Record { ts_sec: sec, ts_usec: usec, data, pos: start, dlt });
+        }
+    }
+
+    fn next_ng(&mut self) -> Option<Record> {
+        let Kind::PcapNg { swap, .. } = self.kind else { return None };
+        let start = self.pos;
+        let mut h = [0u8; 8];
+        let n = self.take(&mut h);
+        if n < 8 {
+            self.stats.truncated_tail_bytes += n as u64;
+            self.kind = Kind::Done;
+            return None;
+        }
+        let btype = rd32(&h[0..4], swap);
+        let tl = rd32(&h[4..8], swap);
+        if tl < 12 {
+            return self.fail(format!("Invalid block_total_length {tl} in pcapNG file"));
+        }
+        if tl > i32::MAX as u32 {
+            return self.fail(format!("block_total_length {tl} too large in pcapNG file"));
+        }
+        let block_size = (tl - 8) as u64;
+        if block_size > 0xffff {
+            if self.skip(block_size) < block_size {
+                self.kind = Kind::Done;
+            }
+            return None;
+        }
+        let mut body = vec![0u8; block_size as usize];
+        let got = self.take(&mut body);
+        if got < body.len() {
+            self.stats.truncated_tail_bytes += 8 + got as u64;
+            self.kind = Kind::Done;
+            return None;
+        }
+        let Kind::PcapNg { ref mut ifaces, .. } = self.kind else { return None };
+        match btype {
+            6 => {
+                if block_size < 24 {
+                    return self.fail(format!("Invalid EPB block size {block_size} in pcapNG file"));
+                }
+                let ifid = rd32(&body[0..4], swap) as usize;
+                let tsh = rd32(&body[4..8], swap) as u64;
+                let tsl = rd32(&body[8..12], swap) as u64;
+                let caplen = rd32(&body[12..16], swap);
+                if caplen > PACKET_MAX_LEN || caplen as u64 > block_size - 20 - 4 {
+                    self.stats.skipped_oversize += 1;
+                    return None;
+                }
+                let (dlt, tsresol) = match ifaces.get(ifid).or(ifaces.last()) {
+                    Some(i) => (i.dlt, i.tsresol),
+                    None => (0, 1_000_000),
+                };
+                let ts = (tsh << 32) | tsl;
+                let sec = (ts / tsresol) as i64;
+                let usec = ((ts % tsresol).wrapping_mul(1_000_000) / tsresol) as i64;
+                self.stats.records += 1;
+                Some(Record { ts_sec: sec, ts_usec: usec, data: body[20..20 + caplen as usize].to_vec(), pos: start, dlt })
+            }
+            3 => {
+                if block_size < 8 {
+                    return None;
+                }
+                let orig = rd32(&body[0..4], swap);
+                let padded = (block_size - 4 - 4) as u32;
+                let caplen = orig.min(padded);
+                if caplen > PACKET_MAX_LEN {
+                    return None;
+                }
+                let dlt = ifaces.last().map(|i| i.dlt).unwrap_or(0);
+                self.stats.records += 1;
+                Some(Record { ts_sec: 0, ts_usec: 0, data: body[4..4 + caplen as usize].to_vec(), pos: start, dlt })
+            }
+            1 => {
+                if block_size < 8 {
+                    return self.fail(format!("Invalid IDB block size {block_size} in pcapNG file"));
+                }
+                let lt = if swap { u16::from_be_bytes([body[0], body[1]]) } else { u16::from_le_bytes([body[0], body[1]]) } as u32;
+                let mut tsresol: u64 = 1_000_000;
+                let end = body.len().saturating_sub(4);
+                let mut o = 8;
+                while o + 4 <= end {
+                    let rt = u16::from_le_bytes([body[o], body[o + 1]]);
+                    let rl = u16::from_le_bytes([body[o + 2], body[o + 3]]);
+                    o += 4;
+                    if rt == 0 && rl == 0 {
+                        break;
+                    }
+                    let (ot, ol) = if swap { (rt.swap_bytes(), rl.swap_bytes()) } else { (rt, rl) };
+                    let ol = ol as usize;
+                    if o + ol > end {
+                        break;
+                    }
+                    if ot == 9 && ol >= 1 {
+                        let v = body[o];
+                        if v & 0x80 != 0 {
+                            tsresol = 1u64 << (v & 0x7f).min(63);
+                        } else {
+                            tsresol = 10u64.pow((v as u32).min(19));
+                        }
+                    }
+                    o += ol + ((4 - (ol & 3)) & 3);
+                }
+                ifaces.push(Iface { dlt: linktype_to_dlt(lt), tsresol });
+                None
+            }
+            0x0A0D0D0A => {
+                ifaces.clear();
+                None
+            }
+            _ => None,
+        }
+    }
+}
+
+#[inline]
+fn rd32(b: &[u8], swap: bool) -> u32 {
+    let v = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+    if swap { v.swap_bytes() } else { v }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pcap(swap: bool, nano: bool, recs: &[(&[u8], u32, u32)]) -> Vec<u8> {
+        let w = |v: u32| if swap { v.to_be_bytes() } else { v.to_le_bytes() };
+        let mut out = Vec::new();
+        out.extend_from_slice(&w(if nano { 0xa1b23c4d } else { 0xa1b2c3d4 }));
+        out.extend_from_slice(&[2, 0, 4, 0]);
+        out.extend_from_slice(&[0; 8]);
+        out.extend_from_slice(&w(65535));
+        out.extend_from_slice(&w(1));
+        for (d, s, u) in recs {
+            out.extend_from_slice(&w(*s));
+            out.extend_from_slice(&w(*u));
+            out.extend_from_slice(&w(d.len() as u32));
+            out.extend_from_slice(&w(d.len() as u32));
+            out.extend_from_slice(d);
+        }
+        out
+    }
+
+    fn all(bytes: Vec<u8>) -> (Vec<Record>, ReaderStats) {
+        let mut r = PcapReader::new(Box::new(std::io::Cursor::new(bytes)));
+        let mut v = Vec::new();
+        while let Some(x) = r.next_record() {
+            v.push(x);
+        }
+        (v, r.stats)
+    }
+
+    #[test]
+    fn classic_both_endians_and_offsets() {
+        for swap in [false, true] {
+            let (v, _) = all(pcap(swap, false, &[(b"abcd", 10, 5), (b"xy", 11, 7)]));
+            assert_eq!(v.len(), 2);
+            assert_eq!(v[0].pos, 24);
+            assert_eq!(v[1].pos, 24 + 16 + 4);
+            assert_eq!(v[1].ts_sec, 11);
+            assert_eq!(v[1].ts_usec, 7);
+            assert_eq!(v[0].dlt, 1);
+        }
+    }
+
+    #[test]
+    fn nanosecond() {
+        let (v, _) = all(pcap(false, true, &[(b"abcd", 10, 5000)]));
+        assert_eq!(v[0].ts_usec, 5);
+    }
+
+    #[test]
+    fn truncated_tail() {
+        let mut b = pcap(false, false, &[(b"abcd", 1, 0), (b"efgh", 2, 0)]);
+        b.truncate(b.len() - 2);
+        let (v, st) = all(b);
+        assert_eq!(v.len(), 1);
+        assert_eq!(st.truncated_tail_bytes, 18);
+    }
+
+    #[test]
+    fn pcapng_basic() {
+        let mut b = Vec::new();
+        // SHB
+        b.extend_from_slice(&0x0a0d0d0au32.to_le_bytes());
+        b.extend_from_slice(&28u32.to_le_bytes());
+        b.extend_from_slice(&0x1a2b3c4du32.to_le_bytes());
+        b.extend_from_slice(&[1, 0, 0, 0]);
+        b.extend_from_slice(&u64::MAX.to_le_bytes());
+        b.extend_from_slice(&28u32.to_le_bytes());
+        // IDB with tsresol 10^3
+        b.extend_from_slice(&1u32.to_le_bytes());
+        b.extend_from_slice(&28u32.to_le_bytes());
+        b.extend_from_slice(&1u16.to_le_bytes());
+        b.extend_from_slice(&0u16.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&9u16.to_le_bytes());
+        b.extend_from_slice(&1u16.to_le_bytes());
+        b.extend_from_slice(&[3, 0, 0, 0]);
+        b.extend_from_slice(&28u32.to_le_bytes());
+        // EPB
+        let epb_pos = b.len() as u64;
+        b.extend_from_slice(&6u32.to_le_bytes());
+        b.extend_from_slice(&36u32.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&1500u32.to_le_bytes());
+        b.extend_from_slice(&3u32.to_le_bytes());
+        b.extend_from_slice(&3u32.to_le_bytes());
+        b.extend_from_slice(&[1, 2, 3, 0]);
+        b.extend_from_slice(&36u32.to_le_bytes());
+        let (v, _) = all(b);
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].pos, epb_pos);
+        assert_eq!(v[0].ts_sec, 1);
+        assert_eq!(v[0].ts_usec, 500_000);
+        assert_eq!(v[0].data, vec![1, 2, 3]);
+        assert_eq!(v[0].dlt, 1);
+    }
+
+    #[test]
+    fn garbage_never_panics() {
+        for len in 0..64 {
+            let b: Vec<u8> = (0..len).map(|i| (i * 37 + 11) as u8).collect();
+            let _ = all(b.clone());
+            let mut ng = vec![0x0a, 0x0d, 0x0d, 0x0a];
+            ng.extend_from_slice(&b);
+            let _ = all(ng);
+        }
+    }
+}

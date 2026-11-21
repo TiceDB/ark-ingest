@@ -1,0 +1,276 @@
+//! Field registry (capture/field.c `arkime_field_define`) and per-session field values.
+
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
+use indexmap::{IndexMap, IndexSet};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FieldType {
+    Int,
+    IntArray,
+    IntArrayUnique,
+    IntHash,
+    IntGHash,
+    Str,
+    StrArray,
+    StrHash,
+    StrGHash,
+    Ip,
+    IpGHash,
+    Float,
+    FloatArray,
+    FloatGHash,
+    Object,
+}
+
+pub mod flags {
+    pub const CNT: u32 = 0x0001;
+    pub const SCORE: u32 = 0x0002;
+    pub const LINKED_SESSIONS: u32 = 0x0004;
+    pub const FORCE_UTF8: u32 = 0x0008;
+    pub const NODB: u32 = 0x0010;
+    pub const FAKE: u32 = 0x0020;
+    pub const DISABLED: u32 = 0x0040;
+    pub const NOSAVE: u32 = 0x0080;
+    pub const ECS_CNT: u32 = 0x0100;
+    pub const IPPRE: u32 = 0x0200;
+    pub const DIFF_FROM_LAST: u32 = 0x0400;
+}
+
+/// Index of a field in the registry. `FieldId::NONE` (e.g. returned for fake fields) is ignored by all add functions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FieldId(pub i32);
+
+impl Default for FieldId {
+    fn default() -> Self {
+        FieldId::NONE
+    }
+}
+
+impl FieldId {
+    pub const NONE: FieldId = FieldId(-1);
+    #[inline]
+    pub fn idx(self) -> Option<usize> {
+        if self.0 >= 0 { Some(self.0 as usize) } else { None }
+    }
+}
+
+/// Serializer for OBJECT fields (dns, cert, ...). Implementations append the JSON object (including braces).
+pub trait FieldObject: Send {
+    /// Equality/dedup key (Arkime's object hash+cmp).
+    fn key(&self) -> Vec<u8>;
+    /// Append the JSON representation of this object.
+    fn save(&self, out: &mut Vec<u8>);
+}
+
+#[derive(Clone, Debug)]
+pub struct FieldInfo {
+    pub expression: String,
+    pub db_full: String,
+    /// dbField with the group prefix removed (what is printed inside the group object).
+    pub db_field: String,
+    /// The part of the db name before the first '.', if any.
+    pub db_group: Option<String>,
+    pub group: String,
+    pub kind: String,
+    pub ftype: FieldType,
+    pub flags: u32,
+    pub pos: i32,
+}
+
+#[derive(Default)]
+pub struct FieldRegistry {
+    pub infos: Vec<FieldInfo>,
+    by_db: HashMap<String, usize>,
+    by_exp: HashMap<String, usize>,
+    /// Positions sorted by db_full (strcmp), the JSON emission order.
+    pub sorted: Vec<usize>,
+    pub protocol: FieldId,
+    pub tags: FieldId,
+    pub user: FieldId,
+}
+
+impl FieldRegistry {
+    pub fn new() -> Self {
+        FieldRegistry { protocol: FieldId::NONE, tags: FieldId::NONE, user: FieldId::NONE, ..Default::default() }
+    }
+
+    fn valid_name(name: &str) -> bool {
+        !name.is_empty() && name.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-' | b'@'))
+    }
+
+    /// `arkime_field_define`. Returns `FieldId::NONE` for FAKE fields (they only exist in the viewer).
+    #[allow(clippy::too_many_arguments)]
+    pub fn define(&mut self, group: &str, kind: &str, expression: &str, _friendly: &str, db: &str, _help: &str, ftype: FieldType, flags: u32) -> FieldId {
+        if !Self::valid_name(expression) || !Self::valid_name(db) {
+            eprintln!("ERROR - Ignoring field '{expression}' db '{db}'");
+            return FieldId::NONE;
+        }
+        if flags & flags::FAKE != 0 {
+            // Fake fields are only advertised to the viewer; an existing real field keeps its slot.
+            if let Some(&i) = self.by_db.get(db) {
+                return FieldId(self.infos[i].pos);
+            }
+            return FieldId::NONE;
+        }
+        if let Some(&i) = self.by_db.get(db) {
+            // Once storage is assigned the type/flags can't change.
+            return FieldId(self.infos[i].pos);
+        }
+        let (db_group, db_field) = match db.find('.') {
+            Some(d) => (Some(db[..d].to_string()), db[d + 1..].to_string()),
+            None => (None, db.to_string()),
+        };
+        let pos = self.infos.len();
+        self.infos.push(FieldInfo {
+            expression: expression.to_string(),
+            db_full: db.to_string(),
+            db_field,
+            db_group,
+            group: group.to_string(),
+            kind: kind.to_string(),
+            ftype,
+            flags,
+            pos: pos as i32,
+        });
+        self.by_db.insert(db.to_string(), pos);
+        self.by_exp.insert(expression.to_string(), pos);
+        FieldId(pos as i32)
+    }
+
+    /// `arkime_field_define_text` style definition (`kind:...;db:...;count:true;...`).
+    pub fn define_text(&mut self, field: Option<&str>, text: &str) -> FieldId {
+        let mut field = field.map(|s| s.to_string());
+        let (mut kind, mut db, mut group) = (None, None, None);
+        let (mut count, mut nolinked, mut noutf8, mut fake) = (false, false, false, false);
+        for e in text.split(';') {
+            let Some((k, v)) = e.split_once(':') else { continue };
+            match k {
+                "field" => field = Some(v.to_string()),
+                "kind" => kind = Some(v.to_string()),
+                "group" => group = Some(v.to_string()),
+                "count" => count = v == "true",
+                "nolinked" => nolinked = v == "true",
+                "noutf8" => noutf8 = v == "true",
+                "fake" | "viewerOnly" => fake = v == "true",
+                "db" => db = Some(v.to_string()),
+                _ => {}
+            }
+        }
+        let Some(field) = field else { return FieldId::NONE };
+        let Some(db) = db else { return self.by_exp(&field) };
+        let Some(kind) = kind else { return FieldId::NONE };
+        let group = group.unwrap_or_else(|| match field.find('.') {
+            Some(d) => field[..d].to_string(),
+            None => "general".into(),
+        });
+        let ftype = match kind.as_str() {
+            "integer" | "seconds" => FieldType::IntGHash,
+            "ip" => FieldType::IpGHash,
+            "float" => FieldType::FloatGHash,
+            _ => FieldType::StrHash,
+        };
+        let mut f = 0;
+        if count {
+            f |= flags::CNT;
+        }
+        if !nolinked {
+            f |= flags::LINKED_SESSIONS;
+        }
+        if !noutf8 && ftype == FieldType::StrHash {
+            f |= flags::FORCE_UTF8;
+        }
+        if fake {
+            f |= flags::FAKE;
+        }
+        self.define(&group, &kind, &field, &field, &db, &field, ftype, f)
+    }
+
+    pub fn by_exp(&self, exp: &str) -> FieldId {
+        self.by_exp.get(exp).map(|&i| FieldId(i as i32)).unwrap_or(FieldId::NONE)
+    }
+
+    pub fn by_db(&self, db: &str) -> FieldId {
+        self.by_db.get(db).map(|&i| FieldId(i as i32)).unwrap_or(FieldId::NONE)
+    }
+
+    pub fn info(&self, id: FieldId) -> Option<&FieldInfo> {
+        id.idx().and_then(|i| self.infos.get(i))
+    }
+
+    pub fn finalize(&mut self) {
+        let mut v: Vec<usize> = (0..self.infos.len()).collect();
+        v.sort_by(|a, b| self.infos[*a].db_full.as_bytes().cmp(self.infos[*b].db_full.as_bytes()));
+        self.sorted = v;
+    }
+}
+
+static REGISTRY: OnceLock<FieldRegistry> = OnceLock::new();
+
+/// Install the frozen registry. The first install wins (registries are deterministic per config).
+pub fn install(reg: FieldRegistry) {
+    let _ = REGISTRY.set(reg);
+}
+
+#[inline]
+pub fn registry() -> &'static FieldRegistry {
+    REGISTRY.get().expect("field registry not installed")
+}
+
+pub fn try_registry() -> Option<&'static FieldRegistry> {
+    REGISTRY.get()
+}
+
+/// Values held by a session for one field.
+pub enum FieldVal {
+    Int(i32),
+    Str(Vec<u8>),
+    Float(f32),
+    Ip([u8; 16]),
+    IntArray(Vec<i32>),
+    StrArray(Vec<Vec<u8>>),
+    /// value -> utf8 flag (`hstring->utf8`)
+    StrHash(IndexMap<Vec<u8>, bool>),
+    StrGHash(IndexSet<Vec<u8>>),
+    IntHash(IndexSet<i32>),
+    FloatArray(Vec<f32>),
+    FloatGHash(IndexSet<u32>),
+    IpGHash(IndexSet<[u8; 16]>),
+    Object(IndexMap<Vec<u8>, Box<dyn FieldObject>>),
+}
+
+pub struct Field {
+    pub json_size: u32,
+    pub val: FieldVal,
+}
+
+impl Field {
+    pub fn count(&self) -> usize {
+        match &self.val {
+            FieldVal::Int(_) | FieldVal::Str(_) | FieldVal::Ip(_) | FieldVal::Float(_) => 1,
+            FieldVal::IntArray(v) => v.len(),
+            FieldVal::StrArray(v) => v.len(),
+            FieldVal::StrHash(v) => v.len(),
+            FieldVal::StrGHash(v) => v.len(),
+            FieldVal::IntHash(v) => v.len(),
+            FieldVal::FloatArray(v) => v.len(),
+            FieldVal::FloatGHash(v) => v.len(),
+            FieldVal::IpGHash(v) => v.len(),
+            FieldVal::Object(v) => v.len(),
+        }
+    }
+}
+
+/// Max bytes stored per string element (field.c ARKIME_FIELD_MAX_ELEMENT_SIZE).
+pub const MAX_ELEMENT_SIZE: usize = 16384;
+/// When a field's estimated JSON grows beyond this the session is mid-saved at the next packet.
+pub const FIELD_MAX_JSON_SIZE: u32 = 20000;
+
+/// Copy of a C string of at most `len` bytes: stops at the first NUL (g_strndup).
+pub fn c_strndup(s: &[u8]) -> Vec<u8> {
+    match memchr::memchr(0, s) {
+        Some(n) => s[..n].to_vec(),
+        None => s.to_vec(),
+    }
+}
