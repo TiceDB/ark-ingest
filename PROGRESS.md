@@ -56,8 +56,8 @@
 - Overall: 904/905 sessions matched, 0 extra; field values 45605/54135 = 84.24%; 32/198 files identical.
 - Core-only (`--ignore $(cat scripts/core-ignore.txt)`, i.e. unported parser groups + protocol/tags/user):
   44882/44894 = 99.97%; 903/904 sessions identical; 197/198 files identical.
-- The single remaining core difference (`dnssec_synthetic`: 1 missing session + 12 field values) is a DNS-parser
-  mid-save (dns.c sets `midSave` when its object JSON exceeds a limit). It resolves when `dns` is ported.
+- maildns group ported (dns incl. llmnr/mdns, smtp, imap, pop3, ftp, irc, nbns, ssdp): dns/email/ftp/irc/nbns/ssdp groups
+  100% (email except socks5-smtp-503, which needs the socks parser); `dnssec_synthetic` DNS mid-save reproduced.
 - All remaining protocol/tags/user differences come from unported parsers.
 
 ## Unported parser groups (golden field values affected)

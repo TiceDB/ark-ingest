@@ -76,6 +76,10 @@ pub trait FieldObject: Send {
     fn hash32(&self) -> u32 {
         0
     }
+    /// Downcast hook so a parser can update an object it added earlier.
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        None
+    }
 }
 
 #[derive(Clone, Debug)]

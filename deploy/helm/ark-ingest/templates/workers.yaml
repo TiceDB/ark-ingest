@@ -1,0 +1,181 @@
+{{- $fullname := include "ark.fullname" . -}}
+{{- $cfgVars := "ARK_PG_URL" -}}
+{{- if .Values.elasticsearch.existingSecret }}{{ $cfgVars = "ARK_PG_URL ES_USERNAME ES_PASSWORD" }}{{ end -}}
+{{- range $class, $w := .Values.worker.classes }}
+{{- if $w.enabled }}
+{{- $limit := required (printf "worker.classes.%s.resources.limits.memory is required" $class) $w.resources.limits.memory }}
+{{- $limitBytes := include "ark.quantityBytes" $limit | int64 -}}
+{{- $budget := div (mul $limitBytes (int $.Values.worker.memoryBudgetPercent)) 100 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $fullname }}-worker-{{ $class }}
+  labels:
+    {{- include "ark.labels" (dict "ctx" $ "component" "worker") | nindent 4 }}
+    ark-ingest/class: {{ $class }}
+spec:
+  {{- if not $.Values.keda.enabled }}
+  replicas: {{ $w.replicas }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "ark.selectorLabels" (dict "ctx" $ "component" "worker") | nindent 6 }}
+      ark-ingest/class: {{ $class }}
+  strategy:
+    # Never run two pods of a stream: the lease fences them anyway, but rolling surge wastes RAM.
+    type: RollingUpdate
+    rollingUpdate: { maxSurge: 0, maxUnavailable: 1 }
+  template:
+    metadata:
+      labels:
+        {{- include "ark.selectorLabels" (dict "ctx" $ "component" "worker") | nindent 8 }}
+        ark-ingest/class: {{ $class }}
+        {{- with $.Values.worker.podLabels }}{{ toYaml . | nindent 8 }}{{ end }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap-ingest.yaml") $ | sha256sum }}
+        {{- with $.Values.worker.podAnnotations }}{{ toYaml . | nindent 8 }}{{ end }}
+    spec:
+      serviceAccountName: {{ include "ark.serviceAccountName" $ }}
+      automountServiceAccountToken: false
+      {{- with $.Values.imagePullSecrets }}
+      imagePullSecrets: {{ toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext: {{ toYaml $.Values.podSecurityContext | nindent 8 }}
+      # SIGTERM => stop admitting input, checkpoint open sessions, release the lease (PLAN §4.10).
+      terminationGracePeriodSeconds: {{ $w.terminationGracePeriodSeconds | default $.Values.worker.terminationGracePeriodSeconds }}
+      containers:
+        - name: worker
+          image: {{ include "ark.image" (dict "ctx" $ "image" $.Values.images.ingest) }}
+          imagePullPolicy: {{ $.Values.images.ingest.pullPolicy }}
+          {{- if $.Values.worker.placeholder }}
+          # PLACEHOLDER: `ark-ingest worker` (lease loop) is not implemented yet; see worker.placeholder.
+          args:
+            - sh
+            - -c
+            - |
+              echo "ark-ingest worker placeholder: class=$ARK_WORKER_CLASS id=$ARK_WORKER_ID budget=$ARK_MEMORY_BUDGET"
+              echo "coordinator=$ARK_COORDINATOR_URL spill=$ARK_SPILL_DIR streams=$ARK_STREAMS_PER_WORKER config=$ARK_CONFIG"
+              ark-ingest --help 2>&1 | head -1
+              trap 'echo "SIGTERM: would checkpoint and release lease"; exit 0' TERM
+              while :; do sleep 3600 & wait $!; done
+          {{- else }}
+          args: {{ toYaml $.Values.worker.command | nindent 12 }}
+          {{- end }}
+          env:
+            {{- include "ark.pgEnv" $ | nindent 12 }}
+            {{- include "ark.esEnv" $ | nindent 12 }}
+            - name: ARK_CONFIG_TEMPLATE
+              value: /etc/ark-ingest/config.ini
+            - name: ARK_CONFIG_VARS
+              value: {{ $cfgVars | quote }}
+            - name: ARK_CONFIG
+              value: /tmp/ark-config/config.ini
+            - name: ARK_COORDINATOR_URL
+              value: {{ include "ark.coordinatorUrl" $ | quote }}
+            - name: ARK_WORKER_CLASS
+              value: {{ $class | quote }}
+            - name: ARK_WORKER_ID
+              valueFrom:
+                fieldRef: { fieldPath: metadata.name }
+            - name: ARK_MEMORY_LIMIT
+              valueFrom:
+                resourceFieldRef: { containerName: worker, resource: limits.memory }
+            # {{ $.Values.worker.memoryBudgetPercent }}% of limits.memory ({{ $limit }}).
+            - name: ARK_MEMORY_BUDGET
+              value: {{ $budget | quote }}
+            - name: ARK_STREAMS_PER_WORKER
+              value: {{ $w.streamsPerWorker | default 1 | quote }}
+            - name: ARK_SPILL_DIR
+              value: {{ $.Values.worker.spill.mountPath | quote }}
+            - name: ARK_SHARED_ROOT
+              value: {{ $.Values.sharedFs.mountPath | quote }}
+            - name: NO_COLOR
+              value: "1"
+            - name: ARK_CHECKPOINT_DIR
+              value: {{ $.Values.sharedFs.checkpointDir | quote }}
+            {{- with $.Values.worker.extraEnv }}{{ toYaml . | nindent 12 }}{{ end }}
+          resources: {{ toYaml $w.resources | nindent 12 }}
+          securityContext: {{ toYaml $.Values.securityContext | nindent 12 }}
+          volumeMounts:
+            - { name: config, mountPath: /etc/ark-ingest, readOnly: true }
+            - { name: tmp, mountPath: /tmp }
+            - { name: spill, mountPath: {{ $.Values.worker.spill.mountPath }} }
+            - { name: shared, mountPath: {{ $.Values.sharedFs.mountPath }} }
+      volumes:
+        - name: config
+          configMap:
+            name: {{ $fullname }}-ingest
+        - name: tmp
+          emptyDir: { medium: Memory, sizeLimit: 16Mi }
+        - name: spill
+          {{- if eq $.Values.worker.spill.type "hostPath" }}
+          hostPath:
+            path: {{ $.Values.worker.spill.hostPath }}
+            type: DirectoryOrCreate
+          {{- else }}
+          emptyDir:
+            {{- with $w.spillSizeLimit }}
+            sizeLimit: {{ . }}
+            {{- end }}
+          {{- end }}
+        {{- include "ark.sharedVolume" $ | nindent 8 }}
+      {{- with ($w.nodeSelector | default $.Values.worker.nodeSelector) }}
+      nodeSelector: {{ toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with ($w.tolerations | default $.Values.worker.tolerations) }}
+      tolerations: {{ toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with ($w.affinity | default $.Values.worker.affinity) }}
+      affinity: {{ toYaml . | nindent 8 }}
+      {{- end }}
+{{- if and $w.pdb $w.pdb.enabled }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $fullname }}-worker-{{ $class }}
+  labels:
+    {{- include "ark.labels" (dict "ctx" $ "component" "worker") | nindent 4 }}
+    ark-ingest/class: {{ $class }}
+spec:
+  # Voluntary evictions one pod at a time so checkpoints are written sequentially.
+  maxUnavailable: {{ $w.pdb.maxUnavailable }}
+  selector:
+    matchLabels:
+      {{- include "ark.selectorLabels" (dict "ctx" $ "component" "worker") | nindent 6 }}
+      ark-ingest/class: {{ $class }}
+{{- end }}
+{{- if $.Values.keda.enabled }}
+{{- $k := $w.keda | default dict }}
+{{- $tb := include "ark.quantityBytes" ($k.targetBytesPerReplica | default "100Gi") }}
+{{- $q := tpl $.Values.keda.query (dict "schema" $.Values.postgres.schema "class" $class "streamsPerWorker" ($w.streamsPerWorker | default 1) "targetBytes" $tb "Template" $.Template) }}
+---
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: {{ $fullname }}-worker-{{ $class }}
+  labels:
+    {{- include "ark.labels" (dict "ctx" $ "component" "worker") | nindent 4 }}
+    ark-ingest/class: {{ $class }}
+spec:
+  scaleTargetRef:
+    name: {{ $fullname }}-worker-{{ $class }}
+  pollingInterval: {{ $.Values.keda.pollingInterval }}
+  cooldownPeriod: {{ $.Values.keda.cooldownPeriod }}
+  minReplicaCount: {{ $k.minReplicaCount | default 0 }}
+  maxReplicaCount: {{ $k.maxReplicaCount | default 10 }}
+  {{- with $.Values.keda.advanced }}
+  advanced: {{ toYaml . | nindent 4 }}
+  {{- end }}
+  triggers:
+    - type: postgresql
+      metadata:
+        # Read the DSN from the worker container's ARK_PG_URL env (no extra Secret wiring).
+        connectionFromEnv: ARK_PG_URL
+        query: {{ $q | replace "\n" " " | quote }}
+        targetQueryValue: "1"
+        activationTargetQueryValue: {{ $.Values.keda.activationTargetQueryValue | quote }}
+{{- end }}
+{{- end }}
+{{- end }}
