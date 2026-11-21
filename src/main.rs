@@ -37,6 +37,9 @@ fn main() {
     let mut files = Vec::new();
     let mut mode = Mode::Es;
     let mut stats_json: Option<String> = None;
+    let mut tags: Vec<String> = Vec::new();
+    let mut ops: Vec<String> = Vec::new();
+    let mut overrides: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
@@ -51,6 +54,9 @@ fn main() {
             "-n" | "--node" => node = val(),
             "-r" | "--pcapfile" => files.push(val()),
             "--stats-json" => stats_json = Some(val()),
+            "-t" | "--tag" | "--tags" => tags.push(val()),
+            "--op" => ops.push(val()),
+            "-o" | "--option" => overrides.push(val()),
             // accepted for command-line compatibility with capture
             "--flush" | "--insecure" | "-q" | "--quiet" => {}
             "-h" | "--help" => usage(),
@@ -65,8 +71,19 @@ fn main() {
     if files.is_empty() {
         usage();
     }
-    let text = std::fs::read_to_string(&cfg_path).unwrap_or_else(|e| die(format!("can't read {cfg_path}: {e}")));
-    let cfg = Config::from_text(&text, &node).unwrap_or_else(|e| die(e));
+    let mut text = std::fs::read_to_string(&cfg_path).unwrap_or_else(|e| die(format!("can't read {cfg_path}: {e}")));
+    // -o section.key=value / key=value (capture's --option): appended to [default] or the named section
+    for o in &overrides {
+        let Some((k, v)) = o.split_once('=') else { die(format!("-o needs key=value, got '{o}'")) };
+        match k.split_once('.') {
+            Some((s, k)) if !s.is_empty() => text.push_str(&format!("\n[{s}]\n{k}={v}\n")),
+            // like capture's override table: wins over the node section too
+            _ => text.push_str(&format!("\n[default]\n{k}={v}\n[{node}]\n{k}={v}\n")),
+        }
+    }
+    let mut cfg = Config::from_text(&text, &node).unwrap_or_else(|e| die(e));
+    cfg.extra_tags.extend(tags);
+    cfg.extra_ops.extend(ops);
 
     if mode == Mode::Tests {
         run_tests(cfg, &files);

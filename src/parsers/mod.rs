@@ -435,6 +435,7 @@ pub fn classify_tcp(s: &mut Session, data: &[u8], which: usize) {
     let c = cls();
     c.tcp.run_ports(s, data, which);
     c.tcp.run_bytes(s, data, which);
+    crate::rules::run_after_classify(s);
 }
 
 /// `arkime_parsers_classify_udp` (byte classifiers skipped on port 53)
@@ -444,10 +445,10 @@ pub fn classify_udp(s: &mut Session, data: &[u8], which: usize) {
     }
     let c = cls();
     c.udp.run_ports(s, data, which);
-    if s.port1 == 53 || s.port2 == 53 {
-        return;
+    if s.port1 != 53 && s.port2 != 53 {
+        c.udp.run_bytes(s, data, which);
     }
-    c.udp.run_bytes(s, data, which);
+    crate::rules::run_after_classify(s);
 }
 
 /// `arkime_parsers_classify_sctp`
@@ -463,6 +464,7 @@ pub fn classify_sctp(s: &mut Session, proto: u32, data: &[u8], which: usize) {
     }
     c.sctp.run_ports(s, data, which);
     c.sctp.run_bytes(s, data, which);
+    crate::rules::run_after_classify(s);
 }
 
 /// `ArkimeParserBuf_t`: per-direction reassembly buffer for framed protocols.

@@ -268,11 +268,11 @@ impl Http2 {
         }
         if self.is_end[which] && self.data_needed[which] == 0 {
             let d = std::mem::take(&mut st.md5[which]).finalize();
-            s.add_str(f.md5, &hex(&d));
+            s.add_string_uw(f.md5, hex(&d).as_bytes(), st.magic[which]);
             st.md5_started &= !(1 << which);
             if let Some(h) = st.sha256[which].as_mut() {
                 let d = std::mem::take(h).finalize();
-                s.add_str(f.sha256, &hex(&d));
+                s.add_string_uw(f.sha256, hex(&d).as_bytes(), st.magic[which]);
             }
         }
     }

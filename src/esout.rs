@@ -24,7 +24,7 @@ pub const ARKIME_VERSION: &str = "6.9.3-GIT";
 pub const MIN_DB_VERSION: u64 = 83;
 
 /// Field docs Arkime's fields index holds after `db.pl init` + capture (see scripts/gen-arkime-fields.sh).
-const ARKIME_FIELDS: &str = include_str!("arkime_fields.tsv");
+pub(crate) const ARKIME_FIELDS: &str = include_str!("arkime_fields.tsv");
 
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)

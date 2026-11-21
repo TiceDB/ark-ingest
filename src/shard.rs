@@ -66,6 +66,10 @@ pub struct ShardStats {
     pub packets_in_sessions: u64,
     /// Bytes (pktlen) of packets whose position was recorded.
     pub written_bytes: u64,
+    /// Packets of sessions stopped with `_dontSaveSPI` (configured discard).
+    pub dont_save_spi_packets: u64,
+    /// Packets dropped by `_dropBySrc/_dropByDst/_dropBySession` (configured discard).
+    pub drop_by_rule_packets: u64,
 }
 
 pub struct Shard {
@@ -88,12 +92,21 @@ pub struct Shard {
     pqs: Vec<indexmap::IndexMap<u32, (i64, u64)>>,
     pq_entries: usize,
     pq_last_run: i64,
+    /// WISE: (shard id, result channel)
+    wise: Option<(usize, std::sync::mpsc::Receiver<crate::wise::Delivery>)>,
+    /// live sessions (slab idx) with outstanding WISE lookups (mid-save lookups)
+    wise_live: HashMap<u64, u32>,
+    /// final-saved sessions whose document waits for WISE answers (detached from the table)
+    parked: HashMap<u64, Session>,
+    wise_ticks: u32,
+    /// `wiseMaxParked`: documents held for WISE before the packet loop blocks (back-pressure)
+    max_parked: usize,
 }
 
 impl Shard {
     pub fn new(cfg: Arc<Config>) -> Shard {
+        let max_parked = cfg.raw.int("wiseMaxParked", 100_000, 1, 100_000_000) as usize;
         Shard {
-            cfg,
             slab: Vec::new(),
             free: Vec::new(),
             table: HashMap::with_hasher(FixedState),
@@ -109,6 +122,85 @@ impl Shard {
             pqs: vec![indexmap::IndexMap::new(); crate::parsers::pqs().len()],
             pq_entries: 0,
             pq_last_run: 0,
+            wise: crate::wise::client().map(|w| w.register_shard()),
+            wise_live: HashMap::new(),
+            parked: HashMap::new(),
+            wise_ticks: 0,
+            max_parked,
+            cfg,
+        }
+    }
+
+    /// Documents currently held for WISE answers.
+    pub fn parked_count(&self) -> usize {
+        self.parked.len()
+    }
+
+    /// Apply one WISE result (wise.c `wise_session_cmd_cb` + `arkime_session_decr_outstanding`).
+    fn wise_deliver(&mut self, d: crate::wise::Delivery) {
+        let apply = |s: &mut Session, d: &crate::wise::Delivery| {
+            if d.failed {
+                s.add_tag("wise-failed");
+            } else if let Some(o) = &d.ops {
+                o.run_match(s, d.match_pos);
+            }
+            s.wise_outstanding = s.wise_outstanding.saturating_sub(1);
+            s.wise_outstanding == 0
+        };
+        if let Some(&i) = self.wise_live.get(&d.token) {
+            if self.slab.get(i as usize).and_then(|x| x.as_ref()).is_some_and(|s| s.wise_token == d.token) {
+                if apply(self.s(i), &d) {
+                    self.wise_live.remove(&d.token);
+                }
+                self.apply_deferred(i);
+                return;
+            }
+            self.wise_live.remove(&d.token);
+        }
+        if let Some(s) = self.parked.get_mut(&d.token)
+            && apply(s, &d)
+        {
+            let s = self.parked.remove(&d.token).unwrap();
+            self.final_save(s);
+        }
+    }
+
+    /// Poll WISE results; drive the 1 s batch timer; block while too many documents are parked.
+    fn wise_poll(&mut self) {
+        let Some((_, rx)) = &self.wise else { return };
+        let mut got = Vec::new();
+        while let Ok(d) = rx.try_recv() {
+            got.push(d);
+        }
+        for d in got {
+            self.wise_deliver(d);
+        }
+        self.wise_ticks = self.wise_ticks.wrapping_add(1);
+        if self.wise_ticks & 63 == 0
+            && let Some(w) = crate::wise::client()
+        {
+            w.tick();
+        }
+        if self.parked.len() > self.max_parked {
+            self.wise_wait(self.max_parked / 2);
+        }
+    }
+
+    /// Block until at most `target` documents are parked (and no live session waits when target == 0).
+    fn wise_wait(&mut self, target: usize) {
+        let Some(w) = crate::wise::client() else { return };
+        loop {
+            if self.parked.len() <= target && (target > 0 || self.wise_live.is_empty()) {
+                return;
+            }
+            w.flush();
+            let d = match &self.wise {
+                Some((_, rx)) => rx.recv_timeout(std::time::Duration::from_millis(200)),
+                None => return,
+            };
+            if let Ok(d) = d {
+                self.wise_deliver(d);
+            }
         }
     }
 
@@ -316,12 +408,30 @@ impl Shard {
         }
         let mut s = self.slab[i as usize].take().unwrap();
         self.free.push(i);
+        if s.wise_token != 0 {
+            self.wise_live.remove(&s.wise_token);
+        }
         match s.mprotocol {
             MProto::Tcp => tcp::session_free(&mut s),
             MProto::Sctp => s.sctp.chunks.clear(),
             _ => {}
         }
         s.parsers_save(true);
+        if let (Some((sid, _)), Some(w)) = (&self.wise, crate::wise::client()) {
+            w.pre_save(*sid, &mut s, true);
+        }
+        if s.wise_outstanding > 0 {
+            // session.c: outstandingQueries > 0 -> needSave; the document is finished when the answers arrive
+            self.parked.insert(s.wise_token, s);
+            return;
+        }
+        self.final_save(s);
+    }
+
+    /// The end of `arkime_session_save` / `arkime_session_decr_outstanding`: beforeFinalSave rules, the
+    /// document, then the parsers' free callbacks.
+    fn final_save(&mut self, mut s: Session) {
+        crate::rules::run_before_save(&mut s, true);
         if let Some(d) = db::save_session(&self.cfg, &mut self.doc_ctx, &mut s, true) {
             self.docs.push(d);
         }
@@ -334,9 +444,16 @@ impl Shard {
         {
             let s = self.slab[i as usize].as_mut().expect("live session");
             s.parsers_save(false);
+            if let (Some((sid, _)), Some(w)) = (&self.wise, crate::wise::client()) {
+                w.pre_save(*sid, s, false);
+                if s.wise_outstanding > 0 {
+                    self.wise_live.insert(s.wise_token, i);
+                }
+            }
             if s.root_id == RootId::None {
                 s.root_id = RootId::Pending;
             }
+            crate::rules::run_before_save(s, false);
             if let Some(d) = db::save_session(&cfg, &mut self.doc_ctx, s, false) {
                 self.docs.push(d);
             }
@@ -378,6 +495,9 @@ impl Shard {
 
     /// `arkime_session_process_commands` (timeouts driven by packet time).
     pub fn process_commands(&mut self) {
+        if self.wise.is_some() {
+            self.wise_poll();
+        }
         let lps = self.last_packet_secs;
         for _ in 0..10 {
             let h = self.closing.head;
@@ -422,6 +542,7 @@ impl Shard {
         for (_, i) in idx {
             self.save(i);
         }
+        self.wise_wait(0);
     }
 
     /// `arkime_pq_run`
@@ -450,6 +571,31 @@ impl Shard {
         }
     }
 
+    /// packet.c drophash checks for TCP packets (`_dropBySrc/_dropByDst/_dropBySession`).
+    fn drop_by_rule(&mut self, p: &Packet, id: &SessionId) -> bool {
+        let ipo = p.m.ip_offset as usize;
+        let po = p.m.payload_offset as usize;
+        let (src, dst) = if p.m.v6 {
+            let mut a = [0u8; 16];
+            let mut b = [0u8; 16];
+            for k in 0..16 {
+                a[k] = p.at(ipo + 8 + k);
+                b[k] = p.at(ipo + 24 + k);
+            }
+            (a, b)
+        } else {
+            (
+                crate::iptrie::v4mapped([p.at(ipo + 12), p.at(ipo + 13), p.at(ipo + 14), p.at(ipo + 15)]),
+                crate::iptrie::v4mapped([p.at(ipo + 16), p.at(ipo + 17), p.at(ipo + 18), p.at(ipo + 19)]),
+            )
+        };
+        if crate::fieldops::drop_tcp_packet(src, p.be16(po), dst, p.be16(po + 2), id, p.ts_sec) {
+            self.stats.drop_by_rule_packets += 1;
+            return true;
+        }
+        false
+    }
+
     /// `arkime_packet_process`
     pub fn process_packet(&mut self, mut p: Packet) {
         let cfg = self.cfg.clone();
@@ -458,6 +604,9 @@ impl Shard {
         self.pq_run(10);
         let id = create_session_id(&cfg, &p);
         let ipo = p.m.ip_offset as usize;
+        if p.m.mprotocol == MProto::Tcp && self.drop_by_rule(&p, &id) {
+            return;
+        }
         let mut i = 0;
         let mut is_new = false;
         for _ in 0..2 {
@@ -503,16 +652,32 @@ impl Shard {
             return;
         }
         if self.s(i).stop_spi {
+            self.stats.dont_save_spi_packets += 1;
             return;
         }
         let s = self.s(i);
         s.last_packet = TimeVal { sec: p.ts_sec, usec: p.ts_usec };
+        let dir = p.m.direction as usize;
         if is_new {
+            // arkime_parsers_initial_tag
+            if let Some(c) = &cfg.raw.node_class {
+                s.add_tag(&format!("class:{c}"));
+            }
             for t in &cfg.extra_tags {
                 s.add_tag(t);
             }
+            crate::ipconf::run_extra_ops(s);
+            crate::rules::session_create(s);
         }
-        let dir = p.m.direction as usize;
+        // Check if the stop saving bpf filters match
+        if s.packets[dir] == 0 && s.stop_saving == 0xffff && crate::rules::has_session_setup() {
+            let n = (p.m.pktlen as usize).min(p.buf.len());
+            crate::rules::run_session_setup(s, p.dlt, &p.buf[..n]);
+        }
+        if crate::rules::has_every_packet() {
+            let n = (p.m.pktlen as usize).min(p.buf.len());
+            crate::rules::run_every_packet(s, p.dlt, &p.buf[..n]);
+        }
         s.packets[dir] += 1;
         s.bytes[dir] += p.m.pktlen as u64;
         self.stats.packets_in_sessions += 1;

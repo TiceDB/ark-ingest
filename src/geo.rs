@@ -205,30 +205,44 @@ impl GeoDb {
 
     /// `arkime_db_geo_lookup6`
     pub fn lookup(&self, addr: &[u8; 16]) -> GeoInfo {
-        let mut g = GeoInfo::default();
+        self.lookup_with(addr, GeoInfo::default())
+    }
+
+    /// `arkime_db_geo_lookup6` starting from `[override-ips]` values: only missing parts are looked up.
+    pub fn lookup_with(&self, addr: &[u8; 16], mut g: GeoInfo) -> GeoInfo {
         let ip: IpAddr = if addr[..10] == [0; 10] && addr[10] == 0xff && addr[11] == 0xff {
-            g.rir = self.rirs[addr[12] as usize].clone();
+            if g.rir.is_none() {
+                g.rir = self.rirs[addr[12] as usize].clone();
+            }
             IpAddr::V4(Ipv4Addr::new(addr[12], addr[13], addr[14], addr[15]))
         } else {
             IpAddr::V6(Ipv6Addr::from(*addr))
         };
-        if let Some(r) = &self.country
+        if (g.country.is_none() || (self.country_is_city && (g.city.is_none() || g.region.is_none())))
+            && let Some(r) = &self.country
             && let Ok(res) = r.lookup(ip)
             && res.has_data()
         {
-            g.country = res.decode_path::<String>(&[PathElement::Key("country"), PathElement::Key("iso_code")]).ok().flatten();
+            if g.country.is_none() {
+                g.country = res.decode_path::<String>(&[PathElement::Key("country"), PathElement::Key("iso_code")]).ok().flatten();
+            }
             if self.country_is_city {
-                g.region = res
-                    .decode_path::<String>(&[PathElement::Key("subdivisions"), PathElement::Index(0), PathElement::Key("iso_code")])
-                    .ok()
-                    .flatten();
-                g.city = res
-                    .decode_path::<String>(&[PathElement::Key("city"), PathElement::Key("names"), PathElement::Key("en")])
-                    .ok()
-                    .flatten();
+                if g.region.is_none() {
+                    g.region = res
+                        .decode_path::<String>(&[PathElement::Key("subdivisions"), PathElement::Index(0), PathElement::Key("iso_code")])
+                        .ok()
+                        .flatten();
+                }
+                if g.city.is_none() {
+                    g.city = res
+                        .decode_path::<String>(&[PathElement::Key("city"), PathElement::Key("names"), PathElement::Key("en")])
+                        .ok()
+                        .flatten();
+                }
             }
         }
-        if let Some(r) = &self.asn
+        if g.asn.is_none()
+            && let Some(r) = &self.asn
             && let Ok(res) = r.lookup(ip)
             && res.has_data()
         {
