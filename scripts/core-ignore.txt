@@ -1,0 +1,1 @@
+adb,bacnet,bgp,c1222,camel,cert,dcerpc,diameter,dnp3,dns,email,enip,ftp,http,irc,isakmp,krb5,ldap,m3ua,modbus,mqtt,mysql,nbns,ntlm,ntp,opcua,oracle,pana,postgresql,ptp,quic,radius,rdp,s7comm,sccp,sip,smb,snmp,socks,ssdp,ssh,stun,synchrophasor,tcap,tftp,tls,websocket,protocol,tags,user

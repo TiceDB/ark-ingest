@@ -240,8 +240,17 @@ pub const PORT_SCTP: u32 = 0x30;
 /// Generic sub-parser callback signature (`arkime_parsers_register_sub`).
 pub type SubParserFn = fn(&mut Session, &'static str, &[u8], usize);
 
+/// Priority-queue callback (`ArkimePQ_cb`): fired once `timeout` seconds of packet time after the last upsert.
+pub type PqFn = fn(&mut Session, u64);
+
+/// Handle returned by `ParserInit::pq_alloc`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PqId(pub usize);
+
 #[derive(Default)]
 pub struct Classifiers {
+    /// (timeout seconds, callback) per allocated priority queue
+    pub pqs: Vec<(u32, PqFn)>,
     tcp: ProtoTables,
     udp: ProtoTables,
     sctp: ProtoTables,
@@ -305,6 +314,11 @@ impl ParserInit<'_> {
         self.tcp(name, uw, offset, m, f);
         self.udp(name, uw, offset, m, f);
     }
+    /// `arkime_pq_alloc`: per-session timers driven by packet time.
+    pub fn pq_alloc(&mut self, timeout: u32, cb: PqFn) -> PqId {
+        self.classifiers.pqs.push((timeout, cb));
+        PqId(self.classifiers.pqs.len() - 1)
+    }
     /// `arkime_parsers_register_sub`
     pub fn register_sub(&mut self, parser: &str, key: &[u8], f: SubParserFn, uw: &'static str) {
         self.classifiers.subs.entry(parser.to_string()).or_default().insert(key.to_vec(), (f, uw));
@@ -324,6 +338,21 @@ fn cls() -> &'static Classifiers {
 /// Sub-parser table registered for `parser` (e.g. "http" path prefixes).
 pub fn subs(parser: &str) -> Option<&'static HashMap<Vec<u8>, (SubParserFn, &'static str)>> {
     cls().subs.get(parser)
+}
+
+pub fn pqs() -> &'static [(u32, PqFn)] {
+    &cls().pqs
+}
+
+impl Session {
+    /// `arkime_pq_upsert`: (re)arm timer `pq` for this session (expires `timeout` s after the current packet time).
+    pub fn pq_upsert(&mut self, pq: PqId, uw: u64) {
+        self.pq_ops.push((pq.0, Some(uw)));
+    }
+    /// `arkime_pq_remove`
+    pub fn pq_remove(&mut self, pq: PqId) {
+        self.pq_ops.push((pq.0, None));
+    }
 }
 
 /// `arkime_parsers_add_protocol_cb`: sub-parser that just tags the protocol named by `uw`.
@@ -504,6 +533,7 @@ macro_rules! register_parsers {
 }
 
 register_parsers! {
+    bgp,
     dhcp,
     gtp,
     misc,

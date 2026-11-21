@@ -57,6 +57,10 @@ pub struct Shard {
     last_packet_secs: i64,
     created: u64,
     pub docs: Vec<Doc>,
+    /// per priority queue: slab idx -> (expire, uw), in expiry-list order
+    pqs: Vec<indexmap::IndexMap<u32, (i64, u64)>>,
+    pq_entries: usize,
+    pq_last_run: i64,
 }
 
 impl Shard {
@@ -72,6 +76,9 @@ impl Shard {
             last_packet_secs: 0,
             created: 0,
             docs: Vec::new(),
+            pqs: vec![indexmap::IndexMap::new(); crate::parsers::pqs().len()],
+            pq_entries: 0,
+            pq_last_run: 0,
         }
     }
 
@@ -211,6 +218,28 @@ impl Shard {
         if self.slab[i as usize].is_none() {
             return;
         }
+        if !self.s(i).pq_ops.is_empty() {
+            let ops = std::mem::take(&mut self.s(i).pq_ops);
+            let lps = self.last_packet_secs;
+            for (q, op) in ops {
+                let Some(map) = self.pqs.get_mut(q) else { continue };
+                match op {
+                    Some(uw) => {
+                        let expire = lps + crate::parsers::pqs()[q].0 as i64;
+                        if map.shift_remove(&i).is_none() {
+                            self.pq_entries += 1;
+                        }
+                        map.insert(i, (expire, uw));
+                        self.s(i).in_pq = true;
+                    }
+                    None => {
+                        if map.shift_remove(&i).is_some() {
+                            self.pq_entries -= 1;
+                        }
+                    }
+                }
+            }
+        }
         if self.s(i).want_tcpq {
             self.s(i).want_tcpq = false;
             if !self.s(i).in_tcp_q {
@@ -236,6 +265,13 @@ impl Shard {
         }
         if self.s(i).in_tcp_q {
             self.remove(ListRef::Tcp, i);
+        }
+        if self.s(i).in_pq {
+            for map in self.pqs.iter_mut() {
+                if map.shift_remove(&i).is_some() {
+                    self.pq_entries -= 1;
+                }
+            }
         }
         let mut s = self.slab[i as usize].take().unwrap();
         self.free.push(i);
@@ -347,10 +383,37 @@ impl Shard {
         }
     }
 
+    /// `arkime_pq_run`
+    fn pq_run(&mut self, max: usize) {
+        let lps = self.last_packet_secs;
+        if self.pq_entries == 0 || lps == self.pq_last_run {
+            return;
+        }
+        self.pq_last_run = lps;
+        for q in 0..self.pqs.len() {
+            let mut cnt = max;
+            while cnt > 0 {
+                let Some((&i, &(expire, uw))) = self.pqs[q].first() else { break };
+                if expire >= lps {
+                    break;
+                }
+                self.pqs[q].shift_remove_index(0);
+                self.pq_entries -= 1;
+                let cb = crate::parsers::pqs()[q].1;
+                cb(self.s(i), uw);
+                cnt -= 1;
+            }
+            if !self.pqs[q].is_empty() {
+                self.pq_last_run = 0;
+            }
+        }
+    }
+
     /// `arkime_packet_process`
     pub fn process_packet(&mut self, mut p: Packet) {
         let cfg = self.cfg.clone();
         self.last_packet_secs = p.ts_sec;
+        self.pq_run(10);
         let id = create_session_id(&cfg, &p);
         let ipo = p.m.ip_offset as usize;
         let mut i = 0;
@@ -451,7 +514,8 @@ impl Shard {
             s.add_int(cf.ttl[dir], ttl as i32);
         }
         let mac_vlan = |s: &mut Session, base: usize, avail: i32| {
-            let mac = |o: usize| p.bytes(base + o, 6);
+            let eo = p.m.ether_offset as usize;
+            let mac = |o: usize| p.bytes(eo + o, 6);
             if dir == 1 {
                 s.add_mac_oui(cf.mac1, cf.oui1, &mac(0));
                 s.add_mac_oui(cf.mac2, cf.oui2, &mac(6));

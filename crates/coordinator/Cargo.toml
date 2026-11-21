@@ -1,0 +1,31 @@
+[package]
+name = "ark-coordinator"
+version = "0.1.0"
+edition = "2024"
+description = "ark-ingest control plane: file ledger, stream leases, finalization, jobs"
+
+[lib]
+name = "ark_coordinator"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ark-coordinator"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+blake3 = "1"
+deadpool-postgres = "0.14"
+flate2 = "1"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "signal", "net", "sync", "fs"] }
+tokio-postgres = { version = "0.7", features = ["with-serde_json-1"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "ansi"] }
+zstd = "0.13"
