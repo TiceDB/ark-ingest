@@ -40,6 +40,11 @@
 - Quick single runs on bench-data/mixed.pcap (481 MB, 2-core box shared with other jobs, wall time noisy):
   Python off: user 7.88 s, RSS 86.9 MB; trivial TCP "GET " classifier (20k calls): user 8.01 s (+1.6%), RSS 95.5 MB
   (+8.6 MB, Python heap 3.75 MB); worst case parser on every TCP/UDP session (210k calls): user 9.26 s (+17%), RSS 94.8 MB.
+- Per-session Python state is carried by spill records and checkpoints: `set_attr` values and parser callables
+  are pickled (module-level functions by reference, `register_parser_buf` buffers kept); unpicklable state
+  (lambdas, closures, ...) falls back to pinning (spill, counted) / saving at the checkpoint (counted).
+  `cargo test --test ckpt_python`: 11 python.t pcaps split in 4 with a checkpoint after each piece (also with
+  spillForce) give the unsplit documents; a lambda attribute forces the fallback.
 - Next: `per-shard-subinterpreters` / `free-threaded` modes, getters of ported parsers (dns.host, cert.alt).
 
 ## Lease worker (Phase 6 worker side + Phase 7 integration, `src/worker`, `ark-ingest worker`)
@@ -58,12 +63,16 @@
 - Tests: `cargo test --release --test ckpt` (checkpoint/restore after every file, 1↔2↔3 shards: identical docs);
   `tests/worker/wtest.py` (split, chaos, dups, overlap, finalize, multi, late, drafts, sigterm — all pass, see
   docs/DEPLOY.md §8); `tests/worker/kindtest.py` on kind.
-- Not done: automated `budget_exhausted` test; KEDA-driven scale-to-zero run with real ingest; 200-interface kind run.
+- `budget_exhausted` covered by `wtest.py budget` (standard worker at a 16 MB budget with only unspillable
+  sessions releases, the stream is promoted to `large`, a large worker resumes from the checkpoint).
+- Not done: KEDA-driven scale-to-zero run with real ingest; 200-interface kind run.
 
 ## ES output (done)
 - `ark-ingest -c X -n N -r F...` writes to ES like capture: template version check (>= 83), fields load +
   registration, `fn-<node>` sequence (seeded at 100), in-place files docs (refresh before sessions, reliable
   close update), session bulk through `crates/es-sink` (`create`, 409 = dup), stats every 2 s + dstats.
+- gzip level `compressESLevel` (default 6 = upstream's zlib default; mixed.pcap 51.9 MB on the wire vs upstream
+  53.1 MB, level 1 70.2 MB; +5 CPU-s per 450 MB of documents, bench/NOTES.md).
 - `--dryrun` builds identical docs and discards them; `--stats-json <path>` + final accounting line
   (`packets_read = packets_in_sessions + Σ discards`, docs ok/dup/dead-lettered; exit 4 on dead letters).
 - e2e (stock viewer, 10 pcaps/19 sessions): upstream vs ark-ingest 0 hard differences, also with gap0;
@@ -130,7 +139,13 @@ ptp 8, rdp 8 (+ protocol 1208, tags 164, user 70 values spread over these).
   smtp-zip (upstream ES mode emits no email.sha256, so no sha256 lookup).
 - Robustness (`oracle/wise/robustness-test.sh`, http-* pcaps): WISE down + wiseMaxHold=3 -> 15/15 docs saved, all
   tagged `wise-failed`; 2 s delay + first 3 POSTs 503 -> 15/15 docs identical to a direct run, no `wise-failed`.
-- Not done: rules reload on file change; `filenameOps`; wise_retry backfill job (needs the control DB).
+- Rules reload on file change (`rulesReloadSeconds`, default 10; `tests/rules_reload.rs`).
+- `filenameOps` (regex on the input's real path, `\N` expansion; CLI and worker): `oracle/filenameops/run.sh compare`
+  on gre-*/dns-error (+2 non-matching) vs upstream capture: 14/14 sessions, 959/959 values identical.
+- Not done: wise_retry backfill job (needs the control DB).
+- Found while checking: `oracle/rules/gen.sh ours` vs `oracle/rules-goldens` is at 185/198 files (fieldSet rules on
+  tls/socks fields, `rule-asset` values that no current rules file produces) — same on the base commit, the
+  goldens or the 100% figure above predate the parser ports; needs a look.
 
 ## Phase 5: memory model + multi-threading (done)
 - Compact sessions: 88 B resident slot + boxed body, fingerprint table, sparse interned fields, varint packet
@@ -141,10 +156,14 @@ ptp 8, rdp 8 (+ protocol 1208, tags 164, user 70 values spread over these).
 - Memory budget (`memoryBudget`, cgroup aware), tracking allocator with subsystem tags + Python heap, pressure
   levels, admission control that never deadlocks or aborts.
 - Spill: per-shard postcard+zstd spill file, LRU, transparent restore; all 61 parser/object types registered
-  (unspillable_total = 0 on the corpus with --spill-force; Python parsers/attrs stay in RAM and are counted).
+  (unspillable_total = 0 on the corpus with --spill-force; Python attrs/parsers are pickled, only unpicklable
+  ones stay in RAM and are counted).
 - Tests: `--spill-force` corpus byte-identical; 1/2/4 shards (also with --spill-force) identical sorted output;
   cgroup runs (scripts/cgroup-run.sh) scan 25%/50%, mixed 50%, scan5 at 2 GB: no OOM, identical output
   (numbers in bench/NOTES.md).
+- Second shard thread (perf, scan.pcap): the read/decode/dispatch thread is 5-8% of the samples, not the
+  bottleneck; 70% of the CPU is end-of-input document building in the shards. Documents are now written
+  without temporary Strings (-21% cycles on scan, byte-identical output); see bench/NOTES.md.
 - Open: throughput penalty of heavy spilling (mixed at 50%: 8.5x wall time; RSS-driven pressure overshoots
   because of malloc fragmentation); exact-mode sweep caps cannot reproduce Arkime's per-packet caps with N>1.
 
