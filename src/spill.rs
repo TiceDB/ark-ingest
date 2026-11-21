@@ -447,11 +447,23 @@ pub fn decode(b: &[u8]) -> Option<Session> {
 
 const REGION_BITS: u32 = 20;
 
-/// Location of a spilled record.
+/// Location of a spilled record: offset (40 bits, 1 TiB) and length (24 bits) packed in 8 bytes.
 #[derive(Clone, Copy, Debug)]
-pub struct SpillRef {
-    pub off: u64,
-    pub len: u32,
+pub struct SpillRef(u64);
+
+/// Largest encoded session that is spilled (bigger ones stay in RAM).
+pub const MAX_RECORD: usize = (1 << 24) - 64;
+
+impl SpillRef {
+    fn new(off: u64, len: usize) -> SpillRef {
+        SpillRef((off << 24) | len as u64)
+    }
+    pub fn off(self) -> u64 {
+        self.0 >> 24
+    }
+    pub fn len(self) -> u32 {
+        (self.0 & 0xff_ffff) as u32
+    }
 }
 
 /// One shard's spill file.
@@ -488,11 +500,11 @@ impl SpillFile {
             self.buf.push(0);
             self.buf.extend_from_slice(data);
         }
-        let r = SpillRef { off: self.end, len: self.buf.len() as u32 };
-        self.file.write_all_at(&self.buf, r.off)?;
-        self.end += r.len as u64;
+        let r = SpillRef::new(self.end, self.buf.len());
+        self.file.write_all_at(&self.buf, r.off())?;
+        self.end += r.len() as u64;
         self.live_records += 1;
-        self.live_bytes += r.len as u64;
+        self.live_bytes += r.len() as u64;
         let (a, b) = Self::span(r);
         if self.regions.len() <= b {
             self.regions.resize(b + 1, 0);
@@ -504,13 +516,13 @@ impl SpillFile {
     }
 
     fn span(r: SpillRef) -> (usize, usize) {
-        ((r.off >> REGION_BITS) as usize, ((r.off + r.len.max(1) as u64 - 1) >> REGION_BITS) as usize)
+        ((r.off() >> REGION_BITS) as usize, ((r.off() + r.len().max(1) as u64 - 1) >> REGION_BITS) as usize)
     }
 
     /// Read a record back and release its space.
     pub fn take(&mut self, r: SpillRef) -> std::io::Result<Vec<u8>> {
-        let mut b = vec![0u8; r.len as usize];
-        self.file.read_exact_at(&mut b, r.off)?;
+        let mut b = vec![0u8; r.len() as usize];
+        self.file.read_exact_at(&mut b, r.off())?;
         self.release(r);
         if b.first() == Some(&1) && b.len() >= 5 {
             let n = u32::from_le_bytes([b[1], b[2], b[3], b[4]]) as usize;
@@ -522,7 +534,7 @@ impl SpillFile {
 
     fn release(&mut self, r: SpillRef) {
         self.live_records -= 1;
-        self.live_bytes -= r.len as u64;
+        self.live_bytes -= r.len() as u64;
         if self.live_records == 0 {
             let _ = self.file.set_len(0);
             self.end = 0;

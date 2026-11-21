@@ -20,7 +20,7 @@ fn mem_report(e: &Engine) {
     tags.push(format!("python={}", mem::external_heap()));
     let t = e.shard_totals();
     println!(
-        "mem: slot={}B session={}B interned={} sessions_at_eof={} heap_start={} heap_eof={} heap_peak={} rss_start={} rss_eof={} rss_peak={} heap_per_session={:.1} rss_per_session={:.1} tags={{{}}} budget={} spill_writes={} spill_restores={} spilled_at_end={} unspillable={} unspillable_bytes={} blocked_ms={} shards={}",
+        "mem: slot={}B session={}B interned={} sessions_at_eof={} heap_start={} heap_eof={} heap_peak={} rss_start={} rss_eof={} rss_peak={} heap_per_session={:.1} rss_per_session={:.1} tags={{{}}} budget={} spill_writes={} spill_restores={} spilled_at_end={} unspillable={} unspillable_bytes={} unspillable_total={} blocked_ms={} shards={}",
         ark_ingest::shard::layout_sizes().0,
         ark_ingest::shard::layout_sizes().1,
         field::interned(),
@@ -40,6 +40,7 @@ fn mem_report(e: &Engine) {
         t.spilled,
         t.unspillable,
         t.unspillable_bytes,
+        t.unspillable_total,
         e.blocked_ms,
         e.nshards
     );

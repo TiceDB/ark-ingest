@@ -86,6 +86,7 @@ pub struct ShardLive {
     /// sessions that could not be spilled (parser/object/ext state without snapshot support)
     pub unspillable: AtomicU64,
     pub unspillable_bytes: AtomicU64,
+    pub unspillable_total: AtomicU64,
     /// totals: spill writes / restores
     pub spill_writes: AtomicU64,
     pub spill_restores: AtomicU64,
@@ -110,6 +111,7 @@ impl ShardLive {
             t.spill_bytes += g(&l.spill_bytes);
             t.unspillable += g(&l.unspillable);
             t.unspillable_bytes += g(&l.unspillable_bytes);
+            t.unspillable_total += g(&l.unspillable_total);
             t.spill_writes += g(&l.spill_writes);
             t.spill_restores += g(&l.spill_restores);
         }
@@ -131,6 +133,7 @@ pub struct ShardTotals {
     pub spill_bytes: u64,
     pub unspillable: u64,
     pub unspillable_bytes: u64,
+    pub unspillable_total: u64,
     pub spill_writes: u64,
     pub spill_restores: u64,
 }
@@ -276,6 +279,8 @@ pub struct Shard {
     spilled: u64,
     pinned: u64,
     pinned_bytes: u64,
+    /// sessions that were found unspillable at least once
+    pinned_total: u64,
     spill_writes: u64,
     spill_restores: u64,
     packets_since_check: u32,
@@ -313,6 +318,7 @@ impl Shard {
             spilled: 0,
             pinned: 0,
             pinned_bytes: 0,
+            pinned_total: 0,
             spill_writes: 0,
             spill_restores: 0,
             packets_since_check: 0,
@@ -336,6 +342,7 @@ impl Shard {
         l.spill_bytes.store(self.spill.as_ref().map_or(0, |f| f.live_bytes), Relaxed);
         l.unspillable.store(self.pinned, Relaxed);
         l.unspillable_bytes.store(self.pinned_bytes, Relaxed);
+        l.unspillable_total.store(self.pinned_total, Relaxed);
         l.spill_writes.store(self.spill_writes, Relaxed);
         l.spill_restores.store(self.spill_restores, Relaxed);
     }
@@ -387,9 +394,10 @@ impl Shard {
         }
         let Body::Ram(sess) = &st.body else { return false };
         let data = match crate::spill::encode(sess) {
-            Ok(d) => d,
-            Err(_) => {
+            Ok(d) if d.len() <= crate::spill::MAX_RECORD => d,
+            _ => {
                 let est = Self::body_estimate(sess);
+                self.pinned_total += 1;
                 self.pinned += 1;
                 self.pinned_bytes += est;
                 if self.slab.get(i).has(F_RES) {
