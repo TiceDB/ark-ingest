@@ -79,16 +79,37 @@ curl -fsS "localhost:$PORT/v1/files?interface=kindtest" | grep -q "$name" && pas
   || fail "file not listed"
 curl -fsS "localhost:$PORT/metrics" | grep -E '^arkcoord_(files|backlog_files|is_leader)' | sed 's/^/    /'
 
+# The worker image parses the registered file from the shared FS (dry run: no ES writes).
+wpod=$(k get pod -l app.kubernetes.io/component=worker --field-selector=status.phase=Running -o name | head -1)
+if [[ -n "$wpod" ]]; then
+  out=$(k exec "$wpod" -- sh -c "ark-ingest --dryrun -c \"\$ARK_CONFIG\" -n if-kindtest -r /data/incoming/kindtest/$name" 2>&1 | tail -1)
+  echo "    $out"
+  [[ "$out" == *"balanced=true"* ]] && pass "ark-ingest --dryrun parsed /data/incoming/kindtest/$name in $wpod" || fail "dryrun"
+fi
+
+if k get deploy "$FULL-viewer" >/dev/null 2>&1; then
+  k rollout status "deploy/$FULL-viewer" --timeout=180s >/dev/null
+  code=$(k exec "deploy/$FULL-viewer" -- curl -s -o /dev/null -w '%{http_code}' localhost:8005/)
+  [[ "$code" == 401 || "$code" == 200 ]] && pass "viewer answers HTTP $code" || fail "viewer HTTP $code"
+  k exec "deploy/$FULL-viewer" -- test -r "/data/incoming/kindtest/$name" && pass "viewer reads the shared FS at /data" \
+    || fail "viewer cannot read /data"
+fi
+
 if [[ "$KEDA" == 1 ]]; then
-  # The registered file is backlog for class "standard" (defaultClass): KEDA must scale it from 0.
-  echo "    waiting for KEDA to scale worker-standard on the Postgres backlog..."
-  for _ in $(seq 60); do
-    [[ "$(k get deploy "$FULL-worker-standard" -o jsonpath='{.status.readyReplicas}')" -ge 1 ]] 2>/dev/null && break
-    sleep 3
-  done
+  # small has no backlog -> KEDA scales it to 0. Then queue a file for an interface of class small
+  # and expect a 0 -> 1 scale-up driven by the Postgres backlog query.
+  replicas() { k get deploy "$FULL-worker-$1" -o jsonpath='{.spec.replicas}'; }
+  wait_for() { for _ in $(seq 60); do eval "$1" && return 0; sleep 3; done; return 1; }
+  wait_for '[[ "$(replicas small)" == 0 ]]' && pass "KEDA scaled idle worker-small to 0" || fail "worker-small not at 0"
+  name2="small-$(date +%s).pcap"
+  $SUDO install -d -o 10001 -g 10001 "$ARK_KIND_DATA/incoming/kindsmall"
+  $SUDO sh -c "sed 's/kind test/kind small/' '$dir/$name' > '$ARK_KIND_DATA/incoming/kindsmall/$name2'"
+  $SUDO chown 10001:10001 "$ARK_KIND_DATA/incoming/kindsmall/$name2"
+  curl -fsS -XPOST "localhost:$PORT/v1/files" -d "{\"interface\":\"kindsmall\",\"path\":\"/data/incoming/kindsmall/$name2\"}" >/dev/null
+  curl -fsS -XPATCH "localhost:$PORT/v1/interfaces/kindsmall" -d '{"class":"small"}' >/dev/null || fail "PATCH interface class"
+  wait_for '[[ "$(k get deploy "$FULL-worker-small" -o jsonpath="{.status.readyReplicas}")" -ge 1 ]] 2>/dev/null' \
+    && pass "KEDA scaled worker-small 0 -> $(replicas small) on backlog" || fail "KEDA did not scale worker-small"
+  [[ "$(replicas standard)" -ge 1 ]] && pass "worker-standard at $(replicas standard) with backlog" || fail "standard"
   k get scaledobject
-  [[ "$(k get deploy "$FULL-worker-standard" -o jsonpath='{.status.readyReplicas}')" -ge 1 ]] 2>/dev/null \
-    && pass "KEDA scaled worker-standard from backlog" || fail "KEDA did not scale worker-standard"
-  check_workers
 fi
 echo "ALL CHECKS PASSED"

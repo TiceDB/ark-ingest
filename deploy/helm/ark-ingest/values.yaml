@@ -68,8 +68,10 @@ elasticsearch:
   passwordKey: password
 
 postgres:
-  # -- External Postgres DSN, e.g. postgres://arkingest:pw@pg:5432/arkingest. Stored in a
-  # chart-managed Secret. Ignored when existingSecret is set or cnpg.enabled is true.
+  # -- External Postgres DSN, e.g. postgres://arkingest:pw@pg.db.svc.cluster.local:5432/arkingest.
+  # Stored in a chart-managed Secret. Ignored when existingSecret is set or cnpg.enabled is true.
+  # With keda.enabled the KEDA operator connects with this DSN from its own namespace, so use a
+  # fully qualified host name (the CNPG "uri" already is).
   url: ""
   # -- Use an existing Secret holding the DSN instead of `url`.
   existingSecret: ""

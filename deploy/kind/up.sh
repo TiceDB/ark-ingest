@@ -80,6 +80,9 @@ if [[ "$(kubectl --context "$KCTX" get pv ark-shared-pv -o jsonpath='{.status.ph
   kubectl --context "$KCTX" patch pv ark-shared-pv --type json -p '[{"op":"remove","path":"/spec/claimRef"}]'
 fi
 k apply -f "$HERE/postgres.yaml"
+# FQDN host: the KEDA operator (namespace keda) runs the backlog query with this DSN too.
+k create secret generic ark-pg --dry-run=client -o yaml \
+  --from-literal=pgUrl="postgres://arkingest:arkingest@ark-pg.$NAMESPACE.svc.cluster.local:5432/arkingest" | k apply -f -
 k rollout status deploy/ark-pg --timeout=180s
 
 if [[ "${WITH_KEDA:-0}" == 1 ]]; then
