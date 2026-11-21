@@ -225,6 +225,10 @@ const KNOWN_KEYS: &[&str] = &[
     "elasticsearchAPIKey", "elasticsearchBasicAuth", "compressES", "esBulkQuery", "noLockPcap", "hostname",
     "idMode", "idProvenance", "dstatsIntervals", "statsInterval", "esMaxInflightBulks", "esInflightBudgetMB",
     "esRetryForever", "esMaxAttempts", "deadLetterDir", "esRequestTimeout", "freeSpaceG",
+    // flow sources (src/flows)
+    "flowCollectorPorts", "flowFormats", "flowCombine", "flowCombineTimeout", "flowDedup", "flowMaxPending",
+    "flowScaleSampling", "sflowIdleTimeout", "sflowActiveTimeout", "flowMaxOrphanBytes", "flowTags",
+    "flowExporterTag",
 ];
 
 /// Settings used by the core engine. Parsers read their own keys through `raw`.
