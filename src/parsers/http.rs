@@ -1106,3 +1106,90 @@ pub fn init(c: &mut ParserInit) {
     };
     let _ = ST.set((fields, cfgv));
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parsers::util::testutil::{assert_pcap, fuzz, fuzz_seed, session};
+
+    const REQ: &[u8] = b"POST /p/a?x=1&y=%41 HTTP/1.1\r\nHost: Example.COM:8080\r\nUser-Agent: t\r\nX-Forwarded-For: 10.1.2.3, 10.4.5.6\r\nCookie: a=b; c=d\r\nAuthorization: Basic dXNlcjpwYXNz\r\nContent-Length: 11\r\n\r\npassword=ab";
+    const RES: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nWWW-Authenticate: NTLM TlRMTVNTUAABAAAAB4IIogAAAAAAAAAAAAAAAAAAAAAKAGFKAAAADw==\r\n\r\nGIF89a";
+
+    fn run(reqs: &[(&[u8], usize)]) -> Session {
+        let mut s = session();
+        s.port2 = 80;
+        classify(&mut s, reqs[0].0, reqs[0].1, "");
+        for (d, w) in reqs {
+            s.process_data(d, *w);
+        }
+        s.parsers_save(true);
+        s
+    }
+
+    #[test]
+    fn request_response_fields() {
+        let s = run(&[(REQ, 0), (RES, 1)]);
+        let (f, _) = state().unwrap();
+        assert!(s.has_string(f.host, b"example.com"));
+        assert!(s.has_string(f.urls, b"example.com:8080/p/a?x=1&y=%41"));
+        assert!(s.has_string(f.path, b"/p/a"));
+        assert!(s.has_string(f.key, b"y"));
+        assert!(s.has_string(f.value, b"A"));
+        assert!(s.has_string(f.cookie_key, b"c"));
+        assert!(s.has_string(f.cookie_value, b"d"));
+        assert!(s.has_string(f.user, b"user"));
+        assert!(s.has_string(f.at, b"basic"));
+        assert!(s.has_string(f.at, b"ntlm"));
+        assert!(s.has_string(f.method, b"POST"));
+        assert!(s.has_string(f.req_body, b"password=ab"));
+        assert!(s.has_string(f.magic, b"image/gif"));
+        assert_eq!(s.field_count(f.xff), 1); // " 10.4.5.6" has a leading space: inet_aton rejects it
+        assert_eq!(s.field_count(f.md5), 2);
+        assert!(s.has_protocol("http"));
+        assert!(s.has_protocol("ntlm"));
+        assert!(s.has_string(crate::field::registry().tags, b"http:password"));
+    }
+
+    #[test]
+    fn split_bytes_same_result() {
+        let mut s = session();
+        classify(&mut s, REQ, 0, "");
+        for c in REQ.chunks(3) {
+            s.process_data(c, 0);
+        }
+        let (f, _) = state().unwrap();
+        assert!(s.has_string(f.urls, b"example.com:8080/p/a?x=1&y=%41"));
+        assert!(s.has_string(f.user, b"user"));
+    }
+
+    #[test]
+    fn subparser_keys() {
+        assert_eq!(subparser_key(b"/CertSrv//./x/../certfnsh.asp").unwrap(), b"/certsrv/certfnsh.asp");
+        assert_eq!(subparser_key(b"http://h/wsman").unwrap(), b"/wsman");
+        assert_eq!(subparser_key(b"/a%252Fb/").unwrap(), b"/a/b/");
+    }
+
+    #[test]
+    fn corpus() {
+        assert_pcap("http-content-zip", &["\"bodyMagic\":[\"application/zip\"]", "\"md5\":[\"40be8f5100e9beabab293c9d7bacaff0\"]"]);
+    }
+
+    #[test]
+    fn robustness() {
+        fuzz_seed(REQ, |s, d| {
+            classify(s, d, 0, "");
+            s.process_data(d, 0);
+            s.process_data(d, 1);
+            s.parsers_save(true);
+        });
+        fuzz(|s, d| {
+            parse_url(s, d);
+            parse_cookie(s, d);
+            add_header(s, FieldId::NONE, true, d, d);
+            let _ = subparser_key(d);
+            if let Some((f, _)) = state() {
+                parse_authorization(s, f, d, false);
+            }
+        });
+    }
+}

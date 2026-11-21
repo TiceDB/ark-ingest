@@ -201,7 +201,7 @@ fn lower(c: u8) -> u8 {
 }
 #[inline]
 fn is_alpha(c: u8) -> bool {
-    (b'a'..=b'z').contains(&lower(c))
+    lower(c).is_ascii_lowercase()
 }
 #[inline]
 fn is_num(c: u8) -> bool {
@@ -406,6 +406,7 @@ impl HttpParser {
     }
 
     /// `http_parser_execute`; returns the number of bytes parsed. `data.is_empty()` signals EOF.
+    #[allow(unused_assignments)]
     pub fn execute<C: HttpCallbacks>(&mut self, cb: &mut C, data: &[u8]) -> usize {
         if self.http_errno != HPE_OK {
             return 0;

@@ -28,25 +28,12 @@ static ST: OnceLock<F> = OnceLock::new();
 
 #[derive(Clone)]
 pub struct WebSocket {
-    buf: ParserBufPlain,
+    buf: ParserBuf,
     payload_bytes: u64,
     frame_cnt: u32,
     masked_frames: u32,
     text_sample_cnt: u16,
     cur_opcode: [u8; 2],
-}
-
-/// ParserBuf is not Clone; keep the buffer behind a tiny wrapper.
-struct ParserBufPlain(ParserBuf);
-impl Clone for ParserBufPlain {
-    fn clone(&self) -> Self {
-        let mut b = ParserBuf::default();
-        b.buf = self.0.buf.clone();
-        b.skipping = self.0.skipping;
-        b.buf_size = self.0.buf_size;
-        b.buf_max = self.0.buf_max;
-        ParserBufPlain(b)
-    }
 }
 
 /// Frame header: (header len, payload len, masked, opcode); None = need more bytes.
@@ -98,7 +85,7 @@ fn valid_prefix(b: &[u8], s: &mut Session, f: FieldId) -> bool {
 impl WebSocket {
     pub fn new() -> WebSocket {
         WebSocket {
-            buf: ParserBufPlain(ParserBuf::default()),
+            buf: ParserBuf::default(),
             payload_bytes: 0,
             frame_cnt: 0,
             masked_frames: 0,
@@ -131,7 +118,7 @@ impl super::Parser for WebSocket {
     fn parse(&mut self, s: &mut Session, data: &[u8], which: usize) -> ParserRc {
         let f = ST.get().unwrap();
         let w = which & 1;
-        let buf = &mut self.buf.0;
+        let buf = &mut self.buf;
         if !buf.add(w, data) {
             s.add_tag("websocket:frame-too-long");
             return ParserRc::Unregister;
@@ -244,4 +231,40 @@ pub fn init(c: &mut ParserInit) {
     c.register_sub("http", b"websocket", register_sub, "");
     let sample_cnt = c.cfg.raw.int("websocketTextSampleCnt", 4, 0, 1024);
     let _ = ST.set(F { opcode, close_code, close_reason, payload_bytes, frame_cnt, text_sample, masked, sample_cnt });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parsers::util::testutil::{assert_pcap, fuzz, session};
+    use crate::parsers::Parser;
+
+    #[test]
+    fn frames() {
+        let mut s = session();
+        let mut ws = WebSocket::new();
+        // masked text "Hi", unmasked close 1000 "bye"
+        let d = [0x81, 0x82, 1, 2, 3, 4, b'H' ^ 1, b'i' ^ 2, 0x88, 0x05, 0x03, 0xe8, b'b', b'y', b'e'];
+        assert_eq!(ws.parse(&mut s, &d, 0), ParserRc::Continue);
+        ws.save(&mut s, true);
+        let f = ST.get().unwrap();
+        assert!(s.has_string(f.text_sample, b"Hi"));
+        assert!(s.has_string(f.close_reason, b"bye"));
+        assert!(s.has_string(f.opcode, b"Close"));
+    }
+
+    #[test]
+    fn corpus() {
+        assert_pcap("websocket", &["\"hello websocket\"", "\"frameCnt\":5"]);
+    }
+
+    #[test]
+    fn robustness() {
+        fuzz(|s, d| {
+            let mut ws = WebSocket::new();
+            let _ = ws.parse(s, d, 0);
+            let _ = ws.parse(s, d, 1);
+            ws.free(s);
+        });
+    }
 }
