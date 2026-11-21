@@ -1369,7 +1369,7 @@
     },
     {
       "type": "row",
-      "title": "Workers (engine metrics - placeholders until the worker loop exports them)",
+      "title": "Workers (engine metrics, ark-ingest worker /metrics)",
       "id": 28,
       "collapsed": false,
       "gridPos": {
@@ -1388,7 +1388,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "PLACEHOLDER: metric name proposed for the worker /metrics endpoint (PLAN \u00a74.6, \u00a78.1); panel stays empty until the worker exports it.",
+      "description": "Exported by `ark-ingest worker` on --metrics-listen (default :9300, /metrics).",
       "gridPos": {
         "h": 8,
         "w": 12,
@@ -1451,7 +1451,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "PLACEHOLDER: metric name proposed for the worker /metrics endpoint (PLAN \u00a74.6, \u00a78.1); panel stays empty until the worker exports it.",
+      "description": "Exported by `ark-ingest worker` on --metrics-listen (default :9300, /metrics).",
       "gridPos": {
         "h": 8,
         "w": 12,
@@ -1514,7 +1514,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "PLACEHOLDER: metric name proposed for the worker /metrics endpoint (PLAN \u00a74.6, \u00a78.1); panel stays empty until the worker exports it.",
+      "description": "Exported by `ark-ingest worker` on --metrics-listen (default :9300, /metrics).",
       "gridPos": {
         "h": 8,
         "w": 12,
@@ -1577,7 +1577,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "PLACEHOLDER: metric name proposed for the worker /metrics endpoint (PLAN \u00a74.6, \u00a78.1); panel stays empty until the worker exports it. result = emitted|acked|dup_409|dead_lettered.",
+      "description": "Exported by `ark-ingest worker` on --metrics-listen (default :9300, /metrics). result = emitted|acked|dup_409|dead_lettered|draft.",
       "gridPos": {
         "h": 8,
         "w": 12,
@@ -1631,7 +1631,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "PLACEHOLDER: metric name proposed for the worker /metrics endpoint (PLAN \u00a74.6, \u00a78.1); panel stays empty until the worker exports it.",
+      "description": "Exported by `ark-ingest worker` on --metrics-listen (default :9300, /metrics).",
       "gridPos": {
         "h": 8,
         "w": 12,
@@ -1640,7 +1640,7 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "Bps",
+          "unit": "short",
           "custom": {
             "fillOpacity": 10,
             "lineWidth": 1,
@@ -1671,8 +1671,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(rate(arkworker_spill_bytes_out_total{job=~\"$worker_job\",namespace=~\"$namespace\"}[5m]))",
-          "legendFormat": "out",
+          "expr": "sum(rate(arkworker_spill_writes_total{job=~\"$worker_job\",namespace=~\"$namespace\"}[5m]))",
+          "legendFormat": "sessions spilled/s",
           "refId": "A"
         },
         {
@@ -1680,8 +1680,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(rate(arkworker_spill_bytes_in_total{job=~\"$worker_job\",namespace=~\"$namespace\"}[5m]))",
-          "legendFormat": "in",
+          "expr": "sum(rate(arkworker_spill_restores_total{job=~\"$worker_job\",namespace=~\"$namespace\"}[5m]))",
+          "legendFormat": "sessions restored/s",
           "refId": "B"
         },
         {
@@ -1689,21 +1689,30 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(arkworker_unspillable_bytes{job=~\"$worker_job\",namespace=~\"$namespace\"})",
-          "legendFormat": "unspillable",
+          "expr": "sum(arkworker_spill_bytes{job=~\"$worker_job\",namespace=~\"$namespace\"})",
+          "legendFormat": "spill file bytes",
           "refId": "C"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum(arkworker_unspillable_bytes{job=~\"$worker_job\",namespace=~\"$namespace\"})",
+          "legendFormat": "unspillable bytes",
+          "refId": "D"
         }
       ]
     },
     {
       "type": "timeseries",
-      "title": "Checkpoints / ES bulk latency",
+      "title": "Checkpoints / ES",
       "id": 34,
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "PLACEHOLDER: metric name proposed for the worker /metrics endpoint (PLAN \u00a74.6, \u00a78.1); panel stays empty until the worker exports it.",
+      "description": "Exported by `ark-ingest worker` on --metrics-listen (default :9300, /metrics).",
       "gridPos": {
         "h": 8,
         "w": 12,
@@ -1712,7 +1721,7 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "s",
+          "unit": "short",
           "custom": {
             "fillOpacity": 10,
             "lineWidth": 1,
@@ -1744,7 +1753,7 @@
             "uid": "${datasource}"
           },
           "expr": "histogram_quantile(0.95, sum by (le) (rate(arkworker_checkpoint_seconds_bucket{job=~\"$worker_job\",namespace=~\"$namespace\"}[15m])))",
-          "legendFormat": "checkpoint p95",
+          "legendFormat": "checkpoint p95 (s)",
           "refId": "A"
         },
         {
@@ -1752,9 +1761,144 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "histogram_quantile(0.95, sum by (le) (rate(arkworker_es_bulk_seconds_bucket{job=~\"$worker_job\",namespace=~\"$namespace\"}[5m])))",
-          "legendFormat": "ES bulk p95",
+          "expr": "sum(arkworker_es_pending_ops{job=~\"$worker_job\",namespace=~\"$namespace\"})",
+          "legendFormat": "ES pending ops",
           "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum(rate(arkworker_es_retries_total{job=~\"$worker_job\",namespace=~\"$namespace\"}[5m]))",
+          "legendFormat": "ES retries/s",
+          "refId": "C"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Leases / open sessions",
+      "id": 35,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "Exported by `ark-ingest worker` on --metrics-listen (default :9300, /metrics).",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 98
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "fillOpacity": 10,
+            "lineWidth": 1,
+            "stacking": {
+              "mode": "none"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (state) (arkworker_lease_state{job=~\"$worker_job\",namespace=~\"$namespace\"})",
+          "legendFormat": "lease {{state}}",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (event) (rate(arkworker_lease_events_total{job=~\"$worker_job\",namespace=~\"$namespace\"}[15m]))",
+          "legendFormat": "{{event}}",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum(arkworker_open_sessions{job=~\"$worker_job\",namespace=~\"$namespace\"})",
+          "legendFormat": "open sessions",
+          "refId": "C"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Files by result",
+      "id": 36,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "Exported by `ark-ingest worker` on --metrics-listen (default :9300, /metrics).",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 98
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": {
+            "fillOpacity": 10,
+            "lineWidth": 1,
+            "stacking": {
+              "mode": "none"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (status) (rate(arkworker_files_total{job=~\"$worker_job\",namespace=~\"$namespace\"}[15m]))",
+          "legendFormat": "{{status}}",
+          "refId": "A"
         }
       ]
     }

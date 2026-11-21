@@ -355,6 +355,8 @@ struct Run<'a> {
     admits0: u64,
     /// last values pushed to the worker metrics
     pushed: (u64, u64, u64, u64),
+    pushed_es: (u64, u64, u64, u64, u64),
+    pushed_blocked: u64,
     dead0: u64,
     dead_dir: String,
     /// processing a late group on a mini-stream engine (no checkpoints / releases meanwhile)
@@ -421,6 +423,8 @@ impl<'a> Run<'a> {
             stats: None,
             admits0: 0,
             pushed: (0, 0, 0, 0),
+            pushed_es: (0, 0, 0, 0, 0),
+            pushed_blocked: 0,
             dead0,
             in_late: false,
             dead_dir: cfg.raw.str("deadLetterDir", Some("es-deadletter")).unwrap_or_default(),
@@ -638,12 +642,16 @@ impl<'a> Run<'a> {
         m.spill_bytes.store(t.spill_bytes, Relaxed);
         m.unspillable_bytes.store(t.unspillable_bytes, Relaxed);
         m.es_pending.store(self.es.sink.pending_total(), Relaxed);
-        m.docs_acked.store(s.docs_ok, Relaxed);
-        m.docs_dup.store(s.dup, Relaxed);
-        m.docs_dead.store(s.dead_lettered, Relaxed);
-        m.es_bulks.store(s.bulks, Relaxed);
-        m.es_retries.store(s.retries, Relaxed);
-        m.blocked_ms.store(e.blocked_ms, Relaxed);
+        let sc = (s.docs_ok, s.dup, s.dead_lettered, s.bulks, s.retries);
+        let p = self.pushed_es;
+        m.add(&m.docs_acked, sc.0.saturating_sub(p.0));
+        m.add(&m.docs_dup, sc.1.saturating_sub(p.1));
+        m.add(&m.docs_dead, sc.2.saturating_sub(p.2));
+        m.add(&m.es_bulks, sc.3.saturating_sub(p.3));
+        m.add(&m.es_retries, sc.4.saturating_sub(p.4));
+        self.pushed_es = sc;
+        m.add(&m.blocked_ms, e.blocked_ms.saturating_sub(self.pushed_blocked));
+        self.pushed_blocked = e.blocked_ms;
         let r = Relaxed;
         self.live.packets.store(e.totals.packets_read, r);
         self.live.bytes.store(e.totals.bytes_read, r);
