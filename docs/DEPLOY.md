@@ -183,7 +183,41 @@ kubectl -n ark port-forward svc/ark-ingest-coordinator 8090 &
 curl -s localhost:8090/v1/status | jq .
 ```
 
-## 7. Monitoring
+## 7. Index layout and per-interface deletion (PLAN §4.11, docs/DELETION.md)
+
+`indexMode: shared` (default) writes the standard `<prefix>sessions3-<suffix>` indices; nothing else
+to configure. `indexMode: grouped` writes `<prefix>g<NNN>_sessions3-<suffix>`; the coordinator
+bin-packs interfaces into groups (`groups.targetBytesPerDay`) and hands the group to the worker in
+each lease (`group_no`; single worker CLI: `ark-ingest --index-group N`, or `indexMode=grouped` +
+`indexGroup=N` in the ini). Setting it up:
+
+```bash
+# 1. after db.pl init / every db.pl upgrade: clone both sessions3 templates (sessions3 + ECS) for
+#    <prefix>g*_sessions3-* (order, settings, mappings and _meta.molochDbVersion copied verbatim)
+scripts/grouped-indices.py --es http://es:9200 --prefix arkime_ templates [--update-existing]
+# 2. viewer: add the printed line to the viewer's [default] (helm: viewer.config.queryExtraIndices)
+scripts/grouped-indices.py --prefix arkime_ viewer-config
+# 3. retention (db.pl expire ignores these names): run daily, e.g. as a CronJob
+scripts/grouped-indices.py --es http://es:9200 --prefix arkime_ retention --days 90 [--dry-run]
+scripts/grouped-indices.py --es http://es:9200 --prefix arkime_ list
+```
+
+Deleting an interface: `POST /v1/interfaces/<id>/delete` (`{"delete_pcaps": true}` also removes
+pcaps when `jobs.allowPcapDeletion`); progress in `GET /v1/jobs/<id>`. The job fences the stream,
+then removes sessions (shared: `_delete_by_query` `term node` on `<prefix>sessions3-*`; grouped: the
+indices of every group the interface was ever in are **dropped** when it was their only live member
+(`jobs.dropDedicatedGroups`), else `_delete_by_query` on those groups only, plus the shared indices
+(`jobs.deleteIncludeSharedIndices`)), verifies the count is 0, then deletes files docs, `sequence
+fn-<node>`, `stats/<node>`, `dstats` of the node, pcaps (optional) and ledger rows, and tombstones the
+interface. `jobs.expungeDeletes: true` starts `only_expunge_deletes` forcemerges afterwards (I/O
+heavy; better run off-peak by hand). `elasticsearch.deleteRequestsPerSecond` throttles the delete.
+
+Grouped-mode caveats: the stock viewer refreshes only its own `sessions3*` pattern after tag/hunt
+updates, so tags on grouped sessions become searchable after the index `refresh_interval` (60 s by
+db.pl default); each group adds one index per rotation period (watch the shard count:
+groups × days); `db.pl expire`/ILM do not cover the grouped names (use the retention command).
+
+## 8. Monitoring
 
 Import `deploy/grafana/ark-ingest.json` (regenerate with `python3 deploy/grafana/gen_dashboard.py`).
 Coordinator panels: backlog bytes/files/streams and oldest age by class, files and bytes by ledger

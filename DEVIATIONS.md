@@ -43,6 +43,8 @@ or where Arkime behaviour looks like a bug that we currently *match*.
 | BPF compile | libpcap linked | libpcap `dlopen`ed when a BPF is configured; Rust cBPF interpreter |
 | Rules `log: true` | logs matched field values | logs rule name and endpoints |
 | Rules reload on file change | yes | no (load at start) |
+| Sessions index names | `<prefix>sessions3-<suffix>` | same with `indexMode=shared` (default); `indexMode=grouped` writes `<prefix>g<NNN>_sessions3-<suffix>` (viewer reads them via `queryExtraIndices`; ids become `x@<index>:<id>`; tags/hunts on them become searchable after the index refresh interval because the viewer only refreshes its own `sessions3*` pattern; `db.pl expire` ignores them -> `scripts/grouped-indices.py retention`) |
+| Per-node cleanup (`db.pl rm-node`) | manual | coordinator delete job: sessions (delete_by_query or dropping dedicated group indices), files, `sequence fn-<node>`, `stats`, `dstats`, ledger, optional pcaps |
 
 ## Arkime behaviours matched for parity that look like bugs
 * IPv4 session-id address ordering compares addresses as little-endian u32 (affects nothing visible except tie cases).

@@ -186,6 +186,16 @@ pub struct JobsConfig {
     pub allow_pcap_deletion: bool,
     /// Re-run `_delete_by_query` up to this many times if documents remain. Default 3.
     pub delete_verify_attempts: u32,
+    /// Grouped mode: when the deleted interface is (and always was) the only live member of an index
+    /// group, drop that group's indices by name instead of `_delete_by_query`. Default true.
+    pub drop_dedicated_groups: bool,
+    /// Grouped mode: also `_delete_by_query` the shared `<prefix>sessions3-*` indices (data written
+    /// before switching from shared to grouped). A term query on a node with no documents is cheap.
+    /// Default true.
+    pub delete_include_shared_indices: bool,
+    /// After `_delete_by_query`, start `_forcemerge?only_expunge_deletes=true` on the affected indices
+    /// (background task, not awaited; heavy I/O — see docs/DELETION.md). Default false.
+    pub expunge_deletes: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -322,7 +332,14 @@ impl Default for EsConfig {
 }
 impl Default for JobsConfig {
     fn default() -> Self {
-        JobsConfig { poll_seconds: 5, allow_pcap_deletion: false, delete_verify_attempts: 3 }
+        JobsConfig {
+            poll_seconds: 5,
+            allow_pcap_deletion: false,
+            delete_verify_attempts: 3,
+            drop_dedicated_groups: true,
+            delete_include_shared_indices: true,
+            expunge_deletes: false,
+        }
     }
 }
 impl Default for LeaderConfig {
