@@ -1,4 +1,5 @@
 # Helm values for the kind test cluster (tiny resources; see up.sh). elasticsearch.url is set by up.sh.
+fullnameOverride: ark-ingest
 images:
   ingest: { repository: ark-ingest, tag: dev, pullPolicy: Never }
   coordinator: { repository: ark-coordinator, tag: dev, pullPolicy: Never }

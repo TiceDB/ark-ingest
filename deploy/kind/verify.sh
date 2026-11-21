@@ -10,7 +10,7 @@ SUDO="${SUDO:-sudo}"
 export KUBECONFIG="${KUBECONFIG:-$HOME/.kube/kind-$CLUSTER.yaml}"
 KCTX="kind-$CLUSTER"
 k() { kubectl --context "$KCTX" -n "$NAMESPACE" "$@"; }
-FULL="$RELEASE-ark-ingest"
+FULL="${FULLNAME:-ark-ingest}"
 fail() { echo "FAIL: $*"; exit 1; }
 pass() { echo "PASS: $*"; }
 
