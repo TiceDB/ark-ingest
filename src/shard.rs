@@ -18,6 +18,9 @@ use crate::packet::*;
 use crate::session::{create_session_id, session_fp, RootId, Session, SessionId, TimeVal, NIL};
 use crate::{sctp, tcp};
 
+mod ckpt;
+pub use ckpt::{ExportInfo, ImportAcc, SesRec, ShardScalars};
+
 #[derive(Default, Clone, Copy)]
 struct List {
     head: u32,

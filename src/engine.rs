@@ -17,6 +17,9 @@ use crate::mem;
 use crate::shard::{PcapWriter, Shard, ShardLive, ShardTotals};
 use crossbeam_channel::{bounded, Receiver, Sender, TrySendError};
 
+mod ckpt;
+pub use ckpt::EngineState;
+
 /// Receives finished session documents.
 pub trait DocSink {
     fn doc(&mut self, d: Doc);
@@ -158,6 +161,9 @@ pub enum Msg {
     Tick(i64),
     /// End of input: save everything and stop.
     Flush,
+    /// Run code on the shard (checkpoints, barriers); the returned closure runs after the documents
+    /// it produced were handed to the output channel.
+    Call(Box<dyn FnOnce(&mut Shard) -> Box<dyn FnOnce() + Send> + Send>),
 }
 
 enum Out {
@@ -262,6 +268,11 @@ fn shard_main(k: usize, cfg: Arc<Config>, rx: Receiver<Vec<Msg>>, out: Sender<Ou
             match m {
                 Msg::Pkt(p, a, b) => sh.on_packet(p, a, b),
                 Msg::Tick(w) => sh.on_tick(w),
+                Msg::Call(f) => {
+                    let done = f(&mut sh);
+                    send(&out, &mut sh.docs);
+                    done();
+                }
                 Msg::Flush => {
                     sh.flush_with(|d| send(&out, d));
                     sh.publish();
