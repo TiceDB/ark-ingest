@@ -24,6 +24,7 @@ fn add_string_field(s: &mut Session, field: FieldId, data: &[u8], offset: usize,
 }
 
 #[derive(Default)]
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Tds {
     pb: ParserBuf,
 }
@@ -106,6 +107,7 @@ fn classify(s: &mut Session, d: &[u8], which: usize, _uw: &'static str) {
 }
 
 pub fn init(c: &mut ParserInit) {
+    crate::spill::register_parser::<Tds>();
     c.tcp("tds", "", 0, b"\x02\x00\x02\x00\x00\x00\x01\x00", classify);
     c.tcp("tds7", "", 0, b"\x10\x01", classify);
     c.tcp("tds7", "", 0, b"\x12\x01", classify);

@@ -9,6 +9,7 @@ use crate::session::Session;
 static F: OnceLock<(FieldId, FieldId)> = OnceLock::new();
 
 #[derive(Clone, Default)]
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Irc {
     state: u32,
 }
@@ -82,6 +83,7 @@ fn classify(s: &mut Session, d: &[u8], _w: usize, _uw: &'static str) {
 }
 
 pub fn init(c: &mut ParserInit) {
+    crate::spill::register_parser::<Irc>();
     use FieldType::*;
     use flags::*;
     let nick = c.fields.define("irc", "termfield", "irc.nick", "Nickname", "irc.nick", "Nicknames set", StrGHash, CNT);

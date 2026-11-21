@@ -114,6 +114,7 @@ pub fn huff_decode(src: &[u8]) -> Option<Vec<u8>> {
 pub type Nv = (Vec<u8>, Vec<u8>);
 
 #[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Inflater {
     dyn_table: VecDeque<Nv>,
     dyn_size: usize,

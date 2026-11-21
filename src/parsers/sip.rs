@@ -211,6 +211,7 @@ fn process(s: &mut Session, d: &[u8]) -> i32 {
     cl
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct SipUdp;
 
 impl Parser for SipUdp {
@@ -220,6 +221,7 @@ impl Parser for SipUdp {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct SipTcp {
     pb: ParserBuf,
 }
@@ -283,6 +285,8 @@ fn classify_tcp(s: &mut Session, d: &[u8], _w: usize, _uw: &'static str) {
 }
 
 pub fn init(c: &mut ParserInit) {
+    crate::spill::register_parser::<SipUdp>();
+    crate::spill::register_parser::<SipTcp>();
     let d = |c: &mut ParserInit, kind: &str, exp: &str, fr: &str, help: &str, t: FieldType| c.fields.define("sip", kind, exp, fr, exp, help, t, flags::CNT);
     let method = d(c, "termfield", "sip.method", "Method", "SIP method (INVITE, BYE, REGISTER, etc.)", FieldType::StrGHash);
     let status_code = d(c, "integer", "sip.statuscode", "Status Code", "SIP response status codes", FieldType::IntGHash);

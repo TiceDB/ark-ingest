@@ -134,6 +134,7 @@ fn parse_mcs_connect(s: &mut Session, b: &Bsb) {
 }
 
 #[derive(Default)]
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Rdp {
     pb: ParserBuf,
 }
@@ -249,6 +250,7 @@ fn classify(s: &mut Session, d: &[u8], _w: usize, _uw: &'static str) {
 }
 
 pub fn init(c: &mut ParserInit) {
+    crate::spill::register_parser::<Rdp>();
     let r = &mut *c.fields;
     let client_name = r.define("rdp", "termfield", "rdp.client-name", "Client Name", "rdp.clientName", "RDP client computer name", StrGHash, CNT);
     let keyboard_layout = r.define("rdp", "termfield", "rdp.keyboard-layout", "Keyboard Layout", "rdp.keyboardLayout", "RDP client keyboard layout", StrGHash, CNT);

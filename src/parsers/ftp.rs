@@ -20,6 +20,7 @@ fn f() -> &'static Fields {
 }
 
 #[derive(Clone, Default)]
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Ftp {
     line: [Vec<u8>; 2],
     server_which: usize,
@@ -165,6 +166,7 @@ fn classify(s: &mut Session, d: &[u8], which: usize, _uw: &'static str) {
 }
 
 pub fn init(c: &mut ParserInit) {
+    crate::spill::register_parser::<Ftp>();
     use FieldType::*;
     use flags::*;
     let r = &mut *c.fields;

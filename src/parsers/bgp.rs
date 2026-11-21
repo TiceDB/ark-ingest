@@ -11,6 +11,7 @@ static ST: OnceLock<(FieldId, PqId)> = OnceLock::new();
 const MARKER: [u8; 16] = [0xff; 16];
 const TYPES: [&str; 5] = ["", "OPEN", "UPDATE", "NOTIFICATION", "KEEPALIVE"];
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Bgp;
 
 impl Parser for Bgp {
@@ -44,6 +45,7 @@ fn pq_cb(s: &mut Session, _uw: u64) {
 }
 
 pub fn init(c: &mut ParserInit) {
+    crate::spill::register_parser::<Bgp>();
     c.port("bgp", "", 179, PORT_TCP_DST, classify);
     let pq = c.pq_alloc(10, pq_cb);
     let typ = c.fields.define("bgp", "uptermfield", "bgp.type", "Type", "bgp.type", "BGP Type field", FieldType::StrGHash, 0);
