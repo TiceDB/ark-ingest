@@ -42,3 +42,11 @@ script writes the output from outside the cgroup.
 Threads (`--dryrun`, wall s for packetThreads 1/2/4, machine load ~2.5): mixed 12.7 / 14.1 / 10.2,
 scan 4.5 / 4.1 / 3.6. The single read/decode/dispatch thread bounds scaling on this box. Sorted outputs are
 identical for 1/2/4 shards (`timeoutMode=exact`): mixed 280000 docs fd8fed26..., corpus 198/198 files.
+
+## 2026-11-21 Definitive benchmark (bench/RESULTS.md, results-final.jsonl/csv, run-final.sh)
+- Dedicated bench-es (8.15.0, 2 GB heap), user's app containers stopped. No ES doc loss by either tool in 56 runs;
+  the 3.2% upstream loss above did not reproduce without ES pressure.
+- mixed.pcap ES-mode expectation is 280,000 docs, not 369,164: upstream db.c:664 skips sessions without packet
+  positions unless --dryrun (89,164 empty trailing mid-save segments). ark-ingest applies the rule in --dryrun too.
+- run-final.sh pitfall fixed before the final run: a helper's loop variable `t` clobbered the caller's thread count
+  (bash dynamic scoping).
