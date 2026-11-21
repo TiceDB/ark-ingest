@@ -42,7 +42,9 @@ the files doc names the input. Rewrite (`pcapWriteMethod=rewrite`, or `auto` for
 from the first record with caplen > 65535 on) copies the packet into `<pcapDir>/<node>/<node>-YYMMDD-<num>.pcap.zst`
 (`.pcap.gz`, `.pcap`, `.arkime` when encrypted): one output per (input file, linktype), file numbers from
 `fn-<node>`, files doc (locked=0, compression, uncompressedBits, encryption fields) created with refresh before
-any session references it. `main` calls `Storage::finish_input` after each input: zstd/gzip end -> flush ->
+any session references it. Every shard gets a clone of the same `Storage` (`WriterFactory`; shared state behind a
+mutex); the dispatcher's `file_num` call numbers in-place inputs only. `main` calls `Engine::sync` (barrier: all
+shard threads have processed the input's packets) and then `Storage::finish_input` after each input: zstd/gzip end -> flush ->
 fsync(file, dir) -> files close `_update`; only then does the input count as done. A crash leaves a files doc
 without `finishTimestamp`/`packets` (detectable partial file; the re-ingest allocates fresh numbers).
 Records with caplen > 65535 (read only when storage may rewrite, `Engine::keep_oversize`) are stored cut to
