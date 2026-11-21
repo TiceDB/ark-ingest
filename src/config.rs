@@ -225,6 +225,8 @@ const KNOWN_KEYS: &[&str] = &[
     "elasticsearchAPIKey", "elasticsearchBasicAuth", "compressES", "esBulkQuery", "noLockPcap", "hostname",
     "idMode", "idProvenance", "dstatsIntervals", "statsInterval", "esMaxInflightBulks", "esInflightBudgetMB",
     "esRetryForever", "esMaxAttempts", "deadLetterDir", "esRequestTimeout", "freeSpaceG",
+    // threading and memory model (src/engine.rs, src/spill.rs, src/mem.rs)
+    "timeoutMode", "memoryBudget", "spillDir", "spillForce", "spillCompressLevel", "stuckSeconds",
     // flow sources (src/flows)
     "flowCollectorPorts", "flowFormats", "flowCombine", "flowCombineTimeout", "flowDedup", "flowMaxPending",
     "flowScaleSampling", "sflowIdleTimeout", "sflowActiveTimeout", "flowMaxOrphanBytes", "flowTags",
@@ -246,6 +248,19 @@ pub struct Config {
     pub max_packets: u32,
     pub tcp_save_timeout: u32,
     pub max_streams: [u32; 6],
+    /// `packetThreads`: number of session shards (one thread each when > 1).
+    pub packet_threads: usize,
+    /// `timeoutMode=auto` (default): `arkime` with one shard, `exact` with several.
+    /// `timeoutMode=exact`: stream-wide clock (last packet second, broadcast to every shard on
+    /// change), uncapped timeout sweeps, no maxStreams eviction -> output independent of the shard count.
+    /// `timeoutMode=arkime`: per-shard last-packet clock, 10/50-per-packet sweep caps, maxStreams.
+    pub timeout_exact: bool,
+    /// `memoryBudget`: bytes, `NNN[kmg]` or `NN%` of the cgroup limit / host RAM (default 80%).
+    pub memory_budget: String,
+    /// `spillDir`: directory for per-shard spill files (default /var/tmp; must not be a tmpfs).
+    pub spill_dir: String,
+    /// `spillForce`: spill every session after every packet (test mode).
+    pub spill_force: bool,
     pub frags_timeout: u32,
     pub max_frags: u32,
     pub snap_len: u32,
@@ -441,6 +456,19 @@ impl Config {
             max_packets: raw.int("maxPackets", 10000, 1, 0xffff),
             tcp_save_timeout: raw.int("tcpSaveTimeout", 60 * 8, 10, 60 * 120),
             max_streams,
+            packet_threads: packet_threads as usize,
+            timeout_exact: match raw.str("timeoutMode", Some("auto")).unwrap_or_default().as_str() {
+                "arkime" | "parity" => false,
+                "exact" => true,
+                "auto" => packet_threads > 1,
+                o => return Err(format!("timeoutMode must be exact or arkime, not '{o}'")),
+            },
+            memory_budget: raw.str("memoryBudget", Some("80%")).unwrap_or_default(),
+            // /tmp is often a tmpfs (RAM): default to /var/tmp, which is disk-backed on common systems
+            spill_dir: raw.str("spillDir", None).unwrap_or_else(|| {
+                if std::path::Path::new("/var/tmp").is_dir() { "/var/tmp".to_string() } else { std::env::temp_dir().to_string_lossy().into_owned() }
+            }),
+            spill_force: raw.boolean("spillForce", false),
             frags_timeout: raw.int("fragsTimeout", 60 * 8, 60, 0xffff),
             max_frags: raw.int("maxFrags", 10000, 100, 0xffffff),
             snap_len: raw.int("snapLen", 16384, 1, 0xffff),

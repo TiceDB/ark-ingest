@@ -50,26 +50,26 @@ pub fn core() -> &'static CoreFields {
 /// Fields defined before parsers load (packet.c / session.c / parsers.c).
 pub fn define_pre_parsers(r: &mut FieldRegistry) -> CoreFields {
     let d = |r: &mut FieldRegistry, g: &str, k: &str, e: &str, db: &str, t, f| r.define(g, k, e, e, db, e, t, f);
-    let mac1 = d(r, "general", "lotermfield", "mac.src", "source.mac", StrHash, ECS_CNT | LINKED_SESSIONS | NOSAVE);
-    let mac2 = d(r, "general", "lotermfield", "mac.dst", "destination.mac", StrHash, ECS_CNT | LINKED_SESSIONS | NOSAVE);
-    let outermac1 = d(r, "general", "lotermfield", "outermac.src", "srcOuterMac", StrHash, ECS_CNT | LINKED_SESSIONS);
-    let outermac2 = d(r, "general", "lotermfield", "outermac.dst", "dstOuterMac", StrHash, ECS_CNT | LINKED_SESSIONS);
-    let dscp0 = d(r, "general", "integer", "dscp.src", "srcDscp", IntGHash, CNT);
-    let dscp1 = d(r, "general", "integer", "dscp.dst", "dstDscp", IntGHash, CNT);
-    let ttl0 = d(r, "general", "integer", "ttl.src", "srcTTL", IntGHash, CNT);
-    let ttl1 = d(r, "general", "integer", "ttl.dst", "dstTTL", IntGHash, CNT);
-    let oui1 = d(r, "general", "termfield", "oui.src", "srcOui", StrHash, CNT | LINKED_SESSIONS);
-    let oui2 = d(r, "general", "termfield", "oui.dst", "dstOui", StrHash, CNT | LINKED_SESSIONS);
-    let outeroui1 = d(r, "general", "termfield", "outeroui.src", "srcOuterOui", StrHash, CNT | LINKED_SESSIONS);
-    let outeroui2 = d(r, "general", "termfield", "outeroui.dst", "dstOuterOui", StrHash, CNT | LINKED_SESSIONS);
-    let vlan = d(r, "general", "integer", "vlan", "network.vlan.id", IntArrayUnique, ECS_CNT | LINKED_SESSIONS | NOSAVE);
-    let dot1q = d(r, "general", "integer", "vlan.dot1q", "dot1q.id", IntArrayUnique, CNT | LINKED_SESSIONS);
-    let dot1ad = d(r, "general", "integer", "vlan.dot1ad", "dot1ad.id", IntArrayUnique, CNT | LINKED_SESSIONS);
-    let vni = d(r, "general", "integer", "vni", "vni", IntGHash, CNT | LINKED_SESSIONS);
+    let mac1 = d(r, "general", "lotermfield", "mac.src", "source.mac", StrHash, ECS_CNT | LINKED_SESSIONS | NOSAVE | INTERN);
+    let mac2 = d(r, "general", "lotermfield", "mac.dst", "destination.mac", StrHash, ECS_CNT | LINKED_SESSIONS | NOSAVE | INTERN);
+    let outermac1 = d(r, "general", "lotermfield", "outermac.src", "srcOuterMac", StrHash, ECS_CNT | LINKED_SESSIONS | INTERN);
+    let outermac2 = d(r, "general", "lotermfield", "outermac.dst", "dstOuterMac", StrHash, ECS_CNT | LINKED_SESSIONS | INTERN);
+    let dscp0 = d(r, "general", "integer", "dscp.src", "srcDscp", IntGHash, CNT | INTERN);
+    let dscp1 = d(r, "general", "integer", "dscp.dst", "dstDscp", IntGHash, CNT | INTERN);
+    let ttl0 = d(r, "general", "integer", "ttl.src", "srcTTL", IntGHash, CNT | INTERN);
+    let ttl1 = d(r, "general", "integer", "ttl.dst", "dstTTL", IntGHash, CNT | INTERN);
+    let oui1 = d(r, "general", "termfield", "oui.src", "srcOui", StrHash, CNT | LINKED_SESSIONS | INTERN);
+    let oui2 = d(r, "general", "termfield", "oui.dst", "dstOui", StrHash, CNT | LINKED_SESSIONS | INTERN);
+    let outeroui1 = d(r, "general", "termfield", "outeroui.src", "srcOuterOui", StrHash, CNT | LINKED_SESSIONS | INTERN);
+    let outeroui2 = d(r, "general", "termfield", "outeroui.dst", "dstOuterOui", StrHash, CNT | LINKED_SESSIONS | INTERN);
+    let vlan = d(r, "general", "integer", "vlan", "network.vlan.id", IntArrayUnique, ECS_CNT | LINKED_SESSIONS | NOSAVE | INTERN);
+    let dot1q = d(r, "general", "integer", "vlan.dot1q", "dot1q.id", IntArrayUnique, CNT | LINKED_SESSIONS | INTERN);
+    let dot1ad = d(r, "general", "integer", "vlan.dot1ad", "dot1ad.id", IntArrayUnique, CNT | LINKED_SESSIONS | INTERN);
+    let vni = d(r, "general", "integer", "vni", "vni", IntGHash, CNT | LINKED_SESSIONS | INTERN);
     let outerip1 = d(r, "general", "ip", "outerip.src", "srcOuterIp", IpGHash, CNT | LINKED_SESSIONS);
     let outerip2 = d(r, "general", "ip", "outerip.dst", "dstOuterIp", IpGHash, CNT | LINKED_SESSIONS);
     // session.c
-    r.protocol = d(r, "general", "termfield", "protocols", "protocol", StrHash, CNT | LINKED_SESSIONS);
+    r.protocol = d(r, "general", "termfield", "protocols", "protocol", StrHash, CNT | LINKED_SESSIONS | INTERN);
     // parsers.c
     r.user = d(r, "general", "lotermfield", "user", "user", StrHash, CNT | LINKED_SESSIONS);
     let ntlm_domain = d(r, "ntlm", "termfield", "ntlm.domain", "ntlm.domain", StrHash, CNT);
@@ -80,16 +80,16 @@ pub fn define_pre_parsers(r: &mut FieldRegistry) -> CoreFields {
     // core mprotocol "parsers"
     let arp_mac = d(r, "arp", "lotermfield", "arp.mac", "arp.mac", StrHash, CNT);
     let arp_oui = d(r, "arp", "termfield", "arp.oui", "arp.oui", StrHash, CNT);
-    let arp_opcode = d(r, "arp", "integer", "arp.opcode", "arp.opcode", IntGHash, CNT);
+    let arp_opcode = d(r, "arp", "integer", "arp.opcode", "arp.opcode", IntGHash, CNT | INTERN);
     let arp_ip = d(r, "arp", "ip", "arp.ip", "arp.ip", IpGHash, CNT);
-    let esis_type = d(r, "esis", "lotermfield", "esis.type", "esis.type", StrGHash, 0);
-    let icmp_type = d(r, "general", "integer", "icmp.type", "icmp.type", IntGHash, 0);
-    let icmp_code = d(r, "general", "integer", "icmp.code", "icmp.code", IntGHash, 0);
-    let isis_type = d(r, "isis", "lotermfield", "isis.msgType", "isis.msgType", StrGHash, 0);
-    let ospf_msg_type = d(r, "ospf", "termfield", "ospf.msgType", "ospf.msgType", StrGHash, 0);
+    let esis_type = d(r, "esis", "lotermfield", "esis.type", "esis.type", StrGHash, INTERN);
+    let icmp_type = d(r, "general", "integer", "icmp.type", "icmp.type", IntGHash, INTERN);
+    let icmp_code = d(r, "general", "integer", "icmp.code", "icmp.code", IntGHash, INTERN);
+    let isis_type = d(r, "isis", "lotermfield", "isis.msgType", "isis.msgType", StrGHash, INTERN);
+    let ospf_msg_type = d(r, "ospf", "termfield", "ospf.msgType", "ospf.msgType", StrGHash, INTERN);
     let ospf_router_id = d(r, "ospf", "termfield", "ospf.routerId", "ospf.routerId", StrGHash, 0);
     let ospf_area_id = d(r, "ospf", "termfield", "ospf.areaId", "ospf.areaId", StrGHash, 0);
-    let sctp_proto_id = d(r, "sctp", "integer", "sctp.protoId", "sctp.protoId", IntGHash, 0);
+    let sctp_proto_id = d(r, "sctp", "integer", "sctp.protoId", "sctp.protoId", IntGHash, INTERN);
     CoreFields {
         mac1,
         mac2,
@@ -130,7 +130,7 @@ pub fn define_pre_parsers(r: &mut FieldRegistry) -> CoreFields {
 
 /// Fields defined after parsers load (tags, asset, custom-fields).
 pub fn define_post_parsers(r: &mut FieldRegistry, mut c: CoreFields, custom: &[(String, String)]) {
-    r.tags = r.define("general", "termfield", "tags", "Tags", "tags", "Tags", StrHash, CNT | LINKED_SESSIONS);
+    r.tags = r.define("general", "termfield", "tags", "Tags", "tags", "Tags", StrHash, CNT | LINKED_SESSIONS | INTERN);
     c.asset = r.define("general", "lotermfield", "asset", "Asset", "asset", "Asset", StrHash, CNT | LINKED_SESSIONS);
     for (k, v) in custom {
         r.define_text(Some(k), v);

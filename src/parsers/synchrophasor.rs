@@ -126,6 +126,7 @@ fn parse_frame(s: &mut Session, data: &[u8]) {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct SynchroTcp {
     pb: ParserBuf,
 }
@@ -170,6 +171,7 @@ impl Parser for SynchroTcp {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct SynchroUdp;
 
 impl Parser for SynchroUdp {
@@ -216,6 +218,8 @@ fn udp_classify(s: &mut Session, d: &[u8], _w: usize, _uw: &'static str) {
 }
 
 pub fn init(c: &mut ParserInit) {
+    crate::spill::register_parser::<SynchroTcp>();
+    crate::spill::register_parser::<SynchroUdp>();
     c.tcp("synchrophasor", "", 0, b"\xaa", tcp_classify);
     c.udp("synchrophasor", "", 0, b"\xaa", udp_classify);
     let r = &mut *c.fields;

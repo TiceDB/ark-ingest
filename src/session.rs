@@ -1,7 +1,7 @@
 //! Session state (capture/session.c, arkime.h ArkimeSession_t) and the field add API used by parsers.
 
 use crate::config::{Config, SessionIdTracking};
-use crate::field::{self, flags, c_strndup, Field, FieldId, FieldObject, FieldType, FieldVal, FIELD_MAX_JSON_SIZE, MAX_ELEMENT_SIZE};
+use crate::field::{self, flags, c_strndup, Field, FieldId, FieldObject, FieldRc, FieldType, FieldVal, InternKey, FIELD_MAX_JSON_SIZE, MAX_ELEMENT_SIZE};
 use crate::packet::{MProto, Packet, SesType};
 use crate::parsers::ParserSlot;
 use indexmap::{IndexMap, IndexSet};
@@ -31,6 +31,19 @@ impl std::fmt::Debug for SessionId {
         }
         Ok(())
     }
+}
+
+/// 128-bit fingerprint of (session table, session id): the session table key, the shard selector and
+/// the spill-file identity. Fixed seeds, so it is the same in every run.
+pub fn session_fp(ses: SesType, id: &SessionId) -> [u64; 2] {
+    use std::hash::{BuildHasher, Hasher};
+    let mut a = ahash::RandomState::with_seeds(0x41726b69, 0x6d65_5275, 0x7374_2121, 0x0102_0304).build_hasher();
+    let mut b = ahash::RandomState::with_seeds(0x9e37_79b9_7f4a_7c15, 0xbf58_476d_1ce4_e5b9, 0x94d0_49bb_1331_11eb, 0x2545_f491_4f6c_dd1d).build_hasher();
+    for h in [&mut a, &mut b] {
+        h.write_u8(ses as u8);
+        h.write(id.as_bytes());
+    }
+    [a.finish(), b.finish()]
 }
 
 fn tracking_bytes(cfg: &Config, vlan: u16, vni: u32) -> [u8; 3] {
@@ -213,17 +226,59 @@ pub struct TcpSeg {
     pub data: Vec<u8>,
 }
 
+/// A `Vec` that costs one pointer while empty (allocated on first mutable use).
+#[derive(Debug)]
+pub struct LazyVec<T>(Option<Box<Vec<T>>>);
+
+impl<T> Default for LazyVec<T> {
+    fn default() -> Self {
+        LazyVec(None)
+    }
+}
+
+impl<T> LazyVec<T> {
+    pub const fn new() -> LazyVec<T> {
+        LazyVec(None)
+    }
+    /// Free the allocation when empty.
+    pub fn shrink(&mut self) {
+        if self.0.as_ref().is_some_and(|v| v.is_empty()) {
+            self.0 = None;
+        }
+    }
+}
+
+impl<T> std::ops::Deref for LazyVec<T> {
+    type Target = Vec<T>;
+    fn deref(&self) -> &Vec<T> {
+        match &self.0 {
+            Some(v) => v,
+            None => {
+                // An empty Vec has no heap memory; any dangling-but-aligned pointer is a valid empty Vec,
+                // so a fresh one can stand in for every T.
+                const { &Vec::new() }
+            }
+        }
+    }
+}
+
+impl<T> std::ops::DerefMut for LazyVec<T> {
+    fn deref_mut(&mut self) -> &mut Vec<T> {
+        self.0.get_or_insert_with(Default::default)
+    }
+}
+
 #[derive(Default, Debug)]
 pub struct TcpState {
-    pub segs: Vec<TcpSeg>,
+    pub segs: LazyVec<TcpSeg>,
     pub syn_time: u32,
     pub ack_time: u32,
     pub syn_seq: [u32; 2],
     pub tcp_seq: [u32; 2],
     pub syn_ack_seq: [u32; 2],
     pub syn_isn: [u32; 2],
-    pub tcp_state: [u8; 2],
     pub flag_cnt: [u16; tcpflag::MAX],
+    pub tcp_state: [u8; 2],
     pub src_isn_cnt: u8,
     pub syn_seen: u8,
     pub syn_ack_seen: u8,
@@ -247,6 +302,25 @@ pub struct SctpState {
     pub init_tag: [u32; 2],
 }
 
+static SCTP_EMPTY: SctpState = SctpState { chunks: Vec::new(), tsn: [0; 2], init_tag: [0; 2] };
+
+/// SCTP state, allocated only for SCTP sessions (one pointer otherwise).
+#[derive(Default, Debug)]
+pub struct SctpBox(Option<Box<SctpState>>);
+
+impl std::ops::Deref for SctpBox {
+    type Target = SctpState;
+    fn deref(&self) -> &SctpState {
+        self.0.as_deref().unwrap_or(&SCTP_EMPTY)
+    }
+}
+
+impl std::ops::DerefMut for SctpBox {
+    fn deref_mut(&mut self) -> &mut SctpState {
+        self.0.get_or_insert_with(Default::default)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RootId {
     None,
@@ -256,78 +330,208 @@ pub enum RootId {
 
 pub const NIL: u32 = u32::MAX;
 
+/// Up to 22 bytes inline, longer on the heap (24 bytes total).
+#[derive(Clone, Debug)]
+pub enum SmallBuf {
+    Inline(u8, [u8; 22]),
+    Heap(Box<Vec<u8>>),
+}
+
+impl Default for SmallBuf {
+    fn default() -> Self {
+        SmallBuf::Inline(0, [0; 22])
+    }
+}
+
+impl SmallBuf {
+    pub fn as_slice(&self) -> &[u8] {
+        match self {
+            SmallBuf::Inline(n, b) => &b[..*n as usize],
+            SmallBuf::Heap(v) => v,
+        }
+    }
+    pub fn extend(&mut self, d: &[u8]) {
+        match self {
+            SmallBuf::Inline(n, b) => {
+                let l = *n as usize;
+                if l + d.len() <= b.len() {
+                    b[l..l + d.len()].copy_from_slice(d);
+                    *n += d.len() as u8;
+                } else {
+                    let mut v = Vec::with_capacity((l + d.len()).max(64));
+                    v.extend_from_slice(&b[..l]);
+                    v.extend_from_slice(d);
+                    *self = SmallBuf::Heap(Box::new(v));
+                }
+            }
+            SmallBuf::Heap(v) => v.extend_from_slice(d),
+        }
+    }
+    pub fn clear(&mut self) {
+        *self = SmallBuf::default();
+    }
+    pub fn is_empty(&self) -> bool {
+        self.as_slice().is_empty()
+    }
+}
+
+/// Packet positions of a session (Arkime `filePosArray`, `fileLenArray`, `fileNumArray`), stored as
+/// zigzag-varint deltas: per entry the position (file markers are `-fileNum`) and, when packet
+/// lengths are recorded, the length.
+#[derive(Clone, Debug, Default)]
+pub struct PosBuf {
+    last: i64,
+    buf: SmallBuf,
+}
+
+fn put_varint(out: &mut [u8; 10], mut v: u64) -> usize {
+    let mut n = 0;
+    loop {
+        let b = (v & 0x7f) as u8;
+        v >>= 7;
+        if v == 0 {
+            out[n] = b;
+            return n + 1;
+        }
+        out[n] = b | 0x80;
+        n += 1;
+    }
+}
+
+fn get_varint(d: &[u8], i: &mut usize) -> u64 {
+    let mut v = 0u64;
+    let mut shift = 0;
+    while *i < d.len() {
+        let b = d[*i];
+        *i += 1;
+        v |= ((b & 0x7f) as u64) << shift;
+        if b & 0x80 == 0 {
+            break;
+        }
+        shift += 7;
+    }
+    v
+}
+
+impl PosBuf {
+    /// Append one entry (`len` only when packet lengths are recorded).
+    pub fn push(&mut self, pos: i64, len: Option<u16>) {
+        let mut tmp = [0u8; 10];
+        let d = pos.wrapping_sub(self.last);
+        let z = ((d << 1) ^ (d >> 63)) as u64;
+        let n = put_varint(&mut tmp, z);
+        self.buf.extend(&tmp[..n]);
+        if let Some(l) = len {
+            let n = put_varint(&mut tmp, l as u64);
+            self.buf.extend(&tmp[..n]);
+        }
+        self.last = pos;
+    }
+    pub fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+    pub fn clear(&mut self) {
+        self.last = 0;
+        self.buf.clear();
+    }
+    /// Decode to (positions, lengths, file numbers).
+    pub fn decode(&self, with_len: bool) -> (Vec<i64>, Vec<u16>, Vec<u32>) {
+        let d = self.buf.as_slice();
+        let (mut pos, mut lens, mut nums) = (Vec::new(), Vec::new(), Vec::new());
+        let mut i = 0;
+        let mut last = 0i64;
+        while i < d.len() {
+            let z = get_varint(d, &mut i);
+            let delta = ((z >> 1) as i64) ^ -((z & 1) as i64);
+            last = last.wrapping_add(delta);
+            pos.push(last);
+            if last < 0 {
+                nums.push((-last) as u32);
+            }
+            if with_len {
+                lens.push(get_varint(d, &mut i) as u16);
+            }
+        }
+        (pos, lens, nums)
+    }
+    pub(crate) fn raw(&self) -> (i64, &[u8]) {
+        (self.last, self.buf.as_slice())
+    }
+    pub(crate) fn from_raw(last: i64, b: &[u8]) -> PosBuf {
+        let mut p = PosBuf { last, buf: SmallBuf::default() };
+        p.buf.extend(b);
+        p
+    }
+}
+
+/// Deferred priority-queue operations of the current packet: (pq index, Some(uw) = upsert / None = remove).
+pub type PqOps = LazyVec<(usize, Option<u64>)>;
+
+/// One session (ArkimeSession_t). The shard keeps the queue links and timeout bookkeeping next to it
+/// (`shard::Slot`), so a session can be spilled to disk while it stays in its timeout queues.
 pub struct Session {
     pub session_id: SessionId,
-    pub ses: SesType,
-    pub mprotocol: MProto,
-    pub fields: Vec<Option<Field>>,
-    pub parsers: Vec<ParserSlot>,
-    pub tcp: TcpState,
-    pub sctp: SctpState,
-    pub file_pos: Vec<i64>,
-    pub file_len: Vec<u16>,
-    pub file_num: Vec<u32>,
-    pub root_id: RootId,
     pub first_packet: TimeVal,
     pub last_packet: TimeVal,
     pub addr1: [u8; 16],
     pub addr2: [u8; 16],
-    pub first_bytes: [[u8; 8]; 2],
-    pub first_bytes_len: [u8; 2],
     pub bytes: [u64; 2],
     pub databytes: [u64; 2],
     pub total_databytes: [u64; 2],
-    pub last_file_num: u32,
+    /// Creation order key (the stream sequence number of the creating packet): deterministic for any
+    /// number of shards; used for the end-of-input flush order.
+    pub created: u64,
     /// Provenance of the session's first packet (input file index in the stream, record offset):
     /// part of the deterministic document id.
-    pub first_file_idx: u32,
     pub first_file_pos: u64,
-    pub save_time: u64,
+    pub tcp: TcpState,
+    pub fields: crate::field::Fields,
+    pub parsers: Vec<ParserSlot>,
+    /// Packet positions since the last save.
+    pub pos: PosBuf,
+    pub root_id: RootId,
+    pub sctp: SctpBox,
+    /// Deferred priority-queue operations (applied by the shard after the packet).
+    pub pq_ops: PqOps,
     pub packets: [u32; 2],
+    pub first_file_idx: u32,
+    pub last_file_num: u32,
     pub port1: u16,
     pub port2: u16,
     pub segments: u16,
     pub stop_saving: u16,
+    pub ethertype: u16,
+    pub max_packets: u16,
     /// union tcpFlagAckCnt / icmpInfo
     pub icmp_info: [u8; 2],
-    pub ethertype: u16,
     pub consumed: [u8; 2],
+    pub first_bytes: [[u8; 8]; 2],
+    pub first_bytes_len: [u8; 2],
+    pub ses: SesType,
+    pub mprotocol: MProto,
     pub ip_protocol: u8,
     pub ip_tos: u8,
     pub tcp_flags: u8,
     pub min_saving: u8,
-    pub max_packets: u16,
-    pub have_tcp_session: bool,
-    pub stop_spi: bool,
-    pub closing_q: bool,
-    pub stop_tcp: bool,
-    pub mid_save: bool,
     pub out_of_order: u8,
     pub acked_unseen_segment: u8,
     pub syn_set: u8,
     pub close_validated: u8,
+    pub have_tcp_session: bool,
+    pub stop_spi: bool,
+    /// The session is in the closing queue (mirrors the shard's slot flag).
+    pub closing_q: bool,
+    pub stop_tcp: bool,
+    pub mid_save: bool,
     pub v6: bool,
-    /// dlt of the packet that created the session (used for MAC extraction)
-    pub created: u64,
-    // intrusive queue links (indices into the shard slab)
-    pub q_prev: u32,
-    pub q_next: u32,
-    pub in_q: bool,
-    pub tcp_prev: u32,
-    pub tcp_next: u32,
-    pub in_tcp_q: bool,
     /// Deferred `arkime_session_mark_for_close` (applied by the shard after the packet).
     pub pending_close: bool,
     /// Deferred push onto the tcp long-open queue.
     pub want_tcpq: bool,
-    /// Deferred priority-queue operations: (pq index, Some(uw) = upsert / None = remove).
-    pub pq_ops: Vec<(usize, Option<u64>)>,
-    /// Session is (possibly) present in a priority queue.
-    pub in_pq: bool,
     /// Opaque per-session state owned by an extension (the Python host); dropped with the session.
     pub ext: Option<Box<dyn std::any::Any + Send>>,
     /// Pending `Session::replace_current_parser` request of the parser currently running.
-    pub parser_replace: Option<crate::parsers::ParserReplace>,
+    pub parser_replace: Option<Box<crate::parsers::ParserReplace>>,
     /// WISE: routing token for lookup results (0 = never looked up) and outstanding lookups
     /// (`outstandingQueries`).
     pub wise_token: u64,
@@ -341,63 +545,53 @@ impl Session {
     pub fn new(id: SessionId, mprotocol: MProto, max_packets: u16, created: u64) -> Session {
         Session {
             session_id: id,
-            ses: mprotocol.ses(),
-            mprotocol,
-            fields: Vec::new(),
-            parsers: Vec::new(),
-            tcp: TcpState::default(),
-            sctp: SctpState::default(),
-            file_pos: Vec::new(),
-            file_len: Vec::new(),
-            file_num: Vec::new(),
-            root_id: RootId::None,
             first_packet: TimeVal::default(),
             last_packet: TimeVal::default(),
             addr1: [0; 16],
             addr2: [0; 16],
-            first_bytes: [[0; 8]; 2],
-            first_bytes_len: [0; 2],
             bytes: [0; 2],
             databytes: [0; 2],
             total_databytes: [0; 2],
-            last_file_num: 0,
-            first_file_idx: 0,
+            created,
             first_file_pos: 0,
-            save_time: 0,
+            tcp: TcpState::default(),
+            fields: crate::field::Fields::new(),
+            parsers: Vec::new(),
+            pos: PosBuf::default(),
+            root_id: RootId::None,
+            sctp: SctpBox::default(),
+            pq_ops: PqOps::new(),
             packets: [0; 2],
+            first_file_idx: 0,
+            last_file_num: 0,
             port1: 0,
             port2: 0,
             segments: 0,
             stop_saving: 0xffff,
-            icmp_info: [0; 2],
             ethertype: 0,
+            max_packets,
+            icmp_info: [0; 2],
             consumed: [0; 2],
+            first_bytes: [[0; 8]; 2],
+            first_bytes_len: [0; 2],
+            ses: mprotocol.ses(),
+            mprotocol,
             ip_protocol: 0,
             ip_tos: 0,
             tcp_flags: 0,
             min_saving: 0,
-            max_packets,
+            out_of_order: 0,
+            acked_unseen_segment: 0,
+            syn_set: 0,
+            close_validated: 0,
             have_tcp_session: false,
             stop_spi: false,
             closing_q: false,
             stop_tcp: false,
             mid_save: false,
-            out_of_order: 0,
-            acked_unseen_segment: 0,
-            syn_set: 0,
-            close_validated: 0,
             v6: false,
-            created,
-            q_prev: NIL,
-            q_next: NIL,
-            in_q: false,
-            tcp_prev: NIL,
-            tcp_next: NIL,
-            in_tcp_q: false,
             pending_close: false,
             want_tcpq: false,
-            pq_ops: Vec::new(),
-            in_pq: false,
             ext: None,
             parser_replace: None,
             wise_token: 0,
@@ -426,27 +620,45 @@ impl Session {
     // ---- generic field access -----------------------------------------------------
 
     pub fn field(&self, id: FieldId) -> Option<&Field> {
-        id.idx().and_then(|i| self.fields.get(i)).and_then(|f| f.as_ref())
+        id.idx().and_then(|i| self.fields.get(i))
+    }
+
+    /// Mutable access to a field's values (e.g. to update an object added earlier).
+    pub fn field_mut(&mut self, id: FieldId) -> Option<&mut Field> {
+        id.idx().and_then(|i| self.fields.get_mut(i))
+    }
+
+    /// `arkime_field_free_one`: drop all values of a field. Returns true if it had values.
+    pub fn clear_field(&mut self, id: FieldId) -> bool {
+        id.idx().and_then(|i| self.fields.remove(i)).is_some()
     }
 
     pub fn field_count(&self, id: FieldId) -> usize {
         self.field(id).map(|f| f.count()).unwrap_or(0)
     }
 
-    fn slot(&mut self, pos: usize) -> &mut Option<Field> {
-        if self.fields.len() <= pos {
-            self.fields.resize_with(pos + 1, || None);
-        }
-        &mut self.fields[pos]
-    }
-
     fn json_incr(&mut self, pos: usize, incr: u32) {
-        if let Some(f) = self.fields[pos].as_mut() {
+        if let Some(f) = self.fields.get_mut(pos) {
             f.json_size += incr;
             if f.json_size > FIELD_MAX_JSON_SIZE {
                 self.mid_save = true;
             }
         }
+    }
+
+    /// Insert the first value of a field: `json_size` already includes the value; INTERN fields share it.
+    fn new_field(&mut self, pos: usize, json_size: u32, fl: u32, kind: FieldType, flag: u8, key: &[u8], make: impl FnOnce() -> FieldVal) {
+        if json_size > FIELD_MAX_JSON_SIZE {
+            self.mid_save = true;
+        }
+        if fl & flags::INTERN != 0
+            && let Some(k) = InternKey::new(pos, json_size, kind as u8, flag, key)
+        {
+            let f = field::intern(&k, || Field::new(pos, json_size, make()));
+            self.fields.insert(f);
+            return;
+        }
+        self.fields.insert(FieldRc::new(Field::new(pos, json_size, make())));
     }
 
     fn truncated(&mut self, pos: usize) {
@@ -470,11 +682,16 @@ impl Session {
         let ftype = info.ftype;
         let dbl = info.db_field.len() as u32;
         let fl = info.flags;
+        let incr = 6 + 2 * len as u32;
         let rule_v = if crate::rules::field_set_enabled(pos) { Some(v.clone()) } else { None };
-        let slot = self.slot(pos);
-        match slot {
+        match self.fields.get(pos).map(|f| &f.val) {
             None => {
-                let val = match ftype {
+                if !matches!(ftype, FieldType::Str | FieldType::StrArray | FieldType::StrHash | FieldType::StrGHash) {
+                    return false;
+                }
+                let flag = (ftype == FieldType::StrHash && utf8) as u8;
+                let key = v.clone();
+                self.new_field(pos, dbl + incr, fl, ftype, flag, &key, move || match ftype {
                     FieldType::Str => FieldVal::Str(v),
                     FieldType::StrArray => FieldVal::StrArray(vec![v]),
                     FieldType::StrHash => {
@@ -482,38 +699,44 @@ impl Session {
                         m.insert(v, utf8);
                         FieldVal::StrHash(m)
                     }
-                    FieldType::StrGHash => {
+                    _ => {
                         let mut m = IndexSet::new();
                         m.insert(v);
                         FieldVal::StrGHash(m)
                     }
-                    _ => return false,
-                };
-                *slot = Some(Field { json_size: dbl, val });
+                });
+                return true;
             }
-            Some(f) => match &mut f.val {
-                FieldVal::Str(x) => *x = v,
-                FieldVal::StrArray(a) => {
-                    if fl & flags::DIFF_FROM_LAST != 0 && a.last().is_some_and(|l| *l == v) {
-                        return false;
-                    }
-                    a.push(v);
+            Some(FieldVal::Str(_)) => {}
+            Some(FieldVal::StrArray(a)) => {
+                if fl & flags::DIFF_FROM_LAST != 0 && a.last().is_some_and(|l| *l == v) {
+                    return false;
                 }
-                FieldVal::StrHash(m) => {
-                    if m.contains_key(&v) {
-                        return false;
-                    }
-                    m.insert(v, utf8);
+            }
+            Some(FieldVal::StrHash(m)) => {
+                if m.contains_key(&v) {
+                    return false;
                 }
-                FieldVal::StrGHash(m) => {
-                    if !m.insert(v) {
-                        return false;
-                    }
+            }
+            Some(FieldVal::StrGHash(m)) => {
+                if m.contains(&v) {
+                    return false;
                 }
-                _ => return false,
-            },
+            }
+            Some(_) => return false,
         }
-        self.json_incr(pos, 6 + 2 * len as u32);
+        match &mut self.fields.get_mut(pos).expect("present").val {
+            FieldVal::Str(x) => *x = v,
+            FieldVal::StrArray(a) => a.push(v),
+            FieldVal::StrHash(m) => {
+                m.insert(v, utf8);
+            }
+            FieldVal::StrGHash(m) => {
+                m.insert(v);
+            }
+            _ => return false,
+        }
+        self.json_incr(pos, incr);
         if let Some(rv) = rule_v {
             crate::rules::field_set(self, pos, crate::rules::SetVal::Str(&rv));
         }
@@ -599,36 +822,42 @@ impl Session {
         }
         let ftype = info.ftype;
         let dbl = info.db_field.len() as u32;
-        let slot = self.slot(pos);
-        match slot {
+        match self.fields.get(pos).map(|f| &f.val) {
             None => {
-                let val = match ftype {
+                if !matches!(ftype, FieldType::Int | FieldType::IntArray | FieldType::IntArrayUnique | FieldType::IntHash | FieldType::IntGHash) {
+                    return false;
+                }
+                self.new_field(pos, dbl + 13, info.flags, ftype, 0, &i.to_le_bytes(), move || match ftype {
                     FieldType::Int => FieldVal::Int(i),
                     FieldType::IntArray | FieldType::IntArrayUnique => FieldVal::IntArray(vec![i]),
-                    FieldType::IntHash | FieldType::IntGHash => {
+                    _ => {
                         let mut s = IndexSet::new();
                         s.insert(i);
                         FieldVal::IntHash(s)
                     }
-                    _ => return false,
-                };
-                *slot = Some(Field { json_size: dbl, val });
+                });
+                return true;
             }
-            Some(f) => match &mut f.val {
-                FieldVal::Int(x) => *x = i,
-                FieldVal::IntArray(a) => {
-                    if ftype == FieldType::IntArrayUnique && a.contains(&i) {
-                        return false;
-                    }
-                    a.push(i);
+            Some(FieldVal::Int(_)) => {}
+            Some(FieldVal::IntArray(a)) => {
+                if ftype == FieldType::IntArrayUnique && a.contains(&i) {
+                    return false;
                 }
-                FieldVal::IntHash(s) => {
-                    if !s.insert(i) {
-                        return false;
-                    }
+            }
+            Some(FieldVal::IntHash(s)) => {
+                if s.contains(&i) {
+                    return false;
                 }
-                _ => return false,
-            },
+            }
+            Some(_) => return false,
+        }
+        match &mut self.fields.get_mut(pos).expect("present").val {
+            FieldVal::Int(x) => *x = i,
+            FieldVal::IntArray(a) => a.push(i),
+            FieldVal::IntHash(s) => {
+                s.insert(i);
+            }
+            _ => return false,
         }
         self.json_incr(pos, 13);
         if crate::rules::field_set_enabled(pos) {
@@ -647,31 +876,37 @@ impl Session {
         }
         let ftype = info.ftype;
         let dbl = info.db_field.len() as u32;
-        let slot = self.slot(pos);
-        match slot {
+        match self.fields.get(pos).map(|x| &x.val) {
             None => {
-                let val = match ftype {
+                if !matches!(ftype, FieldType::Float | FieldType::FloatArray | FieldType::FloatGHash) {
+                    return false;
+                }
+                self.new_field(pos, dbl + 15, info.flags, ftype, 0, &f.to_bits().to_le_bytes(), move || match ftype {
                     FieldType::Float => FieldVal::Float(f),
                     FieldType::FloatArray => FieldVal::FloatArray(vec![f]),
-                    FieldType::FloatGHash => {
+                    _ => {
                         let mut s = IndexSet::new();
                         s.insert(f.to_bits());
                         FieldVal::FloatGHash(s)
                     }
-                    _ => return false,
-                };
-                *slot = Some(Field { json_size: dbl, val });
+                });
+                return true;
             }
-            Some(fl) => match &mut fl.val {
-                FieldVal::Float(x) => *x = f,
-                FieldVal::FloatArray(a) => a.push(f),
-                FieldVal::FloatGHash(s) => {
-                    if !s.insert(f.to_bits()) {
-                        return false;
-                    }
+            Some(FieldVal::Float(_)) | Some(FieldVal::FloatArray(_)) => {}
+            Some(FieldVal::FloatGHash(s)) => {
+                if s.contains(&f.to_bits()) {
+                    return false;
                 }
-                _ => return false,
-            },
+            }
+            Some(_) => return false,
+        }
+        match &mut self.fields.get_mut(pos).expect("present").val {
+            FieldVal::Float(x) => *x = f,
+            FieldVal::FloatArray(a) => a.push(f),
+            FieldVal::FloatGHash(s) => {
+                s.insert(f.to_bits());
+            }
+            _ => return false,
         }
         self.json_incr(pos, 15);
         if crate::rules::field_set_enabled(pos) {
@@ -689,29 +924,35 @@ impl Session {
         }
         let ftype = info.ftype;
         let dbl = info.db_field.len() as u32;
-        let slot = self.slot(pos);
-        match slot {
+        match self.fields.get(pos).map(|f| &f.val) {
             None => {
-                let val = match ftype {
+                if !matches!(ftype, FieldType::Ip | FieldType::IpGHash) {
+                    return false;
+                }
+                self.new_field(pos, dbl + incr, info.flags, ftype, 0, &v, move || match ftype {
                     FieldType::Ip => FieldVal::Ip(v),
-                    FieldType::IpGHash => {
+                    _ => {
                         let mut s = IndexSet::new();
                         s.insert(v);
                         FieldVal::IpGHash(s)
                     }
-                    _ => return false,
-                };
-                *slot = Some(Field { json_size: dbl, val });
+                });
+                return true;
             }
-            Some(f) => match &mut f.val {
-                FieldVal::Ip(x) => *x = v,
-                FieldVal::IpGHash(s) => {
-                    if !s.insert(v) {
-                        return false;
-                    }
+            Some(FieldVal::Ip(_)) => {}
+            Some(FieldVal::IpGHash(s)) => {
+                if s.contains(&v) {
+                    return false;
                 }
-                _ => return false,
-            },
+            }
+            Some(_) => return false,
+        }
+        match &mut self.fields.get_mut(pos).expect("present").val {
+            FieldVal::Ip(x) => *x = v,
+            FieldVal::IpGHash(s) => {
+                s.insert(v);
+            }
+            _ => return false,
         }
         self.json_incr(pos, incr);
         if crate::rules::field_set_enabled(pos) {
@@ -759,9 +1000,14 @@ impl Session {
 
     /// `arkime_field_macoui_add`
     pub fn add_mac_oui(&mut self, mac_field: FieldId, oui_field: FieldId, mac: &[u8]) {
-        let m: Vec<u8> = (0..6).map(|i| mac.get(i).copied().unwrap_or(0)).collect();
-        let s = format!("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}", m[0], m[1], m[2], m[3], m[4], m[5]);
-        if self.add_string(mac_field, s.as_bytes())
+        let m: [u8; 6] = std::array::from_fn(|i| mac.get(i).copied().unwrap_or(0));
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut s = [b':'; 17];
+        for (i, b) in m.iter().enumerate() {
+            s[i * 3] = HEX[(b >> 4) as usize];
+            s[i * 3 + 1] = HEX[(b & 15) as usize];
+        }
+        if self.add_string(mac_field, &s)
             && let Some(o) = crate::geo::geo().oui(&m)
         {
             self.add_string(oui_field, o.as_bytes());
@@ -778,12 +1024,11 @@ impl Session {
         }
         let dbl = info.db_field.len() as u32;
         let key = obj.key();
-        let slot = self.slot(pos);
-        match slot {
+        match self.fields.get_mut(pos) {
             None => {
                 let mut m = IndexMap::new();
                 m.insert(key, obj);
-                *slot = Some(Field { json_size: 3 + dbl + 4 + len, val: FieldVal::Object(m) });
+                self.fields.insert(FieldRc::new(Field::new(pos, 3 + dbl + 4 + len, FieldVal::Object(m))));
                 true
             }
             Some(f) => {
@@ -820,9 +1065,11 @@ impl Session {
     }
 
     pub fn rm_protocol(&mut self, p: &str) -> bool {
+        if !self.has_protocol(p) {
+            return false;
+        }
         let id = field::registry().protocol;
-        if let Some(pos) = id.idx()
-            && let Some(Some(f)) = self.fields.get_mut(pos)
+        if let Some(f) = self.field_mut(id)
             && let FieldVal::StrHash(m) = &mut f.val
         {
             return m.shift_remove(p.as_bytes()).is_some();

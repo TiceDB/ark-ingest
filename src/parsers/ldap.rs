@@ -23,6 +23,7 @@ fn is_ntlmssp(v: &[u8]) -> bool {
 
 /// Per-session state: the C `ArkimeParserBuf_t` plus its `len[which] == -1` "stopped" marker.
 #[derive(Default)]
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Ldap {
     pb: ParserBuf,
     stopped: [bool; 2],
@@ -196,6 +197,7 @@ fn classify(s: &mut Session, d: &[u8], _w: usize, _uw: &'static str) {
 }
 
 pub fn init(c: &mut ParserInit) {
+    crate::spill::register_parser::<Ldap>();
     c.tcp("ldap", "", 0, b"\x30", classify);
     c.udp("ldap", "", 0, b"\x30", classify);
 

@@ -26,12 +26,14 @@ static CERTS_FIELD: OnceLock<FieldId> = OnceLock::new();
 static ENABLED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize)]
 struct CStr {
     s: Vec<u8>,
     utf8: bool,
 }
 
 #[derive(Clone, Debug, Default)]
+#[derive(serde::Serialize, serde::Deserialize)]
 struct CertName {
     common_name: Vec<CStr>,
     org_name: Vec<CStr>,
@@ -40,6 +42,7 @@ struct CertName {
 
 /// `ArkimeCertsInfo_t`
 #[derive(Clone, Debug, Default)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct CertsInfo {
     not_before: u64,
     not_after: u64,
@@ -49,8 +52,10 @@ pub struct CertsInfo {
     serial: Vec<u8>,
     hash: String,
     is_ca: bool,
-    public_algorithm: Option<&'static str>,
-    curve: Option<&'static str>,
+    #[serde(with = "crate::spill::with::opt_static_str")]
+    public_algorithm: Option<crate::spill::with::StaticStr>,
+    #[serde(with = "crate::spill::with::opt_static_str")]
+    curve: Option<crate::spill::with::StaticStr>,
 }
 
 /// g_strndup: at most `n` bytes, stopping at NUL.
@@ -401,6 +406,7 @@ pub fn process_single_certificate(s: &mut Session, data: &[u8]) {
 }
 
 pub fn init(c: &mut ParserInit) {
+    crate::spill::register_object::<CertsInfo>();
     let r = &mut *c.fields;
     // arkime_field_object_register("cert", ...)
     let cf = r.define("cert", "notreal", "cert", "cert", "cert", "Certificates info", FieldType::Object, flags::CNT | flags::NODB);

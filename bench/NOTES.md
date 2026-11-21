@@ -13,3 +13,32 @@
 - scan 500,000 sessions; mixed 369,164 sessions (178,328 mid-save segments); bulk 48 docs.
 - scan5 (2.5M one-packet SYN flows): upstream capture was SIGKILLed (OOM) twice at ~927k open sessions,
   ~11 s in, on an 11 GB machine (ES + a compile job also running). No output at all was produced.
+
+## 2026-11-21 Memory model and threads (perf-memory, 2-core box shared with other jobs; short runs)
+Bytes per open session (scan.pcap, 500k one-packet SYN sessions, end of input before flush, `--mem-report`):
+
+| | heap B/session | RSS B/session | peak RSS |
+|---|---|---|---|
+| before (6d79ac2) | 3390 | 3696 | 1.95 GB |
+| after | 605 (88 B slot + 488 B body + 48 B field pointers + table) | 636 | 339 MB |
+
+cgroup runs (`scripts/cgroup-run.sh LIMIT ...`, `MemoryMax=LIMIT MemorySwapMax=0`, budget default 80% of the
+limit, spillDir on disk; `--tests` output written outside the cgroup; digest = doc count + sha256 of sorted docs
+with @timestamp masked):
+
+| run | limit | wall | maxrss (VmHWM, incl. mapped files) | spills | result |
+|---|---|---|---|---|---|
+| scan unconstrained | - | 4.5 s | 339 MB | 0 | 500000 docs, 07e7b364... |
+| scan 50% | 170M | 13.2 s | 123 MB | 464k | identical, no OOM |
+| scan 25% | 85M | 14.2 s | 90 MB (anon 66 MB) | 500k | identical, no OOM |
+| mixed unconstrained | - | 13.0 s | 137 MB | 0 | 369164 docs, 75bded1a... |
+| mixed 50% | 68M | 110 s | 59 MB | 556k | identical, no OOM |
+| scan5 (--dryrun) | 2G | 42.7 s | 1.22 GB | 729k | 2,500,000 docs, balanced (upstream: OOM-killed) |
+
+A first scan run at 170M was OOM-killed by page cache of the `--tests` output file in writeback (62 MB) charged
+to the cgroup; spill writes are therefore written back and dropped from the cache every 4 MiB, and the test
+script writes the output from outside the cgroup.
+
+Threads (`--dryrun`, wall s for packetThreads 1/2/4, machine load ~2.5): mixed 12.7 / 14.1 / 10.2,
+scan 4.5 / 4.1 / 3.6. The single read/decode/dispatch thread bounds scaling on this box. Sorted outputs are
+identical for 1/2/4 shards (`timeoutMode=exact`): mixed 280000 docs fd8fed26..., corpus 198/198 files.

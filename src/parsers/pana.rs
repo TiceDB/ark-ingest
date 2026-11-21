@@ -48,6 +48,7 @@ fn parse_avps(s: &mut Session, b: &mut Bsb) -> ParserRc {
     ParserRc::Continue
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Pana;
 
 impl Parser for Pana {
@@ -92,6 +93,7 @@ fn classify(s: &mut Session, d: &[u8], _w: usize, _uw: &'static str) {
 }
 
 pub fn init(c: &mut ParserInit) {
+    crate::spill::register_parser::<Pana>();
     // category: user
     let user = c.fields.define("pana", "termfield", "pana.user", "User", "pana.user", "PANA/EAP User Identity", FieldType::StrGHash, flags::CNT);
     let msg_type = c.fields.define("pana", "termfield", "pana.msg-type", "Msg Type", "pana.msgType", "PANA Message Type", FieldType::StrGHash, flags::CNT);

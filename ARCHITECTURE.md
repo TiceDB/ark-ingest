@@ -21,7 +21,9 @@ The Arkime C sources at `da152a668` are the spec; every module names the C file 
 | `geo.rs` | `db.c` | MaxMind country/city + ASN, RIR csv, OUI longest-prefix lookups |
 | `json.rs` | `db.c` | `js0n` string escaping (latin-1 fallback for invalid UTF-8) |
 | `parsers/` | `parsers.c` + parsers | Classifier/parser framework and protocol parsers |
-| `engine.rs` | `main.c` | Wiring: reader -> decoder -> shard -> `DocSink`; global init |
+| `engine.rs` | `main.c` | Wiring: reader -> decoder -> dispatcher -> shard(s) -> `DocSink`; shard threads; admission control; global init |
+| `mem.rs` | `db.c` (maxMemPercentage) | Tracking allocator, subsystem tags, RSS/cgroup limit, budget and pressure levels |
+| `spill.rs` | - | Session codec (postcard), parser/object type registry, per-shard spill file |
 | `fieldops.rs` | `field.c` 1639-1966 | Field ops (`FieldExpr=value`), pseudo-fields `_dontSaveSPI` ... `_maxPackets`, int ops `=N`/`<N`/`>N`/`min`/`max`, `[custom-fields-remap]`, internal rule fields (`ip.src`, `port.dst`, `tcpflags.*`, `<f>.cnt`, parser-registered `cert.alt`/`dns.host`...), `_dropBy*` drop hash |
 | `rules.rs` | `rules.c` | Rules YAML (libyaml event API via unsafe-libyaml), all `when` types + `everyPacket`, fieldSet index, `dontSaveBPFs`/`minPacketsSaveBPFs` |
 | `bpf.rs` | `rules.c` (pcap_compile/bpf_filter) | libpcap's compiler loaded with `dlopen` only when a BPF is configured; classic-BPF interpreter in Rust |
@@ -33,14 +35,99 @@ Modes (`main.rs`): `--tests` (Arkime test JSON), `--dryrun` (ES documents built 
 In ES/dry-run modes `Shard::writer` (`PcapWriter`) adds `-fileNum` markers/`fileId` and creates the files doc
 at an input file's first written packet; `Shard::doc_ctx` makes ids (`idMode`) and counts saved docs.
 
-Data flow: `PcapReader::next_record` -> `Decoder::batch` (may hold fragments) -> for each ready packet
-`Shard::process_commands` (timeouts, exactly once per packet like an Arkime packet thread) then
-`Shard::process_packet` -> documents land in `shard.docs` -> `DocSink`.
+Data flow: `PcapReader::next_record` -> `Decoder::batch` (may hold fragments) -> `Engine::packet` (dispatcher:
+sequence number, file-number reservation, stream clock) -> `Shard::on_packet` (timeouts, then
+`process_packet`) -> documents -> `DocSink` (always on the calling thread).
 
-Sharding: everything mutable lives in `Shard` (sessions, queues, clock, timers). Global state is immutable
-after init (`field::registry()`, parser classifier tables, geo DBs). A multi-threaded pipeline only needs to
-route packets by session-id hash to N shards (decode can stay in front; IPv4 frag table lives in the decoder).
-The session hash uses fixed seeds, so output is deterministic.
+## Threading (`engine.rs`, `shard.rs`; PLAN §4.4)
+
+```
+ main thread: reader -> decoder (frag table) -> dispatcher ---- Vec<Msg> batches (bounded) ---> shard thread k
+                    ^                                                                          (sessions, TCP,
+                    +---------------- Vec<Doc> batches (bounded) <------------------------------  parsers, docs)
+```
+
+* `packetThreads=N` session shards. `N == 1`: the shard runs inline on the main thread (no channels).
+  `N > 1`: one thread per shard; a packet goes to shard `fp[1] % N` where `fp` is the 128-bit fixed-seed
+  session fingerprint (`session::session_fp`), so a flow always lands in the same shard.
+* The dispatcher numbers packets (`Packet::seq`); a session's `created` = seq of its first packet, which
+  fixes the flush order and the `--tests` id stand-in independently of N. File numbers (files docs) are
+  reserved by the dispatcher at a file's first dispatched packet, so they are assigned in stream order.
+* Stream clock: Arkime times out sessions against `lastPacketSecs` of *its own* packet thread, so an idle
+  thread never expires anything (output depends on thread count and scheduling). Here the dispatcher
+  owns the clock (second of the last packet, like Arkime it may go back) and broadcasts every change
+  (`Msg::Tick`) to all shards in stream order, so each shard runs exactly the timeout sweeps a single
+  thread would.
+* `timeoutMode`: `arkime` = Arkime's per-packet sweep caps (10 per idle/closing queue, 50 mid-saves,
+  10 timers) and `maxStreams` per shard; reproduces the goldens but the caps are global-order dependent, so
+  only deterministic with one shard. `exact` = uncapped sweeps against the broadcast clock: identical
+  documents for any N (verified 1/2/4 shards on the corpus and the bench files). `auto` (default) =
+  `arkime` for one shard, `exact` for several. See DEVIATIONS.md for where the two differ.
+* Documents are produced in the shards; with N > 1 their interleaving differs, the multiset does not
+  (`scripts/rawcmp.py A B --sorted`).
+* Python parsers force `packetThreads=1` (pythonMode=single).
+
+## Memory model (`mem.rs`, `shard.rs`, `spill.rs`; PLAN §4.6)
+
+**Accounting.** The binary installs `mem::Tracking` as global allocator: live bytes per subsystem tag
+(thread-local tag: reader, session, spill, output, other; batched per thread). The Python heap is added
+through `mem::set_external_heap`. `mem::Budget` = `memoryBudget` (bytes, `512M`, `2G`, or `NN%`; default 80%
+of the cgroup `memory.max`, else of host RAM). "Used" = anonymous RSS (sampled every 10 ms by a thread,
+`/proc/self/statm` resident - shared) + heap growth since the sample. Pressure levels: < 70% normal,
+70-90% spill, 90-100% block admission, > 100% hard. `--mem-report` prints the numbers (and per-session
+heap/RSS at end of input).
+
+**Compact sessions.** A session is a 88-byte always-resident `Slot` (fingerprint, idle/tcp/resident queue
+links, last-packet second, save time, creation key, body pointer or spill ref, flags) plus a boxed `Session`
+body (~490 B). The table is a `hashbrown::HashTable<u32>` of slot indices keyed by the fingerprint; slots
+live in 4096-entry chunks (no large reallocations). Fields are a sorted, exactly sized `Box<[FieldRc]>`
+with one entry per field that has values (no array sized by the number of defined fields). `FieldRc` is a
+copy-on-write `Arc<Field>`: single values of fields flagged `flags::INTERN` (MACs, OUIs, TTL, DSCP, VLAN,
+protocol, tags, ...) are shared through a per-thread interner, so a typical one-packet session stores six
+8-byte pointers for its fields. Packet positions are zigzag-varint deltas (`PosBuf`, 22 bytes inline).
+TCP out-of-order queues and SCTP state cost one pointer until used. GeoIP databases are memory-mapped
+(reclaimable page cache, not heap). Result on scan.pcap: 3390 -> 605 heap bytes per open session.
+
+**Spill (T1).** Each shard keeps resident sessions in an LRU list. Under pressure (checked every 64
+packets and while idle) it serialises the least recently used bodies (`spill::encode`: postcard, then zstd
+level `spillCompressLevel`=1 when smaller) into its own spill file in `spillDir` (default `/var/tmp`; must be
+disk, not tmpfs), leaving only the slot. Any access (packet, timer, mid-save, save, end-of-input flush)
+restores the body first (`Shard::ensure`), so spilling never changes output. The file is unlinked at
+creation; dead records are punched out per 1 MiB region and the file is truncated whenever it holds no
+live record; written ranges are written back and dropped from the page cache every 4 MiB (dirty page cache
+is charged to the cgroup). A write error (disk full) keeps the session in RAM and backs off; pressure then
+blocks admission; nothing is dropped. `--spill-force` spills every session after each of its packets (test).
+
+**Admission.** At >= 90% the dispatcher stops reading while shards spill. When nothing spillable is left
+(everything spilled or unspillable) it admits anyway after a warning instead of deadlocking (`stuckSeconds`
+also bounds a stall), so the process never aborts on its own.
+
+**Unspillable state.** A session holding a parser state or OBJECT value of an unregistered type, Python
+attributes (`Session::ext`), or a WISE lookup in flight stays in RAM; counted as `unspillable`,
+`unspillable_bytes` (estimate) and `unspillable_total` (sessions ever pinned) in `--mem-report`.
+
+### Spillable parser state (what parser authors must do)
+
+A session is spilled only if every `Box<dyn Parser>` it holds and every OBJECT field value is of a
+registered type; anything else keeps the session in RAM (correct, but counted). To make a parser spillable:
+
+1. `#[derive(serde::Serialize, serde::Deserialize)]` on the state struct and every type it contains
+   (`ParserBuf`, `HttpParser`, `hpack::Inflater`, `B64State`, `FieldId` already derive it).
+2. Register it once in `init`: `crate::spill::register_parser::<MyState>();` (OBJECT values:
+   `crate::spill::register_object::<MyObj>();`). Lookup is by `TypeId`: every concrete type that is boxed
+   (TCP/UDP variants, versions) needs its own call.
+3. Fields serde cannot derive: `&'static str` from a fixed set -> declare as `crate::spill::with::StaticStr`
+   with `#[serde(with = "crate::spill::with::static_str")]` (`opt_static_str`, `opt_static_str2` for
+   options/pairs; the alias is required or derive borrows the field). RustCrypto hashers:
+   `#[serde(with = "crate::spill::with::hash2")]` / `opt_hash2`. Arrays > 32: Vec or a `with` module.
+   fn pointers / closures / trait objects: store an enum or index, or leave the type unregistered.
+4. State must be plain data (config in `OnceLock` statics, not per session; no `HashMap` whose order
+   reaches the output).
+5. Check: `scripts/parity.sh`, `scripts/corpus-run.sh out/sf --spill-force --mem-report`,
+   `scripts/rawcmp.py out/parity out/sf` (0 differ) and `unspillable_total=` in `out/sf/*.log`.
+
+`spill::encode` destructures `Session` exhaustively: adding a field to `Session` does not compile until the
+codec handles it.
 
 ## Parser API (`src/parsers/mod.rs`)
 
@@ -79,6 +166,9 @@ Session API used by parsers (all mirror `field.c`): `add_string`, `add_string_ut
 `add_str`, `add_string_lower/upper`, `add_int`, `add_float`, `add_ip4`, `add_ip6`, `add_ip_str`,
 `add_mac_oui`, `add_object` (OBJECT fields: implement `field::FieldObject { key(), save(out) }`),
 `add_tag`, `add_protocol`, `has_protocol`, `rm_protocol`, `field_count`, `mark_for_close`, `mid_save = true`.
+Field storage helpers: `field(id)`, `field_mut(id)` (copy-on-write), `clear_field(id)` (`arkime_field_free_one`),
+`s.fields.get(pos)/get_mut(pos)/remove(pos)`; do not keep `&Field` across adds. Low-cardinality fields may set
+`flags::INTERN` (values shared between sessions).
 Session facts: `port1/port2`, `addr1/addr2` (v4-mapped), `ip_protocol`, `first_packet/last_packet`, `databytes`.
 
 Helpers: `ParserBuf` (= `arkime_parser_buf`: `add/del/skip`, default 1 KiB -> 8 KiB), `memstr` (= `arkime_memstr`),

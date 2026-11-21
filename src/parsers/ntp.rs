@@ -17,6 +17,7 @@ static FIELDS: OnceLock<F> = OnceLock::new();
 
 const MODES: [&str; 8] = ["reserved", "symmetric-active", "symmetric-passive", "client", "server", "broadcast", "control", "private"];
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Ntp;
 
 impl Parser for Ntp {
@@ -76,6 +77,7 @@ fn classify(s: &mut Session, d: &[u8], _w: usize, _uw: &'static str) {
 }
 
 pub fn init(c: &mut ParserInit) {
+    crate::spill::register_parser::<Ntp>();
     let version = c.fields.define("ntp", "integer", "ntp.version", "Version", "ntp.version", "NTP version", FieldType::IntGHash, flags::CNT);
     let mode = c.fields.define("ntp", "termfield", "ntp.mode", "Mode", "ntp.mode", "NTP mode", FieldType::StrGHash, flags::CNT);
     let stratum = c.fields.define("ntp", "termfield", "ntp.stratum", "Stratum", "ntp.stratum", "NTP stratum", FieldType::StrGHash, flags::CNT);

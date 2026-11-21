@@ -13,6 +13,7 @@ const SSL_REQUEST: &[u8] = b"\x00\x00\x00\x08\x04\xd2\x16\x2f";
 
 /// `Info_t`
 #[derive(Clone, Copy)]
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Postgresql {
     which: usize,
 }
@@ -91,6 +92,7 @@ fn classify(s: &mut Session, d: &[u8], which: usize, _uw: &'static str) {
 }
 
 pub fn init(c: &mut ParserInit) {
+    crate::spill::register_parser::<Postgresql>();
     c.tcp("postgresql", "", 0, b"\x00\x00\x00", classify);
     let r = &mut *c.fields;
     let user = r.define("postgresql", "termfield", "postgresql.user", "User", "postgresql.user", "PostgreSQL user name", Str, LINKED_SESSIONS);

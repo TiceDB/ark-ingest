@@ -152,6 +152,7 @@ fn nbns_parser(s: &mut Session, data: &[u8]) {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Nbns;
 impl super::Parser for Nbns {
     fn parse(&mut self, s: &mut Session, data: &[u8], _which: usize) -> ParserRc {
@@ -171,6 +172,7 @@ fn classify(s: &mut Session, d: &[u8], _w: usize, _uw: &'static str) {
 }
 
 pub fn init(c: &mut ParserInit) {
+    crate::spill::register_parser::<Nbns>();
     use FieldType::*;
     use flags::*;
     let r = &mut *c.fields;

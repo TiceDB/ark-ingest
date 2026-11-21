@@ -14,6 +14,7 @@ static FIELDS: OnceLock<F> = OnceLock::new();
 
 const OPCODES: [&str; 6] = ["", "rrq", "wrq", "data", "ack", "error"];
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Tftp;
 
 impl Parser for Tftp {
@@ -66,6 +67,7 @@ fn classify(s: &mut Session, d: &[u8], _w: usize, _uw: &'static str) {
 }
 
 pub fn init(c: &mut ParserInit) {
+    crate::spill::register_parser::<Tftp>();
     let opcode = c.fields.define(
         "tftp",
         "termfield",
