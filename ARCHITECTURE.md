@@ -1,0 +1,124 @@
+# ark-ingest architecture (core engine)
+
+ark-ingest re-implements Arkime capture's offline path (pcap -> `sessions3` documents) in Rust.
+The Arkime C sources at `da152a668` are the spec; every module names the C file it ports.
+
+## Module map
+
+| Module | Arkime source | Role |
+|---|---|---|
+| `config.rs` | `config.c` | GKeyFile-style ini, `[default]` overridden by `[<node>]`; typed core settings, raw access for parsers |
+| `reader.rs` | `reader-scheme.c` | Streaming classic pcap (all 4 magics) and pcapng readers, `.gz`/`.zst` input, exact record offsets |
+| `packet.rs` | `arkime.h` | `Packet` (buffer + copyable `Meta`), `MProto` (session-owning protocols), `SesType` |
+| `decode.rs` | `packet.c`, `mprotocol.c`, tunnel parsers | DLT dispatch, ethernet/vlan/802.2, IPv4 (+defrag)/IPv6, GRE, ERSPAN, VXLAN(-GPE), Geneve, GTP-U, MPLS, PPP/PPPoE, NSH, Cisco metadata, AH; corrupt-*/unknown-* enqueue |
+| `session.rs` | `session.c`, `field.c` (add functions) | `Session`, session ids, TCP/SCTP state, the field-add API parsers use |
+| `shard.rs` | `session.c`, `packet.c` (`arkime_packet_process`), `pq.c` | Session table + idle/closing/long-open queues, packet-time timeouts, mid-saves, priority-queue timers, mprotocol pre/process dispatch (udp, icmp, esp, arp, esis, isis, ospf, igmp, pim, lldp, xid, dhcp) |
+| `tcp.rs` | `parsers/tcp.c` | Flags, handshake validation, out-of-order queue, in-order delivery to classifiers/parsers |
+| `sctp.rs` | `parsers/sctp.c` | Chunks, TSN ordering, message reassembly |
+| `field.rs` | `field.c` | Field registry (`define`, flags, types), per-session values |
+| `corefields.rs` | `packet.c`, `session.c`, `parsers.c` | Fields owned by the core |
+| `db.rs` | `db.c` | Document JSON builder (key order, groups, Cnt/-cnt, GEO/ASN/RIR, community_id, index name) |
+| `geo.rs` | `db.c` | MaxMind country/city + ASN, RIR csv, OUI longest-prefix lookups |
+| `json.rs` | `db.c` | `js0n` string escaping (latin-1 fallback for invalid UTF-8) |
+| `parsers/` | `parsers.c` + parsers | Classifier/parser framework and protocol parsers |
+| `engine.rs` | `main.c` | Wiring: reader -> decoder -> shard -> `DocSink`; global init |
+
+Data flow: `PcapReader::next_record` -> `Decoder::batch` (may hold fragments) -> for each ready packet
+`Shard::process_commands` (timeouts, exactly once per packet like an Arkime packet thread) then
+`Shard::process_packet` -> documents land in `shard.docs` -> `DocSink`.
+
+Sharding: everything mutable lives in `Shard` (sessions, queues, clock, timers). Global state is immutable
+after init (`field::registry()`, parser classifier tables, geo DBs). A multi-threaded pipeline only needs to
+route packets by session-id hash to N shards (decode can stay in front; IPv4 frag table lives in the decoder).
+The session hash uses fixed seeds, so output is deterministic.
+
+## Parser API (`src/parsers/mod.rs`)
+
+A parser is one file `src/parsers/<name>.rs` with `pub fn init(c: &mut ParserInit)`, registered by adding
+**one line** (`<name>,`) to the `register_parsers!` list at the bottom of `parsers/mod.rs` (keep it
+alphabetical; init order = Arkime's alphabetical .so load order, which fixes classifier order).
+`disableParsers=<name>.so` in the ini disables it.
+
+`init` may:
+* define fields: `c.fields.define(group, kind, expression, friendly, db, help, FieldType::StrHash, flags::CNT)`
+  -> `FieldId` (store ids in a `static OnceLock`); `FieldId::NONE` for FAKE fields.
+* register classifiers (all receive `(session, first payload of the direction, which, uw)`):
+  `c.tcp(name, uw, offset, bytes, f)`, `c.udp(..)`, `c.sctp(..)`, `c.both(..)` (tcp+udp),
+  `c.port(name, uw, port, PORT_TCP_DST|PORT_UDP|..., f)`, `c.sctp_protocol(name, uw, ppid, f)`.
+  Byte patterns go to the same 0/1/2-byte tables as Arkime; UDP byte classifiers are skipped on port 53.
+* allocate packet-time timers: `let pq = c.pq_alloc(seconds, cb)`; sessions arm them with `s.pq_upsert(pq, uw)`.
+* register sub-parsers: `c.register_sub("http", b"/wsman", add_protocol_sub, "winrm")`; look them up with `parsers::subs("http")`.
+
+At classification time a parser attaches per-session state:
+`s.register_parser("name", Box::new(MyState { .. }))` (max 31 per session; `s.has_parser("name")` to avoid duplicates).
+The state implements:
+
+```rust
+pub trait Parser: Send {
+    fn parse(&mut self, s: &mut Session, data: &[u8], which: usize) -> ParserRc; // Continue | Consumed(n) | Unregister
+    fn save(&mut self, s: &mut Session, final_: bool) {}   // before every (mid-)save
+    fn free(&mut self, s: &mut Session) {}                  // unregister / session end
+}
+```
+
+`ParserRc` mirrors the C int: `Continue` == 0, `Consumed(n)` == n (later parsers are skipped when n >= len,
+and the per-direction `consumed` byte counter wraps like Arkime's uint8), `Unregister` == -1.
+TCP data arrives in sequence order; UDP per datagram; SCTP per reassembled message with `which` = direction.
+
+Session API used by parsers (all mirror `field.c`): `add_string`, `add_string_utf8` (marks STR_HASH value utf8),
+`add_str`, `add_string_lower/upper`, `add_int`, `add_float`, `add_ip4`, `add_ip6`, `add_ip_str`,
+`add_mac_oui`, `add_object` (OBJECT fields: implement `field::FieldObject { key(), save(out) }`),
+`add_tag`, `add_protocol`, `has_protocol`, `rm_protocol`, `field_count`, `mark_for_close`, `mid_save = true`.
+Session facts: `port1/port2`, `addr1/addr2` (v4-mapped), `ip_protocol`, `first_packet/last_packet`, `databytes`.
+
+Helpers: `ParserBuf` (= `arkime_parser_buf`: `add/del/skip`, default 1 KiB -> 8 KiB), `memstr` (= `arkime_memstr`),
+`g_strstr_len` (stops at NUL like glib). Arkime helpers not yet ported (ASN.1 BER, NTLM decode, magic sniffing)
+belong in `parsers/util_*.rs` when the first parser needs them; NTLM fields are already defined in `corefields.rs`.
+
+### Worked example (BGP, `src/parsers/bgp.rs`)
+
+```rust
+static ST: OnceLock<(FieldId, PqId)> = OnceLock::new();
+struct Bgp;
+impl Parser for Bgp {
+    fn parse(&mut self, s: &mut Session, d: &[u8], _which: usize) -> ParserRc {
+        if d.len() < 19 || d[..16] != [0xff; 16] { return ParserRc::Continue; }
+        let blen = ((d[16] as usize) << 8) | d[17] as usize;
+        if !(19..=4096).contains(&blen) || blen > d.len() { return ParserRc::Unregister; }
+        let (typ, pq) = *ST.get().unwrap();
+        if (1..5).contains(&d[18]) { s.add_str(typ, ["", "OPEN", "UPDATE", "NOTIFICATION", "KEEPALIVE"][d[18] as usize]); }
+        s.pq_upsert(pq, 0);           // mid-save the session 10s of packet time later
+        ParserRc::Continue
+    }
+}
+fn classify(s: &mut Session, d: &[u8], _w: usize, _uw: &'static str) {
+    if d.len() < 19 || d[..16] != [0xff; 16] { return; }
+    s.add_protocol("bgp");
+    s.register_parser("bgp", Box::new(Bgp));
+}
+fn pq_cb(s: &mut Session, _uw: u64) { s.mid_save = true; }
+pub fn init(c: &mut ParserInit) {
+    c.port("bgp", "", 179, PORT_TCP_DST, classify);
+    let pq = c.pq_alloc(10, pq_cb);
+    let typ = c.fields.define("bgp", "uptermfield", "bgp.type", "Type", "bgp.type", "BGP Type field", FieldType::StrGHash, 0);
+    let _ = ST.set((typ, pq));
+}
+```
+
+### How to add a parser
+1. Read `arkime/capture/parsers/<name>.c`; port it to `src/parsers/<name>.rs` (same field definitions:
+   group, kind, expression, db, type, flags — flags and type decide JSON output).
+2. Add `<name>,` to `register_parsers!`.
+3. `cargo build --release -j2 && scripts/parity.sh --show 10 --only <pcap names>`; iterate until the parser's
+   group (and protocol/tags) match. Remove the group from `scripts/core-ignore.txt` when it is 100%.
+
+## Running parity
+
+```
+cargo build --release -j2
+scripts/parity.sh                                            # all 198 pcaps, overall numbers
+scripts/parity.sh --ignore $(cat scripts/core-ignore.txt)    # core-only score
+scripts/parity.sh --show 10 --only aerospike,dns-tcp         # per-file diffs
+```
+Outputs go to `out/parity/<name>.raw` and `out/parity-summary.json`.
+`compare.py` matches sessions by identity and breaks ties by first `packetPos` (Arkime's flush order is hash order).

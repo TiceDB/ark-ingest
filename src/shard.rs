@@ -473,9 +473,7 @@ impl Shard {
         s.bytes[dir] += p.m.pktlen as u64;
         let packets = s.packets[0] + s.packets[1];
         if packets <= s.stop_saving as u32 {
-            if s.last_file_num != 0 {
-                // in-place dry run: writerFileNum is always 0
-            }
+            // in-place dry run: writerFileNum is always 0, so no fileId/negative markers
             s.file_pos.push(p.file_pos as i64);
             if cfg.enable_packet_len {
                 s.file_len.push(16u16.wrapping_add(p.m.pktlen));
