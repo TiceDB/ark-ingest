@@ -207,6 +207,34 @@ kubectl -n ark port-forward svc/ark-ingest-coordinator 8090 &
 curl -s localhost:8090/v1/status | jq .
 ```
 
+### Scale run (PLAN Phase 7 DoD): `tests/worker/scaletest.py`
+
+```bash
+ES_URL=http://localhost:9201 tests/worker/scaletest.py data   # 500 files, 250 MB from mixed.pcap
+IMAGE_TAG=ops ES_URL=... tests/worker/scaletest.py up         # db.pl init + up.sh (KEDA, viewer, 2 classes)
+ES_URL=... tests/worker/scaletest.py run                      # ~15 min; result.json with events/pod timeline
+ES_URL=... tests/worker/scaletest.py check | down            # re-run only the checks / tear everything down
+```
+
+200 interfaces (100 `small`: KEDA 0..3 × 8 streams, 100 `standard`: 1..2 × 4 streams), two 0.5 MB
+hourly files each found by the path scanner (no manifest), 6 random force-kills of worker pods of both
+classes while files register and ingest, streams finalized by max-wait (90 s), an idle period
+(`small` → 0), one more file per small interface (`small` 0 → 1 → 0 again), stock viewer.
+Result on the 2-core box (kind single node, scratch ES): ledger 500/500 `done`, 0 dead letters,
+202 694 documents = the local single-process reference with the same batch boundaries (per-interface
+content multisets equal, no `_id` twice), viewer session counts and a pcap download OK for 10 sampled
+interfaces; 59 checkpoint restores, 0 fenced writes. Timeline: 400 files placed in 18 s, all done 70 s
+after start (incl. the kills), max-wait finalize at 165 s, `small` at 0 replicas at 200 s; new files at
+235 s → `small` ready 25 s later, files done 40 s after arrival; the phase-2 finalize took 7.5 min
+because max-wait had learned the 4-minute arrival gap (`learnFactor`). Max ready replicas: small 3,
+standard 2. Found and fixed on the way: the scanner registered one pass in readdir order (a lease
+could take an interface's later hourly file before the earlier one: different sessions than in-order
+delivery) — now sorted by path per interface; the KEDA query ignored streams waiting for a max-wait
+finalize, so a class at 0 replicas never finalized them — the query now counts `finalize_requested`
+streams; KEDA's 1 s probe timeouts restart-looped the operator under CPU starvation (scaling stalled
+for 20 min in one run) — up.sh raises them, and the kind Postgres readiness probe tolerates slow
+checks (a failing probe removed the only Postgres from the Service).
+
 ## 7. Index layout and per-interface deletion (PLAN §4.11, docs/DELETION.md)
 
 `indexMode: shared` (default) writes the standard `<prefix>sessions3-<suffix>` indices; nothing else

@@ -58,7 +58,13 @@
 - Tests: `cargo test --release --test ckpt` (checkpoint/restore after every file, 1↔2↔3 shards: identical docs);
   `tests/worker/wtest.py` (split, chaos, dups, overlap, finalize, multi, late, drafts, sigterm — all pass, see
   docs/DEPLOY.md §8); `tests/worker/kindtest.py` on kind.
-- Not done: automated `budget_exhausted` test; KEDA-driven scale-to-zero run with real ingest; 200-interface kind run.
+- Scale run on kind (`tests/worker/scaletest.py`, docs/DEPLOY.md §6): 200 interfaces, scanner discovery, KEDA with 2
+  classes, 6 random pod kills, small class 0 -> 3 -> 0 -> 1 -> 0, stock viewer: ledger all done, 0 dead letters,
+  202 694 docs = local reference, ids unique, viewer OK. Fixes: scanner registration order, KEDA query counts
+  pending finalizes, KEDA/Postgres probe tolerance on kind.
+- Viewer with 3000 nodes (`tests/viewer_ux/nodes_ux.py`, docs/DEPLOY.md §4): stats 245 ms, sessions ~50 ms;
+  stock Total/Average dstats graphs fail (max_result_window), Parliament and retention capped at 1000 nodes.
+- Not done: automated `budget_exhausted` test.
 
 ## ES output (done)
 - `ark-ingest -c X -n N -r F...` writes to ES like capture: template version check (>= 83), fields load +

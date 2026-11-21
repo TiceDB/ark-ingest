@@ -91,13 +91,17 @@ k rollout status deploy/ark-pg --timeout=180s
 
 if [[ "${WITH_KEDA:-0}" == 1 ]]; then
   log "KEDA ${KEDA_VERSION:-2.21.1}"
+  # 1 s probe timeouts restart-loop the operator on a CPU-starved single-node cluster (scaling stalls)
   helm repo add kedacore https://kedacore.github.io/charts >/dev/null 2>&1 || true
   helm repo update kedacore >/dev/null
   helm --kube-context "$KCTX" upgrade --install keda kedacore/keda --version "${KEDA_VERSION:-2.21.1}" \
     -n keda --create-namespace --wait --timeout 6m \
     --set resources.operator.requests.cpu=20m --set resources.operator.requests.memory=64Mi \
     --set resources.metricServer.requests.cpu=20m --set resources.metricServer.requests.memory=64Mi \
-    --set resources.webhooks.requests.cpu=10m --set resources.webhooks.requests.memory=32Mi
+    --set resources.webhooks.requests.cpu=10m --set resources.webhooks.requests.memory=32Mi \
+    --set operator.livenessProbe.timeoutSeconds=10 --set operator.livenessProbe.failureThreshold=12 \
+    --set metricsServer.livenessProbe.timeoutSeconds=10 --set metricsServer.livenessProbe.failureThreshold=12 \
+    --set webhooks.livenessProbe.timeoutSeconds=10 --set webhooks.livenessProbe.failureThreshold=12
 fi
 
 log "helm install"
