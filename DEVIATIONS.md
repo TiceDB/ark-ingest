@@ -42,7 +42,8 @@ or where Arkime behaviour looks like a bug that we currently *match*.
 | Rules field from Arkime's field table not defined here | CONFIGEXIT | created on demand like an ES-known field (`fieldops::define_known`) |
 | BPF compile | libpcap linked | libpcap `dlopen`ed when a BPF is configured; Rust cBPF interpreter |
 | Rules `log: true` | logs matched field values | logs rule name and endpoints |
-| Rules reload on file change | yes | no (load at start) |
+| Rules reload on file change | every 10 s, size-stable check, parse error exits | same check every `rulesReloadSeconds` (10, 0 = off); a reload that fails to parse keeps the old rules (error logged); old rule sets stay allocated |
+| `filenameOps` regex | glib PCRE | Rust `regex` (no look-around / back-references); expansion supports `\0`-`\9`, `\g<n>`, `\g<name>` and character escapes |
 | Sessions index names | `<prefix>sessions3-<suffix>` | same with `indexMode=shared` (default); `indexMode=grouped` writes `<prefix>g<NNN>_sessions3-<suffix>` (viewer reads them via `queryExtraIndices`; ids become `x@<index>:<id>`; tags/hunts on them become searchable after the index refresh interval because the viewer only refreshes its own `sessions3*` pattern; `db.pl expire` ignores them -> `scripts/grouped-indices.py retention`) |
 | Per-node cleanup (`db.pl rm-node`) | manual | coordinator delete job: sessions (delete_by_query or dropping dedicated group indices), files, `sequence fn-<node>`, `stats`, `dstats`, ledger, optional pcaps |
 
@@ -157,9 +158,9 @@ start minute; tags add `ipfix`/`nfcapd`/`sflow`/`sampled`; index suffix from `la
 | Arkime file numbers | allocated at a file's first written packet | in place: the ledger's number (allocated before reading, recorded with the coordinator at once), files doc created up front with `first` = the ledger's first packet time; rewrite: the ledger number goes to the input's first output, further outputs (rotation, other linktypes) get fresh numbers (not stable across a replay) |
 | Progress checkpoints with rewrite storage | — | not taken while an input is being rewritten (a partially written output cannot be resumed); a crash replays that input from the previous checkpoint and rewrites the output (same positions with one shard; with several shards the write order — hence positions — may differ, and docs kept from before the crash (`create` 409) would point to old positions: use `packetThreads=1` with rewrite if replays must be exact) |
 | WISE at a checkpoint | — | outstanding WISE answers are waited for before a checkpoint is written (pending documents are not stored in it) |
-| Python per-session state at a checkpoint | — | not serialisable: such sessions are saved (closed) at the checkpoint and counted; Python `incref` holds are not carried |
+| Python per-session state at a checkpoint | — | `set_attr` values and parser callables pickled into the record (functions by reference to `__main__`: the restoring process must load the same scripts); sessions with unpicklable state or an outstanding `incref` are saved (closed) at the checkpoint and counted |
 | `maxStreams` and the shard count | per packet thread | per shard; a stream restored with another `packetThreads` produces different output only if `maxStreams` binds |
 | Late files | — | `separate`: mini-stream closed at the end of the group, tag `late-data`. `reparse-window`: files handed back as `queued`, a re-parse job for the window in whole seconds (±1 s); a file that comes back again is processed separately. Re-parse also deletes docs overlapping the window (`firstPacket <= to && lastPacket >= from`, by `node`) and rewrites with `index`; sessions of re-parsed files entirely outside the window may be duplicated if their boundaries change (tag `reparse`) |
 | Late detection | — | watermark sent to the coordinator = newest packet − `lateSlackSeconds` (60) |
 | Overlap accounting | per file | for overlap groups the balanced record is per group (`accounting.group`), each file reports its own packets/bytes/duplicates |
-| `budget_exhausted` | — | released once per stream and process when the engine admitted input over budget (nothing spillable); not covered by an automated test |
+| `budget_exhausted` | — | released once per stream and process when the engine admitted input over budget (nothing spillable); `wtest.py budget` |

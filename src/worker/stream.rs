@@ -798,6 +798,7 @@ impl<'a> Run<'a> {
             };
             self.nums.lock().unwrap().insert(idx, num);
             let e = self.engine.as_ref().unwrap();
+            e.set_input_name(idx, &f.path);
             let inp = Input::open(&f.path, f.file_id, idx, skip, e.cfg.read_truncated_packets, e.keep_oversize).map_err(|e| Stop::Error(format!("{}: {e}", f.path)))?;
             inputs.push(inp);
         }
