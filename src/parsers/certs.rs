@@ -14,7 +14,7 @@ use sha1::{Digest, Sha1};
 
 use super::ParserInit;
 use super::util::asn1;
-use super::util::bsb::Bsb;
+use super::util::asn1::Bsb;
 use super::util::oids::oid_short_name;
 use crate::field::{flags, FieldId, FieldObject, FieldType};
 use crate::json::js0n_str;
@@ -401,6 +401,8 @@ pub fn init(c: &mut ParserInit) {
     r.define("cert", "integer", "cert.remainingSeconds", "Seconds remaining", "cert.remainingSeconds", "Certificate is still valid for this many seconds", FieldType::Int, fake);
     r.define("cert", "termfield", "cert.curve", "Curve", "cert.curve", "Curve Algorithm", FieldType::Int, fake);
     r.define("cert", "termfield", "cert.publicAlgorithm", "Public Algorithm", "cert.publicAlgorithm", "Public Key Algorithm", FieldType::Int, fake);
+    c.add_named_func("tls_process_server_certificate", process_server_certificate);
+    c.add_named_func("tls_process_single_certificate", process_single_certificate);
     ENABLED.store(true, Ordering::Relaxed);
 }
 

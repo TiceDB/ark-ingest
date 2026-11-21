@@ -1,1 +1,1 @@
-adb,bacnet,bgp,c1222,camel,cert,diameter,dnp3,dns,email,enip,ftp,http,irc,isakmp,m3ua,modbus,mqtt,nbns,ntlm,ntp,opcua,pana,ptp,radius,rdp,s7comm,sccp,sip,snmp,socks,ssdp,ssh,stun,synchrophasor,tcap,tftp,tls,websocket,protocol,tags,user
+adb,bacnet,bgp,c1222,cert,dnp3,dns,email,enip,ftp,http,irc,modbus,mqtt,nbns,ntlm,opcua,rdp,s7comm,socks,ssdp,ssh,synchrophasor,tls,websocket,protocol,tags,user

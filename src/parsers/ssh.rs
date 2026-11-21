@@ -6,7 +6,8 @@ use std::sync::OnceLock;
 use base64::Engine as _;
 use md5::{Digest, Md5};
 
-use super::util::bsb::{hex_lower, Bsb, BsbOut};
+use super::util::asn1::Bsb;
+use super::util::bsb::{hex_lower, BsbOut};
 use super::{Parser, ParserInit, ParserRc};
 use crate::field::{flags, FieldId, FieldType};
 use crate::session::Session;

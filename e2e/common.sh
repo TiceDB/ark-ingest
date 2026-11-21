@@ -36,7 +36,7 @@ render_config() {
 # oracle/compare.ini with prefix/elasticsearch/pcapDir overridden, autoGenerateId=false, enablePacketLen=false.
 make_capture_config() {
   local prefix=$1
-  local src=${COMPARE_INI:-/home/ubuntu/ark-ingest/oracle/compare.ini}
+  local src=${COMPARE_INI:-$E2E_DIR/../oracle/compare.ini}
   local cfg="$RUN_DIR/$prefix/capture.ini"
   mkdir -p "$RUN_DIR/$prefix/pcap"
   sed -e "s|^prefix=.*|prefix=$prefix|" \

@@ -15,7 +15,7 @@ Node is `e2e` (`E2E_NODE`), viewer user `admin`/`admin` (digest auth), node 22 i
 | `viewer.ini` | viewer config template (`isLocalViewRegExp=.*`, `authMode=digest`, prefix/port substituted) |
 | `start-viewer.sh <prefix> <port>` / `stop-viewer.sh <prefix>` | run stock `node viewer.js -c run/<prefix>/viewer.ini -n e2e`, wait for `/api/stats` 200 |
 | `ingest-arkime.sh <prefix> <pcap...>` | upstream `capture -c run/<prefix>/capture.ini -n e2e --flush -r <abs pcap>...` (in place, no `--copy`); config = `oracle/compare.ini` + `prefix`, `autoGenerateId=false`, `enablePacketLen=false` |
-| `ingest-ark.sh <prefix> <pcap...>` | same contract for ark-ingest; command template in `ARK_INGEST_CMD` (see below) |
+| `ingest-ark.sh <prefix> <pcap...>` | same contract for ark-ingest (ES mode, in place); defaults to `../target/release/ark-ingest`, override with `ARK_INGEST_CMD` (see below) |
 | `check.py` | the checks; writes a JSON report, exit 0 only if everything passed |
 | `compare-reports.py a.json b.json [--strict]` | parity between two reports |
 | `run-e2e.sh <prefix> <port> <report> <ingest-script> <pcap...>` | setup -> ingest -> start viewer -> check -> stop viewer |
@@ -73,7 +73,7 @@ python3 compare-reports.py run/upstream.json run/ark.json     # add --strict for
 ./cleanup-prefix.sh e2ea; ./cleanup-prefix.sh e2eo
 ```
 `ARK_INGEST_CMD` placeholders: `{config}` (the same capture.ini as upstream), `{node}`, `{prefix}`, `{es}`,
-`{pcapdir}`, `{pcaps}`. ark-ingest must write the same ES docs (sessions3-*, files with `name` of a pcap
+`{pcapdir}`, `{pcaps}`, `{rpcaps}` (`-r <abs>` each), `{statsjson}`. `COMPARE_INI` overrides the base config. ark-ingest must write the same ES docs (sessions3-*, files with `name` of a pcap
 the viewer can open — original in place or a rewritten file under `{pcapdir}` — stats, dstats, sequence,
 fields) using that node name.
 
