@@ -17,26 +17,53 @@ use crate::session::Session;
 pub struct Bsb<'a> {
     buf: &'a [u8],
     pos: usize,
+    /// end of the readable region (`b.end`), `<= buf.len()`; only `shrink_remaining` lowers it
+    end: usize,
     err: bool,
 }
 
 impl<'a> Bsb<'a> {
     /// `BSB_INIT`
     pub fn new(buf: &'a [u8]) -> Self {
-        Bsb { buf, pos: 0, err: false }
+        Bsb { buf, pos: 0, end: buf.len(), err: false }
     }
     /// A BSB already in error (`BSB_INIT(b, NULL, 0)`).
     pub fn error() -> Self {
-        Bsb { buf: &[], pos: 0, err: true }
+        Bsb { buf: &[], pos: 0, end: 0, err: true }
     }
     /// `BSB_REMAINING`
     #[inline]
     pub fn remaining(&self) -> usize {
-        if self.err { 0 } else { self.buf.len() - self.pos }
+        if self.err { 0 } else { self.end - self.pos }
     }
     #[inline]
     pub fn is_error(&self) -> bool {
         self.err
+    }
+    #[inline]
+    pub fn not_error(&self) -> bool {
+        !self.err
+    }
+    /// `BSB_INIT(b, data, len)` with a C int length: negative is an error, longer is clamped.
+    pub fn new_len(data: &'a [u8], len: i64) -> Self {
+        if len < 0 {
+            return Bsb::error();
+        }
+        Bsb::new(&data[..(len as usize).min(data.len())])
+    }
+    /// `BSB_IMPORT_rewind`
+    pub fn rewind(&mut self, n: usize) {
+        if !self.err && n <= self.pos {
+            self.pos -= n;
+        } else {
+            self.err = true;
+        }
+    }
+    /// `BSB_SHRINK_REMAINING`
+    pub fn shrink_remaining(&mut self, n: usize) {
+        if !self.err && n < self.end - self.pos {
+            self.end = self.pos + n;
+        }
     }
     #[inline]
     pub fn set_error(&mut self) {
@@ -60,11 +87,11 @@ impl<'a> Bsb<'a> {
     /// Bytes from the work pointer to the end (empty once in error).
     #[inline]
     pub fn work(&self) -> &'a [u8] {
-        if self.err { &[] } else { &self.buf[self.pos..] }
+        if self.err { &[] } else { &self.buf[self.pos..self.end] }
     }
     /// `BSB_IMPORT_skip`
     pub fn skip(&mut self, n: usize) {
-        if !self.err && n <= self.buf.len() - self.pos {
+        if !self.err && n <= self.end - self.pos {
             self.pos += n;
         } else {
             self.err = true;
@@ -72,7 +99,7 @@ impl<'a> Bsb<'a> {
     }
     /// `BSB_IMPORT_ptr`
     pub fn ptr(&mut self, n: usize) -> Option<&'a [u8]> {
-        if !self.err && n <= self.buf.len() - self.pos {
+        if !self.err && n <= self.end - self.pos {
             let v = &self.buf[self.pos..self.pos + n];
             self.pos += n;
             Some(v)
@@ -104,6 +131,9 @@ impl<'a> Bsb<'a> {
     }
     pub fn u32(&mut self) -> Option<u32> {
         self.ptr(4).map(|v| u32::from_be_bytes([v[0], v[1], v[2], v[3]]))
+    }
+    pub fn u64(&mut self) -> Option<u64> {
+        self.ptr(8).map(|v| u64::from_be_bytes([v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]]))
     }
     pub fn u32le(&mut self) -> Option<u32> {
         self.ptr(4).map(|v| u32::from_le_bytes([v[0], v[1], v[2], v[3]]))

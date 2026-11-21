@@ -1,0 +1,712 @@
+//! Python parser host (capture/python.c, API 608).
+//!
+//! User scripts written for Arkime's `arkime`, `arkime_session` and `arkime_packet` modules run unmodified.
+//! Differences from Arkime (see DEVIATIONS.md):
+//! * `pythonMode=single` (the only mode so far): ONE interpreter for the whole process, scripts executed once,
+//!   callbacks serialised by the GIL. Arkime runs every script in a sub-interpreter per packet thread and per
+//!   reader thread.
+//! * Handles passed to Python are opaque ids validated on every call, never pointers. A session handle is valid
+//!   while a callback for that session runs and while the session is held by `incref`; a parser-buf or packet
+//!   handle only during its callback. Anything else raises `ValueError("Invalid Arkime handle")`.
+//! * memoryviews passed to callbacks are backed by a private copy and released when the callback returns.
+//! * Unknown field expressions return -1 / False with a warning instead of exiting the process.
+//! * Callback exceptions are logged (script name, rate limited) and counted; a parser callback that raises is
+//!   unregistered for that session (as in Arkime).
+//! * Python's heap is counted (`heap_bytes()`), see `alloc.rs`.
+
+pub mod alloc;
+mod api;
+
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{LazyLock, Mutex};
+use std::time::Instant;
+
+use pyo3::prelude::*;
+use pyo3::types::{PyBytes, PyDict, PyMemoryView};
+
+use crate::config::Config;
+use crate::decode::{Decoder, PacketHooks, Rc};
+use crate::packet::Packet;
+use crate::parsers::{ParserBuf, ParserInit, ParserRc, SessionHooks};
+use crate::session::Session;
+
+/// Upstream Arkime version these modules emulate (`arkime.VERSION`).
+pub const ARKIME_VERSION: &str = "6.9.3-GIT";
+pub const CONFIG_PREFIX: &str = "/opt/arkime";
+pub const API_VERSION: i32 = 608;
+
+static ENABLED: AtomicBool = AtomicBool::new(false);
+static HAS_PRE_SAVE: AtomicBool = AtomicBool::new(false);
+static HAS_SAVE: AtomicBool = AtomicBool::new(false);
+static PARITY_NAMES: AtomicBool = AtomicBool::new(false);
+
+/// True once Python has been initialised (`disablePython=false`).
+pub fn enabled() -> bool {
+    ENABLED.load(Ordering::Relaxed)
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Registry of long-lived callbacks (classifiers, save hooks, packet callbacks)
+// ---------------------------------------------------------------------------------------------------------
+
+pub(crate) struct Cb {
+    pub obj: Py<PyAny>,
+    pub script: u32,
+}
+
+#[derive(Default)]
+pub(crate) struct Registry {
+    pub scripts: Vec<String>,
+    pub cbs: Vec<Cb>,
+    pub pre_save: Vec<usize>,
+    pub save: Vec<usize>,
+    pub ether: HashMap<u16, usize>,
+    pub ip: HashMap<u16, usize>,
+    /// Arkime keys callbacks by "<register name>:<__name__>" (parity mode only).
+    pub by_key: HashMap<String, usize>,
+}
+
+pub(crate) static REG: LazyLock<Mutex<Registry>> = LazyLock::new(|| Mutex::new(Registry::default()));
+
+#[derive(Default)]
+struct ScriptStats {
+    calls: u64,
+    errors: u64,
+    nanos: u64,
+}
+
+static STATS: LazyLock<Mutex<Vec<ScriptStats>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+static CALLS: AtomicU64 = AtomicU64::new(0);
+static ERRORS: AtomicU64 = AtomicU64::new(0);
+
+/// Add a callback; returns `Some(idx)` when the caller must register it with the engine, `None` when (parity
+/// mode) an earlier registration with the same key now points at this callable instead.
+pub(crate) fn add_cb(py: Python<'_>, key_prefix: &str, cb: &Bound<'_, PyAny>) -> Option<usize> {
+    let script = CUR_SCRIPT.with(|c| c.get());
+    let mut reg = REG.lock().unwrap();
+    if PARITY_NAMES.load(Ordering::Relaxed) {
+        let key = match cb.getattr("__name__").and_then(|n| n.extract::<String>()) {
+            Ok(n) => format!("{key_prefix}:{n}"),
+            Err(_) => key_prefix.to_string(),
+        };
+        if let Some(&i) = reg.by_key.get(&key) {
+            reg.cbs[i].obj = cb.clone().unbind();
+            return None;
+        }
+        let n = reg.cbs.len();
+        reg.by_key.insert(key, n);
+    }
+    let _ = py;
+    reg.cbs.push(Cb { obj: cb.clone().unbind(), script });
+    Some(reg.cbs.len() - 1)
+}
+
+fn cb_get(py: Python<'_>, idx: usize) -> Option<(Py<PyAny>, u32)> {
+    let reg = REG.lock().unwrap();
+    reg.cbs.get(idx).map(|c| (c.obj.clone_ref(py), c.script))
+}
+
+pub(crate) fn script_name(i: u32) -> String {
+    REG.lock().unwrap().scripts.get(i as usize).cloned().unwrap_or_else(|| "?".into())
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Load-time and call-time context
+// ---------------------------------------------------------------------------------------------------------
+
+thread_local! {
+    /// The `ParserInit` of the running engine initialisation while scripts load (null otherwise).
+    static LOAD: Cell<*mut ParserInit<'static>> = const { Cell::new(std::ptr::null_mut()) };
+    /// Script the running callback (or the loading file) belongs to.
+    static CUR_SCRIPT: Cell<u32> = const { Cell::new(0) };
+    /// The thread keeps a Python thread state alive between callbacks (cheap re-attach).
+    static PRIMED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Run `f` with the `ParserInit` of the initialisation in progress (None at run time).
+pub(crate) fn with_load<R>(f: impl FnOnce(&mut ParserInit<'static>) -> R) -> Option<R> {
+    let p = LOAD.with(|c| c.get());
+    if p.is_null() { None } else { Some(f(unsafe { &mut *p })) }
+}
+
+pub(crate) fn loading() -> bool {
+    !LOAD.with(|c| c.get()).is_null()
+}
+
+pub(crate) struct PktCtx {
+    pub handle: u64,
+    pub batch: u64,
+    pub dec: *mut Decoder,
+    pub pkt: *mut Packet,
+    /// (copy start address, copy length, offset of the copy in the packet buffer)
+    pub regions: Vec<(usize, usize, usize)>,
+}
+
+#[derive(Default)]
+pub(crate) struct Ctx {
+    pub sessions: Vec<(u64, *mut Session)>,
+    pub pbs: Vec<(u64, *mut ParserBuf)>,
+    pub pkts: Vec<PktCtx>,
+}
+
+// Raw pointers are only dereferenced by the thread holding the GIL while the owning Rust frame is suspended
+// inside the Python call that registered them.
+unsafe impl Send for Ctx {}
+
+pub(crate) static CTX: LazyLock<Mutex<Ctx>> = LazyLock::new(|| Mutex::new(Ctx::default()));
+static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn new_handle() -> u64 {
+    NEXT_HANDLE.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Per-session Python state, stored in `Session::ext`.
+pub(crate) struct PySess {
+    pub handle: u64,
+    pub attrs: HashMap<String, Py<PyAny>>,
+    pub outstanding: u32,
+    /// Identity of plain `register_parser` callables currently registered (Arkime skips duplicates).
+    pub parsers: Vec<usize>,
+}
+
+pub(crate) fn sess_state(s: &mut Session) -> &mut PySess {
+    let ok = matches!(&s.ext, Some(b) if b.is::<PySess>());
+    if !ok {
+        s.ext = Some(Box::new(PySess { handle: new_handle(), attrs: HashMap::new(), outstanding: 0, parsers: Vec::new() }));
+    }
+    s.ext.as_mut().unwrap().downcast_mut::<PySess>().unwrap()
+}
+
+/// Sessions kept alive by `incref` after their final save was requested.
+static HELD: LazyLock<Mutex<HashMap<u64, Session>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static RELEASED: LazyLock<Mutex<Vec<u64>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+static N_RELEASED: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn invalid_handle() -> PyErr {
+    pyo3::exceptions::PyValueError::new_err("Invalid Arkime handle")
+}
+
+/// Run `f` on the session behind handle `h` (active in a callback or held by `incref`).
+pub(crate) fn with_session<R>(h: u64, f: impl FnOnce(&mut Session) -> R) -> PyResult<R> {
+    let p = CTX.lock().unwrap().sessions.iter().rev().find(|(x, _)| *x == h).map(|x| x.1);
+    if let Some(p) = p {
+        return Ok(f(unsafe { &mut *p }));
+    }
+    let mut held = HELD.lock().unwrap();
+    if let Some(s) = held.get_mut(&h) {
+        return Ok(f(s));
+    }
+    Err(invalid_handle())
+}
+
+/// A held session's outstanding count dropped to zero.
+pub(crate) fn release_held(h: u64) {
+    if HELD.lock().unwrap().contains_key(&h) {
+        RELEASED.lock().unwrap().push(h);
+        N_RELEASED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+struct SessGuard(u64);
+
+impl SessGuard {
+    fn push(h: u64, s: *mut Session) -> SessGuard {
+        CTX.lock().unwrap().sessions.push((h, s));
+        SessGuard(h)
+    }
+}
+
+impl Drop for SessGuard {
+    fn drop(&mut self) {
+        let mut c = CTX.lock().unwrap();
+        if let Some(i) = c.sessions.iter().rposition(|(x, _)| *x == self.0) {
+            c.sessions.remove(i);
+        }
+    }
+}
+
+struct ScriptGuard(u32);
+
+impl ScriptGuard {
+    fn set(s: u32) -> ScriptGuard {
+        ScriptGuard(CUR_SCRIPT.with(|c| c.replace(s)))
+    }
+}
+
+impl Drop for ScriptGuard {
+    fn drop(&mut self) {
+        CUR_SCRIPT.with(|c| c.set(self.0));
+    }
+}
+
+/// Attach to Python. The first call on a thread creates a thread state that stays alive so that later
+/// attaches only swap the GIL instead of creating and destroying a thread state every time.
+fn attach<R>(f: impl for<'py> FnOnce(Python<'py>) -> R) -> R {
+    if !PRIMED.with(|c| c.get()) {
+        PRIMED.with(|c| c.set(true));
+        unsafe {
+            if pyo3::ffi::PyGILState_Check() == 0 {
+                pyo3::ffi::PyGILState_Ensure();
+                pyo3::ffi::PyEval_SaveThread();
+            }
+        }
+    }
+    Python::attach(f)
+}
+
+/// A read-only memoryview over a private copy of `data` (never dangles, released after the callback).
+fn memview<'py>(py: Python<'py>, data: &[u8]) -> PyResult<(Bound<'py, PyMemoryView>, usize)> {
+    let b = PyBytes::new(py, data);
+    let addr = b.as_bytes().as_ptr() as usize;
+    Ok((PyMemoryView::from(b.as_any())?, addr))
+}
+
+fn release(mv: &Bound<'_, PyMemoryView>) {
+    if mv.call_method0("release").is_err() {
+        // A view exported from it is still alive; the copy behind it stays valid, nothing to do.
+    }
+}
+
+/// Call a Python callable, accounting time/calls and logging an exception. Returns None on exception.
+fn call<'py>(py: Python<'py>, obj: &Py<PyAny>, script: u32, what: &str, args: impl pyo3::call::PyCallArgs<'py>) -> Option<Bound<'py, PyAny>> {
+    let t0 = Instant::now();
+    let r = {
+        let _g = ScriptGuard::set(script);
+        obj.bind(py).call1(args)
+    };
+    let dt = t0.elapsed().as_nanos() as u64;
+    CALLS.fetch_add(1, Ordering::Relaxed);
+    let failed = r.is_err();
+    {
+        let mut st = STATS.lock().unwrap();
+        let i = script as usize;
+        if st.len() <= i {
+            st.resize_with(i + 1, ScriptStats::default);
+        }
+        st[i].calls += 1;
+        st[i].nanos += dt;
+        if failed {
+            st[i].errors += 1;
+        }
+    }
+    match r {
+        Ok(v) => Some(v),
+        Err(e) => {
+            report(py, script, what, &e);
+            None
+        }
+    }
+}
+
+static ERR_COUNTS: LazyLock<Mutex<HashMap<(u32, String), u64>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Log a callback exception with the script name; first 10 per (script, callback kind), then every power of 2.
+pub(crate) fn report(py: Python<'_>, script: u32, what: &str, e: &PyErr) {
+    ERRORS.fetch_add(1, Ordering::Relaxed);
+    let n = {
+        let mut m = ERR_COUNTS.lock().unwrap();
+        let c = m.entry((script, what.to_string())).or_insert(0);
+        *c += 1;
+        *c
+    };
+    if n > 10 && !n.is_power_of_two() {
+        return;
+    }
+    let tb = py
+        .import("traceback")
+        .and_then(|t| t.call_method1("format_exception", (e.value(py),)))
+        .and_then(|l| l.extract::<Vec<String>>())
+        .map(|v| v.concat())
+        .unwrap_or_else(|_| e.to_string());
+    println!("PYTHON ERROR - {} {what} callback raised (occurrence {n}):\n{}", script_name(script), tb.trim_end());
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Engine-facing callbacks
+// ---------------------------------------------------------------------------------------------------------
+
+/// Classifier trampoline: `uw` holds the callback index.
+pub(crate) fn classify(s: &mut Session, data: &[u8], which: usize, uw: &'static str) {
+    let Ok(idx) = uw.parse::<usize>() else { return };
+    attach(|py| {
+        let Some((obj, script)) = cb_get(py, idx) else { return };
+        let h = sess_state(s).handle;
+        let _g = SessGuard::push(h, s as *mut Session);
+        let Ok((mv, _)) = memview(py, data) else { return };
+        call(py, &obj, script, "classify", (h, &mv, data.len() as i64, which as i64));
+        release(&mv);
+    });
+}
+
+/// Per-session Python parser (`register_parser` / `register_parser_buf`).
+pub(crate) struct PyParser {
+    pub cb: Option<Py<PyAny>>,
+    pub script: u32,
+    /// `register_parser_buf`: handle + per-direction buffer
+    pub buf: Option<(u64, ParserBuf)>,
+    pub ident: usize,
+}
+
+impl crate::parsers::Parser for PyParser {
+    fn parse(&mut self, s: &mut Session, data: &[u8], which: usize) -> ParserRc {
+        let Some(cb) = self.cb.as_ref() else { return ParserRc::Unregister };
+        let script = self.script;
+        let buf = &mut self.buf;
+        attach(|py| {
+            let h = sess_state(s).handle;
+            let _g = SessGuard::push(h, s as *mut Session);
+            let res = match buf {
+                Some((pbh, pb)) => {
+                    pb.add(which & 1, data);
+                    let pbh = *pbh;
+                    let Ok((mv, _)) = memview(py, pb.data(which & 1)) else { return ParserRc::Unregister };
+                    CTX.lock().unwrap().pbs.push((pbh, pb as *mut ParserBuf));
+                    let r = call(py, cb, script, "parser_buf", (h, pbh, &mv, which as i64)).map(|r| rc_of(&r));
+                    {
+                        let mut c = CTX.lock().unwrap();
+                        if let Some(i) = c.pbs.iter().rposition(|(x, _)| *x == pbh) {
+                            c.pbs.remove(i);
+                        }
+                    }
+                    release(&mv);
+                    r
+                }
+                None => {
+                    let Ok((mv, _)) = memview(py, data) else { return ParserRc::Unregister };
+                    let r = call(py, cb, script, "parser", (h, &mv, data.len() as i64, which as i64)).map(|r| rc_of(&r));
+                    release(&mv);
+                    r
+                }
+            };
+            res.unwrap_or(ParserRc::Unregister)
+        })
+    }
+
+    fn free(&mut self, s: &mut Session) {
+        if let Some(cb) = self.cb.take() {
+            if let Some(st) = s.ext.as_mut().and_then(|b| b.downcast_mut::<PySess>()) {
+                st.parsers.retain(|&x| x != self.ident);
+            }
+            attach(|_py| drop(cb));
+        }
+    }
+}
+
+/// Parser return value -> `ParserRc` (non-int = 0 like Arkime; -1 unregisters).
+fn rc_of(r: &Bound<'_, PyAny>) -> ParserRc {
+    if !r.is_instance_of::<pyo3::types::PyInt>() {
+        return ParserRc::Continue;
+    }
+    match r.extract::<i64>() {
+        Ok(-1) => ParserRc::Unregister,
+        Ok(n) if n > 0 => ParserRc::Consumed(n as usize),
+        Ok(_) => ParserRc::Continue,
+        Err(_) => ParserRc::Unregister, // PyLong_AsLong overflow returns -1
+    }
+}
+
+fn run_save_list(s: &mut Session, final_: bool, pre: bool) {
+    attach(|py| {
+        let list = {
+            let reg = REG.lock().unwrap();
+            let l = if pre { &reg.pre_save } else { &reg.save };
+            l.iter().map(|&i| (reg.cbs[i].obj.clone_ref(py), reg.cbs[i].script)).collect::<Vec<_>>()
+        };
+        let h = sess_state(s).handle;
+        let _g = SessGuard::push(h, s as *mut Session);
+        for (obj, script) in list {
+            call(py, &obj, script, if pre { "pre_save" } else { "save" }, (h, final_ as i64));
+        }
+    });
+}
+
+fn hook_pre_save(s: &mut Session, final_: bool) {
+    if HAS_PRE_SAVE.load(Ordering::Relaxed) {
+        run_save_list(s, final_, true);
+    }
+}
+
+fn hook_save(s: &mut Session, final_: bool) {
+    if HAS_SAVE.load(Ordering::Relaxed) {
+        run_save_list(s, final_, false);
+    }
+}
+
+fn hook_hold(s: Session) -> Option<Session> {
+    let (h, out) = match s.ext.as_ref().and_then(|b| b.downcast_ref::<PySess>()) {
+        Some(st) => (st.handle, st.outstanding),
+        None => return Some(s),
+    };
+    if out == 0 {
+        return Some(s);
+    }
+    HELD.lock().unwrap().insert(h, s);
+    None
+}
+
+fn hook_released(all: bool) -> Vec<Session> {
+    if !all && N_RELEASED.load(Ordering::Relaxed) == 0 {
+        return Vec::new();
+    }
+    let ids: Vec<u64> = std::mem::take(&mut *RELEASED.lock().unwrap());
+    N_RELEASED.store(0, Ordering::Relaxed);
+    let mut held = HELD.lock().unwrap();
+    let mut out: Vec<Session> = ids.iter().filter_map(|h| held.remove(h)).collect();
+    if all && !held.is_empty() {
+        println!("WARNING - python: {} session(s) still incref'd at end of input; saving them anyway", held.len());
+        let mut rest: Vec<(u64, Session)> = held.drain().collect();
+        rest.sort_by_key(|(h, _)| *h);
+        out.extend(rest.into_iter().map(|(_, s)| s));
+    }
+    out
+}
+
+fn hook_free(s: &mut Session) {
+    if let Some(e) = s.ext.take() {
+        attach(|_py| drop(e));
+    }
+}
+
+/// Packet callback trampoline (`arkime_python_packet_cb`).
+fn packet_run(dec: &mut Decoder, p: &mut Packet, off: usize, len: i32, is_ip: bool, t: u16) -> Rc {
+    let idx = {
+        let reg = REG.lock().unwrap();
+        if is_ip { reg.ip.get(&t).copied() } else { reg.ether.get(&t).copied() }
+    };
+    let Some(idx) = idx else { return Rc::DoProcess };
+    let decp = dec as *mut Decoder;
+    let pktp = p as *mut Packet;
+    attach(|py| {
+        let Some((obj, script)) = cb_get(py, idx) else { return Rc::DoProcess };
+        let (start, end) = {
+            let p = unsafe { &*pktp };
+            let s = off.min(p.buf.len());
+            (s, (s + len.max(0) as usize).min(p.buf.len()))
+        };
+        let Ok((mv, addr)) = memview(py, unsafe { &(&(*pktp).buf)[start..end] }) else { return Rc::DoProcess };
+        let (ph, bh, pushed) = {
+            let mut c = CTX.lock().unwrap();
+            if let Some(pc) = c.pkts.iter_mut().rev().find(|x| x.pkt == pktp) {
+                pc.regions.push((addr, end - start, start));
+                (pc.handle, pc.batch, false)
+            } else {
+                let (ph, bh) = (new_handle(), new_handle());
+                c.pkts.push(PktCtx { handle: ph, batch: bh, dec: decp, pkt: pktp, regions: vec![(addr, end - start, start)] });
+                (ph, bh, true)
+            }
+        };
+        let r = call(py, &obj, script, if is_ip { "ip_cb" } else { "ethernet_cb" }, (bh, ph, &mv, len as i64));
+        {
+            let mut c = CTX.lock().unwrap();
+            if let Some(i) = c.pkts.iter().rposition(|x| x.handle == ph) {
+                if pushed {
+                    c.pkts.remove(i);
+                } else if let Some(j) = c.pkts[i].regions.iter().rposition(|r| r.0 == addr) {
+                    c.pkts[i].regions.remove(j);
+                }
+            }
+        }
+        release(&mv);
+        match r {
+            Some(v) if v.is_instance_of::<pyo3::types::PyInt>() => match v.extract::<i64>().ok().and_then(Rc::from_i64) {
+                Some(Rc::DontProcessOrFree) => Rc::DontProcess, // Python can't keep the packet
+                Some(rc) => rc,
+                None => {
+                    println!("WARNING - python {}: packet callback returned invalid PacketRC {v}", script_name(script));
+                    Rc::Corrupt
+                }
+            },
+            _ => Rc::DoProcess, // None / non-int / exception == 0 (Arkime)
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Initialisation and script loading
+// ---------------------------------------------------------------------------------------------------------
+
+fn run_script(py: Python<'_>, path: &str) -> bool {
+    let src = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) => {
+            println!("Error opening '{path}': {e}");
+            return false;
+        }
+    };
+    let idx = {
+        let mut reg = REG.lock().unwrap();
+        reg.scripts.push(path.to_string());
+        (reg.scripts.len() - 1) as u32
+    };
+    let _g = ScriptGuard::set(idx);
+    let r = (|| -> PyResult<()> {
+        let main = py.import("__main__")?;
+        let globals: Bound<'_, PyDict> = main.dict();
+        let set_file = !globals.contains("__file__")?;
+        if set_file {
+            globals.set_item("__file__", path)?;
+        }
+        let builtins = py.import("builtins")?;
+        let code = builtins.call_method1("compile", (src, path, "exec"))?;
+        let r = builtins.call_method1("exec", (code, &globals));
+        if set_file {
+            let _ = globals.del_item("__file__");
+        }
+        r.map(|_| ())
+    })();
+    if let Err(e) = r {
+        report(py, idx, "load", &e);
+        println!("Error loading '{path}'");
+        return false;
+    }
+    true
+}
+
+fn load_with(ctx: &mut ParserInit, paths: &[String]) {
+    if paths.is_empty() {
+        return;
+    }
+    LOAD.with(|c| c.set(ctx as *mut ParserInit as *mut ParserInit<'static>));
+    attach(|py| {
+        for p in paths {
+            run_script(py, p);
+        }
+    });
+    LOAD.with(|c| c.set(std::ptr::null_mut()));
+}
+
+/// `arkime_python_init`: reads `disablePython` (default true), installs the heap counter and starts Python.
+/// Returns false when Python is disabled.
+pub fn init(cfg: &Config) -> bool {
+    if cfg.raw.boolean("disablePython", true) {
+        return false;
+    }
+    if enabled() {
+        return true;
+    }
+    let mode = cfg.raw.str("pythonMode", Some("single")).unwrap_or_default();
+    if mode != "single" {
+        println!("WARNING - pythonMode={mode} is not implemented yet; using pythonMode=single");
+    }
+    PARITY_NAMES.store(cfg.raw.boolean("pythonCallbackNameKeys", false), Ordering::Relaxed);
+    alloc::install();
+    pyo3::append_to_inittab!(arkime_mod);
+    pyo3::append_to_inittab!(arkime_session_mod);
+    pyo3::append_to_inittab!(arkime_packet_mod);
+    Python::initialize();
+    ENABLED.store(true, Ordering::Relaxed);
+    true
+}
+
+use api::{arkime_mod, arkime_packet_mod, arkime_session_mod};
+
+/// `.py` files in `parsersDir` (sorted, `disableParsers` respected), like `arkime_parsers_load`.
+pub fn load_parsers_dir(ctx: &mut ParserInit) {
+    if !enabled() {
+        return;
+    }
+    let dirs = ctx.cfg.raw.str_list("parsersDir", Some(&format!("{CONFIG_PREFIX}/parsers"))).unwrap_or_default();
+    let disabled = ctx.cfg.raw.str_list("disableParsers", Some("arp.so")).unwrap_or_default();
+    let mut seen: HashSet<String> = disabled.into_iter().collect();
+    let mut paths = Vec::new();
+    for d in dirs {
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        let mut names: Vec<String> = rd
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| !n.starts_with('.') && n.ends_with(".py"))
+            .collect();
+        names.sort();
+        for n in names {
+            if seen.insert(n.clone()) {
+                paths.push(format!("{}/{n}", d.trim_end_matches('/')));
+            }
+        }
+    }
+    load_with(ctx, &paths);
+}
+
+/// `.py` entries of the `plugins` list, searched in `pluginsDir` (`arkime_plugins_load`).
+pub fn load_plugins(ctx: &mut ParserInit) {
+    let list = ctx.cfg.raw.str_list("plugins", None).unwrap_or_default();
+    let dirs = ctx.cfg.raw.str_list("pluginsDir", Some(&format!("{CONFIG_PREFIX}/plugins"))).unwrap_or_default();
+    let mut paths = Vec::new();
+    for name in list.iter().filter(|n| n.ends_with(".py")) {
+        if !enabled() {
+            println!("WARNING - plugin '{name}' has unknown extension");
+            continue;
+        }
+        match dirs.iter().map(|d| format!("{}/{name}", d.trim_end_matches('/'))).find(|p| std::path::Path::new(p).exists()) {
+            Some(p) => paths.push(p),
+            None => println!("WARNING - plugin '{name}' not found"),
+        }
+    }
+    load_with(ctx, &paths);
+}
+
+/// Install the engine hooks once all scripts are loaded.
+pub fn install_hooks() {
+    if !enabled() {
+        return;
+    }
+    let (pre, save, ether, ip) = {
+        let r = REG.lock().unwrap();
+        (!r.pre_save.is_empty(), !r.save.is_empty(), r.ether.keys().copied().collect::<Vec<_>>(), r.ip.keys().copied().collect::<Vec<_>>())
+    };
+    HAS_PRE_SAVE.store(pre, Ordering::Relaxed);
+    HAS_SAVE.store(save, Ordering::Relaxed);
+    crate::parsers::set_session_hooks(SessionHooks {
+        pre_save: hook_pre_save,
+        save: hook_save,
+        hold: hook_hold,
+        released: hook_released,
+        free: hook_free,
+    });
+    if !ether.is_empty() || !ip.is_empty() {
+        let mut h = PacketHooks { ether: Box::new([false; 65536]), ip: [false; 256], run: packet_run };
+        for t in ether {
+            h.ether[t as usize] = true;
+        }
+        for t in ip {
+            h.ip[t as usize & 0xff] = true;
+        }
+        crate::decode::set_packet_hooks(h);
+    }
+}
+
+/// Bytes currently allocated by Python (0 when Python is disabled).
+pub fn python_heap_bytes() -> u64 {
+    alloc::heap_bytes()
+}
+
+/// Flush Python's stdio buffers (scripts that print) and return a one-line summary for the final stats.
+pub fn finish() -> Option<String> {
+    if !enabled() {
+        return None;
+    }
+    attach(|py| {
+        if let Ok(sys) = py.import("sys") {
+            for f in ["stdout", "stderr"] {
+                let _ = sys.getattr(f).and_then(|o| o.call_method0("flush"));
+            }
+        }
+    });
+    let st = STATS.lock().unwrap();
+    let per: Vec<String> = st
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.calls > 0)
+        .map(|(i, s)| format!("{}:calls={},errors={},ms={:.1}", script_name(i as u32).rsplit('/').next().unwrap_or(""), s.calls, s.errors, s.nanos as f64 / 1e6))
+        .collect();
+    Some(format!(
+        "python: heap_bytes={} heap_peak_bytes={} callbacks={} errors={} held={} [{}]",
+        alloc::heap_bytes(),
+        alloc::heap_peak_bytes(),
+        CALLS.load(Ordering::Relaxed),
+        ERRORS.load(Ordering::Relaxed),
+        HELD.lock().unwrap().len(),
+        per.join(" ")
+    ))
+}

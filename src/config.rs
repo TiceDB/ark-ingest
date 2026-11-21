@@ -220,6 +220,7 @@ const KNOWN_KEYS: &[&str] = &[
     "nodeClass", "reqBodyOnlyUtf8", "dbBulkSize", "maxESConns", "maxESRequests", "logEveryXPackets",
     "maxPacketsInQueue", "pcapBufferSize", "pcapWriteSize", "plugins", "rootPlugins", "viewPort",
     "dropUser", "dropGroup", "spiDataMaxIndices", "passwordSecret", "httpRealm", "interface",
+    "disablePython", "pythonMode", "pythonCallbackNameKeys",
     // ES output (src/esout.rs)
     "elasticsearchAPIKey", "elasticsearchBasicAuth", "compressES", "esBulkQuery", "noLockPcap", "hostname",
     "idMode", "idProvenance", "dstatsIntervals", "statsInterval", "esMaxInflightBulks", "esInflightBudgetMB",

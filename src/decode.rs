@@ -25,6 +25,40 @@ pub enum Rc {
     Frag,
 }
 
+impl Rc {
+    /// `ArkimePacketRC` value -> `Rc` (None for out-of-range values).
+    pub fn from_i64(v: i64) -> Option<Rc> {
+        Some(match v {
+            0 => Rc::DoProcess,
+            1 => Rc::IpDropped,
+            2 => Rc::OverloadDropped,
+            3 => Rc::Corrupt,
+            4 => Rc::UnknownEther,
+            5 => Rc::UnknownIp,
+            6 => Rc::IpPortDropped,
+            7 => Rc::DontProcess,
+            8 => Rc::DontProcessOrFree,
+            9 => Rc::DuplicateDropped,
+            _ => return None,
+        })
+    }
+}
+
+/// Extension packet callbacks (`arkime_packet_set_ethernet_cb2` / `arkime_packet_set_ip_cb2`), used by the
+/// Python host. A registered type overrides the built-in decoder for that ethertype / IP protocol.
+pub struct PacketHooks {
+    pub ether: Box<[bool; 65536]>,
+    pub ip: [bool; 256],
+    /// `(decoder, packet, offset, len, is_ip, type)`
+    pub run: fn(&mut Decoder, &mut Packet, usize, i32, bool, u16) -> Rc,
+}
+
+static PACKET_HOOKS: std::sync::OnceLock<PacketHooks> = std::sync::OnceLock::new();
+
+pub fn set_packet_hooks(h: PacketHooks) {
+    let _ = PACKET_HOOKS.set(h);
+}
+
 fn decap_failed(rc: Rc) -> bool {
     matches!(rc, Rc::UnknownIp | Rc::UnknownEther | Rc::Corrupt)
 }
@@ -362,6 +396,11 @@ impl Decoder {
             off += 2;
             len -= 2;
         }
+        if let Some(h) = PACKET_HOOKS.get()
+            && h.ether[t as usize]
+        {
+            return (h.run)(self, p, off, len, false, t);
+        }
         let en = &self.en;
         match t {
             ETHERTYPE_ETHER | ETHERTYPE_TEB => return self.ether(p, off, len),
@@ -452,6 +491,11 @@ impl Decoder {
         }
         if t >= 256 {
             return Rc::Corrupt;
+        }
+        if let Some(h) = PACKET_HOOKS.get()
+            && h.ip[t as usize]
+        {
+            return (h.run)(self, p, off, len, true, t);
         }
         if self.has_ip_cb(t) && t != IPPROTO_UNKNOWN {
             if t != 47 || !self.cfg.ip_save(47) {

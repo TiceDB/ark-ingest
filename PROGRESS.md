@@ -15,6 +15,9 @@
 - Parser framework + ports: `misc`, `gtp` (control classifier), `bgp`, `dhcp`.
 - Telecom group: `sip`, `stun`, `diameter`, `m3ua` (+ `tcap` sccp/tcap sub-parser, `camel`), `radius`, `pana`, `snmp`,
   `isakmp`, `ntp`, `ptp`, `nfs`, `rpc`, `tftp` (all their field groups 100% on the corpus).
+- TLS group: `tls` (JA3/JA3S/JA4/JA4_r, SNI, record merging), `certs` (cert object), `dtls`, `quic` (gQUIC CHLO, fbzero,
+  IETF Initial decryption), `ssh` (HASSH), `openvpn`; named functions tls_process_client_hello/server_hello/
+  server_certificate/single_certificate. Only remaining tls/cert diff: smtp-starttls (needs the smtp parser).
 - Windows group: `smb`, `dcerpc` (+ "dcerpc" sub-parser registry of interface UUIDs), `krb5`, `ldap`, `rdp` (+ rdpudp),
   `tds`, `mysql`, `postgresql`, `oracle`; shared helpers `parsers/util/asn1.rs` (BER + `Bsb` cursor + parse_time)
   and `parsers/util/ntlm.rs` (NTLMSSP decode, base64 variant, UCS-2/UTF-16LE conversion).
@@ -24,6 +27,20 @@
   ARP/ES-IS/IS-IS/OSPF/IGMP/PIM/LLDP/XID/ESP/AH were already complete in the core (no separate parser files).
 - CLI `--tests` output, multiple `-r` files as one stream; `scripts/parity.sh`.
 - Tests: reader, JSON escaping, session ids, decode, gmtime; fuzz-style garbled/truncated corpus test; multi-file stream test.
+
+## Python host (Phase 4, `src/python`, cargo feature `python`, default on)
+- `arkime`, `arkime_session`, `arkime_packet` with the API 608 surface; scripts load from `parsersDir` and `plugins=`;
+  `disablePython` (default true), `-o key=value` CLI overrides; `pythonMode=single` only.
+- Parity: `oracle/python/run.sh compare` -> 28/28 files / 64 sessions / 4010 values identical to Arkime capture with
+  Python enabled (Arkime's tests/plugins/python*.py on the python.t pcaps, plus 4 own parsers in `oracle/python/plugins`).
+  `oracle/python/python.ini` = compare.ini + pluginsDir + `disableParsers` for the C parsers not yet ported
+  (dns, ftp, imap, irc, nbns, pop3, smtp, ssdp); shrink that list (and rerun `run.sh golden`) as they land.
+- `cargo test --test python_host`: python.t assertions + hazard script (`tests/python/pyhazard.py`).
+- Python heap accounting (`python::python_heap_bytes()`, final `python:` stats line on stdout).
+- Quick single runs on bench-data/mixed.pcap (481 MB, 2-core box shared with other jobs, wall time noisy):
+  Python off: user 7.88 s, RSS 86.9 MB; trivial TCP "GET " classifier (20k calls): user 8.01 s (+1.6%), RSS 95.5 MB
+  (+8.6 MB, Python heap 3.75 MB); worst case parser on every TCP/UDP session (210k calls): user 9.26 s (+17%), RSS 94.8 MB.
+- Next: `per-shard-subinterpreters` / `free-threaded` modes, getters of ported parsers (dns.host, cert.alt).
 
 ## ES output (done)
 - `ark-ingest -c X -n N -r F...` writes to ES like capture: template version check (>= 83), fields load +
