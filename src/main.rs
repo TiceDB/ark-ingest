@@ -37,6 +37,8 @@ fn main() {
     let mut files = Vec::new();
     let mut mode = Mode::Es;
     let mut stats_json: Option<String> = None;
+    let mut tags: Vec<String> = Vec::new();
+    let mut ops: Vec<String> = Vec::new();
     let mut overrides: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -53,6 +55,8 @@ fn main() {
             "-r" | "--pcapfile" => files.push(val()),
             "-o" | "--option" => overrides.push(val()),
             "--stats-json" => stats_json = Some(val()),
+            "-t" | "--tag" | "--tags" => tags.push(val()),
+            "--op" => ops.push(val()),
             // accepted for command-line compatibility with capture
             "--flush" | "--insecure" | "-q" | "--quiet" => {}
             "-h" | "--help" => usage(),
@@ -79,7 +83,9 @@ fn main() {
             text.push('\n');
         }
     }
-    let cfg = Config::from_text(&text, &node).unwrap_or_else(|e| die(e));
+    let mut cfg = Config::from_text(&text, &node).unwrap_or_else(|e| die(e));
+    cfg.extra_tags.extend(tags);
+    cfg.extra_ops.extend(ops);
 
     if mode == Mode::Tests {
         run_tests(cfg, &files);
@@ -155,6 +161,13 @@ fn run_output(cfg: Config, files: &[String], mode: Mode, stats_json: Option<&str
             Ok((a, u)) => eprintln!("INFO - fields: {a} registered, {u} updated, {} already present", existing.len()),
             Err(e) => die(e),
         }
+        // fields created later (WISE replies) go to the fields index too
+        let c2 = Arc::downgrade(c);
+        field::on_new_field(Box::new(move |i| {
+            if let Some(c) = c2.upgrade() {
+                c.register_runtime_field(i)
+            }
+        }));
     }
 
     let table = Arc::new(Mutex::new(FilesTable::default()));
@@ -271,8 +284,15 @@ fn run_output(cfg: Config, files: &[String], mode: Mode, stats_json: Option<&str
         discards.push(("ip_fragments_merged_or_dropped".into(), frag_other - frags_pending));
     }
     let shard = &engine.shard.stats;
-    if d.emitted > shard.packets_in_sessions {
-        discards.push(("no_session".into(), d.emitted - shard.packets_in_sessions));
+    // configured discards of the rules engine (_dontSaveSPI sessions, _dropBy* ops)
+    for (k, n) in [("dont_save_spi", shard.dont_save_spi_packets), ("drop_by_rule", shard.drop_by_rule_packets)] {
+        if n > 0 {
+            discards.push((k.into(), n));
+        }
+    }
+    let ruled = shard.dont_save_spi_packets + shard.drop_by_rule_packets;
+    if d.emitted > shard.packets_in_sessions + ruled {
+        discards.push(("no_session".into(), d.emitted - shard.packets_in_sessions - ruled));
     }
     let sum_disc: u64 = discards.iter().map(|x| x.1).sum();
     let balanced = engine.totals.packets_read == shard.packets_in_sessions + sum_disc;

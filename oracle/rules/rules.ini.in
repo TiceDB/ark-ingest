@@ -1,0 +1,64 @@
+# Arkime config for the rules / field-ops parity goldens (oracle/rules/gen.sh): compare.ini plus rules,
+# BPF options, [custom-fields], [override-ips], [packet-drop-ips].
+[default]
+elasticsearch=http://127.0.0.1:9200
+pcapDir=/tmp
+geoLite2ASN=/home/ubuntu/arkime/tests/GeoLite2-ASN.mmdb
+geoLite2Country=/home/ubuntu/arkime/tests/GeoLite2-City.mmdb
+rirFile=/home/ubuntu/arkime/tests/ipv4-address-space.csv
+ouiFile=/home/ubuntu/arkime/tests/oui.txt
+parsersDir=/home/ubuntu/arkime/capture/parsers
+pluginsDir=/home/ubuntu/arkime/capture/plugins
+smtpIpHeaders=X-Originating-IP:;X-Barracuda-Apparent-Source-IP:
+parseQSValue=true
+parseCookieValue=true
+icmpTimeout=60
+supportSha256=true
+maxStreams=1000
+sessionIdTracking=vlan
+trackESP=true
+parseSMTPHeaderAll=true
+parseHTTPHeaderRequestAll=true
+parseHTTPHeaderResponseAll=true
+dnsOutputAnswers=true
+autoGenerateId=true
+enablePacketLen=true
+ja3Strings=true
+maxReqBody=2000
+enablePacketDedup=false
+ja4Raw=true
+parseDNSRecordAll=true
+saveUnknownPackets=all;corrupt
+rotateIndex=monthly
+packetThreads=1
+magicMode=basic
+prefix=tests
+gapPacketPos=false
+rulesFiles=RULESDIR/upstream-rules.yaml;RULESDIR/extra-rules.yaml
+rules_communityId=FuiRMncy2mhAkCJ4mYumMiRK0uw=
+rules_value_2=2
+dontSaveBPFs=port 12345;udp port 1900:2
+minPacketsSaveBPFs=icmp:2
+
+[custom-fields]
+network.vlan.id=db:network.vlan.id;kind:integer;friendly:VLAN;help:vlan value
+iscool=kind:termfield;count:true;friendly:Is cool;db:iscool;help:Is Cool String;viewerOnly:true
+sample.md5=db:sample.md5;kind:lotermfield;friendly:Sample MD5;count:true;help:MD5 of the sample
+asset.src=kind:lotermfield;count:true;friendly:Asset Src;db:assetName.src;help:Asset Name Src
+asset.dst=kind:lotermfield;count:true;friendly:Asset Dst;db:assetName.dst;help:Asset Name Dst
+rule.int=kind:integer;count:true;friendly:Rule Int;db:rule.int;help:Rule int
+
+[custom-fields-remap]
+asset=ip.src=asset.src;ip.dst=asset.dst
+
+[override-ips]
+10.0.0.1=tag:srcip;asn:AS0000 This is neat;country:RU
+10.0.0.2=tag:dstip;asn:AS0001 Cool Beans!;rir:TEST;country:CA
+10.0.0.3=asn:AS0002 Hmm!@#$%^&*()
+10.180/16=country:US;sample.md5:ABCDEF;rule.int:7
+192.168.177.160=region:REG;city:City
+
+[packet-drop-ips]
+10.10.10.10=drop
+10.10.10.0/24=drop
+10.10.10.20=allow

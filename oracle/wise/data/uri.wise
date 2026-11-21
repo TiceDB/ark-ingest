@@ -1,0 +1,6 @@
+samples.example.com/UpdataConfig.dat;http.request.referer=added1wise;tags=firstmatchwise
+xxxxx.xxxxxxxx.xxxxxxxxxx.xxx/x/xx/xxxxxxxxxxxxxxxxxxx/x/xxxxxx/xxxxxxxxxxxxxxx;http.user-agent=added2wise;tags=secondmatchwise
+
+www.example.com/;tags=wiseuri-root
+ca.example.com/certsrv/certfnsh.asp;tags=wiseuri-ca
+rstdir.example/before-rst;tags=wiseuri-rst
