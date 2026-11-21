@@ -96,3 +96,18 @@ Parity: `oracle/python/run.sh compare` (upstream capture with `disablePython=fal
 | Getter fields of other parsers (`dns.host`, `cert.alt`, ...) | supported | not yet (core getters `ip.*`, `port.*`, `tcpflags.*`, `tcp.synSet`, `packets.*`, `databytes.*`, `communityId`, `dst.ip:port` are) |
 | `arkime_packet.get` `readerPos`, `writerFileNum`, `writerFilePos`, `copied` | reader index / writer state | 0 |
 | `.py` in `parsersDir` | loaded interleaved with `.so` files | loaded after the Rust parsers (sorted), plugins after `[custom-fields]` like Arkime |
+* dns.c: puny names are looked up by the raw name but stored lower-cased, so an upper-case `XN--` name repeats in `dns.puny`;
+  CAA `valueLen` is `rdlength - tagLen - 2` as uint16 (wraps); svcb (HTTPS) compression pointers are relative to the rdata;
+  parameters with unknown keys are counted in the JSON estimate but never printed; `dns_name` consumes a truncated label's
+  length byte and keeps parsing from the next byte.
+* smtp.c: a header line without ':' drops the first byte of the next line; the DATA terminator "." and a STARTTLS command
+  are left in the line buffer (the next command is appended to them); `needStatus` leaves the state in CMD_RETURN for one byte.
+* smtp.c `firstInContent` is only cleared by a base64 line, so magic is taken from the first base64 line of a later part.
+* g_hostname_to_unicode does not validate punycode output: invalid code points produce glib's loose UTF-8 (5/6-byte forms).
+
+## Approximations (no effect on the corpus goldens)
+* `magicMode=both|libmagic`: only the built-in basic sniffer is used (`util/magic.rs`); libmagic is not consulted.
+* smtp RFC 2047 charsets: utf-8, iso-8859-1, us-ascii and CP1252 are exact ports of glibc iconv; any other charset is decoded
+  with encoding_rs (WHATWG tables, e.g. gb2312 as GBK); charsets unknown to encoding_rs fall back to the raw value like an
+  iconv error.
+* smtp float header values (`headers-email` with `type:float`) use a Rust float prefix parse instead of glibc `atof`.
