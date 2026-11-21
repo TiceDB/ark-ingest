@@ -1,0 +1,326 @@
+# ark-ingest Helm chart values.
+#
+# Components (PLAN §4.1):
+#   coordinator  stateless control plane (ledger, stream leases, finalize, jobs); 2 replicas, the
+#                leader (scanner, timers, job runner) is elected with a Postgres advisory lock.
+#   workers      one Deployment per worker class (small/standard/large); pull stream leases from
+#                the coordinator, read pcaps from the shared FS, write sessions to Elasticsearch.
+#   postgres     control DB: external DSN (default) or a CloudNativePG Cluster (postgres.cnpg).
+#   viewer       optional stock Arkime viewer reading pcaps from the same shared FS path.
+#
+# Every key is documented inline. Sizes use Kubernetes quantities.
+
+# -- Override the chart name used in resource names.
+nameOverride: ""
+# -- Override the full resource name prefix (default "<release>-ark-ingest").
+fullnameOverride: ""
+
+# -- Image pull secrets for all pods.
+imagePullSecrets: []
+
+images:
+  # -- Worker / CLI image (docker/ark-ingest.Dockerfile).
+  ingest:
+    registry: ""
+    repository: ark-ingest
+    # -- Defaults to .Chart.AppVersion.
+    tag: ""
+    pullPolicy: IfNotPresent
+  # -- Coordinator image (docker/ark-coordinator.Dockerfile).
+  coordinator:
+    registry: ""
+    repository: ark-coordinator
+    tag: ""
+    pullPolicy: IfNotPresent
+
+serviceAccount:
+  # -- Create a ServiceAccount shared by coordinator and workers. Neither needs the Kubernetes API,
+  # so no Role is bound and the token is not mounted.
+  create: true
+  name: ""
+  annotations: {}
+
+# -- Pod security context applied to all ark-ingest pods (the images run as uid/gid 10001).
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  seccompProfile:
+    type: RuntimeDefault
+
+# -- Container security context applied to all ark-ingest containers.
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: ["ALL"]
+
+elasticsearch:
+  # -- Elasticsearch/OpenSearch URL used by workers (sessions, files, stats) and the coordinator
+  # (delete jobs). Also used by the optional viewer.
+  url: http://elasticsearch:9200
+  # -- Arkime index prefix including the trailing "_" (Arkime `prefix`).
+  prefix: arkime_
+  # -- Optional Secret with ES basic-auth credentials (keys below). Empty = no auth.
+  existingSecret: ""
+  usernameKey: username
+  passwordKey: password
+
+postgres:
+  # -- External Postgres DSN, e.g. postgres://arkingest:pw@pg:5432/arkingest. Stored in a
+  # chart-managed Secret. Ignored when existingSecret is set or cnpg.enabled is true.
+  url: ""
+  # -- Use an existing Secret holding the DSN instead of `url`.
+  existingSecret: ""
+  # -- Key of the DSN in existingSecret.
+  existingSecretKey: pgUrl
+  # -- Postgres schema for the coordinator tables (created if missing).
+  schema: public
+  # -- Coordinator connection pool size per replica.
+  maxConnections: 16
+  # -- CloudNativePG Cluster (requires the CNPG operator; off by default). The DSN is read from the
+  # operator-generated "<fullname>-pg-app" Secret (key "uri").
+  cnpg:
+    enabled: false
+    instances: 2
+    # -- Postgres image (empty = operator default).
+    imageName: ""
+    database: arkingest
+    owner: arkingest
+    storage:
+      size: 10Gi
+      storageClass: ""
+    resources:
+      requests: { cpu: 250m, memory: 512Mi }
+      limits: { memory: 1Gi }
+
+sharedFs:
+  # -- Mount path of the shared (RWX) filesystem inside workers, coordinator and viewer. MUST be
+  # the same in all pods: Arkime files docs store absolute paths (PLAN §4.13).
+  mountPath: /data
+  # -- Use an existing RWX PVC (e.g. NFS/CephFS/EFS). When empty a PVC is created below.
+  existingClaim: ""
+  # -- PVC settings when the chart creates it.
+  storageClassName: ""
+  accessModes: [ReadWriteMany]
+  size: 100Gi
+  # -- Bind the created PVC to a specific pre-created PV (used by deploy/kind).
+  volumeName: ""
+  # -- Keep the PVC on `helm uninstall`.
+  keep: true
+  # -- Layout below mountPath (PLAN §4.13). Used to build configs.
+  incomingDir: /data/incoming
+  pcapDir: /data/arkime/pcap
+  checkpointDir: /data/arkime/checkpoints
+  deadletterDir: /data/arkime/deadletter
+
+coordinator:
+  # -- Replicas. All serve the HTTP API; one holds the leader advisory lock.
+  replicas: 2
+  # -- RUST_LOG-style filter.
+  logLevel: info
+  resources:
+    requests: { cpu: 100m, memory: 64Mi }
+    limits: { memory: 256Mi }
+  service:
+    type: ClusterIP
+    port: 8090
+  # -- Coordinator YAML config merged over the chart defaults below (see
+  # `ark-coordinator print-default-config` for every key; unknown keys are rejected).
+  # database.url / elasticsearch are filled from postgres.* / elasticsearch.*.
+  config:
+    # Defaults the chart sets (override freely):
+    defaultClass: standard
+    classes:
+      - { name: small, weight: 1.0 }
+      - { name: standard, weight: 1.0 }
+      - { name: large, weight: 1.0 }
+    scanner:
+      enabled: true
+      # Path templates on the shared FS ({interface} required). Empty = manifest API only.
+      templates: []
+      scanIntervalSeconds: 30
+      readyQuietSeconds: 60
+    manifest:
+      # Manifest paths must start with one of these (defaults to [sharedFs.mountPath] when empty).
+      allowedPathPrefixes: []
+    nodes:
+      template: "if-{interface}"
+    indexMode: shared
+    leases:
+      ttlSeconds: 60
+  # -- Extra environment variables.
+  extraEnv: []
+  podAnnotations: {}
+  podLabels: {}
+  nodeSelector: {}
+  tolerations: []
+  # -- Defaults to soft pod anti-affinity across nodes.
+  affinity: {}
+  terminationGracePeriodSeconds: 30
+  pdb:
+    enabled: true
+    minAvailable: 1
+
+# ark-ingest worker config.ini (Arkime ini semantics, `[default]` overridden by `[<node>]`).
+ingestConfig:
+  # -- Keys written to [default]. elasticsearch/prefix/pcapDir/deadLetterDir are added by the chart.
+  default:
+    rotateIndex: daily
+    packetThreads: 1
+    esMaxInflightBulks: 2
+    esRetryForever: true
+    freeSpaceG: 0
+  # -- Raw ini text appended verbatim (e.g. [custom-fields], [wise-types], [override-ips]).
+  extra: ""
+
+worker:
+  # -- The lease-driven worker mode (`ark-ingest worker`) is not implemented yet. While true, worker
+  # pods run an idle placeholder (they start, log their settings and sleep) so the rest of the
+  # deployment can be exercised. Set to false once the worker loop exists.
+  placeholder: true
+  # -- Command when placeholder=false. Settings are also passed as environment variables
+  # (ARK_COORDINATOR_URL, ARK_WORKER_CLASS, ARK_WORKER_ID, ARK_MEMORY_BUDGET, ARK_SPILL_DIR,
+  # ARK_STREAMS_PER_WORKER, ARK_CONFIG).
+  command:
+    - sh
+    - -c
+    - >-
+      exec ark-ingest worker -c "$ARK_CONFIG" --coordinator "$ARK_COORDINATOR_URL"
+      --class "$ARK_WORKER_CLASS" --worker-id "$ARK_WORKER_ID"
+      --memory-budget "$ARK_MEMORY_BUDGET" --spill-dir "$ARK_SPILL_DIR"
+      --streams "$ARK_STREAMS_PER_WORKER"
+  # -- memoryBudget = this percentage of the class memory limit (PLAN §4.6.1 default 80 %).
+  memoryBudgetPercent: 80
+  # -- Time allowed after SIGTERM to stop admitting input, write the checkpoint (open sessions to
+  # the shared FS) and release the lease (PLAN §4.6.4, §4.10). Size for the largest class:
+  # checkpoint size ≈ open-session state ≤ memoryBudget, written at shared-FS speed.
+  terminationGracePeriodSeconds: 300
+  # -- Spill (T1) volume per pod: emptyDir (default, optionally memory-limited by sizeLimit) or
+  # hostPath (local NVMe). Disk full is treated as memory pressure, never data loss.
+  spill:
+    type: emptyDir
+    mountPath: /spill
+    # Used when type=hostPath; a per-pod subdirectory is NOT created automatically, so prefer
+    # one worker per node or a local-PV provisioner for production.
+    hostPath: /mnt/ark-spill
+  extraEnv: []
+  podAnnotations: {}
+  podLabels: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  # -- Worker classes (PLAN §4.10). Names must match coordinator.config.classes. Per class:
+  #   enabled, replicas (when KEDA is off or as the initial count), streamsPerWorker,
+  #   resources (the memory limit drives memoryBudget), spillSizeLimit, keda overrides, pdb.
+  classes:
+    small:
+      enabled: true
+      replicas: 1
+      streamsPerWorker: 8
+      resources:
+        requests: { cpu: "1", memory: 2Gi }
+        limits: { cpu: "2", memory: 2Gi }
+      spillSizeLimit: 20Gi
+      keda:
+        minReplicaCount: 0
+        maxReplicaCount: 50
+        # Desired replicas = max(ceil(backlog streams / streamsPerWorker),
+        #                        ceil(backlog bytes / targetBytesPerReplica)).
+        targetBytesPerReplica: 20Gi
+      pdb: { enabled: true, maxUnavailable: 1 }
+    standard:
+      enabled: true
+      replicas: 1
+      streamsPerWorker: 1
+      resources:
+        requests: { cpu: "4", memory: 8Gi }
+        limits: { cpu: "8", memory: 8Gi }
+      spillSizeLimit: 100Gi
+      keda:
+        minReplicaCount: 0
+        maxReplicaCount: 20
+        targetBytesPerReplica: 100Gi
+      pdb: { enabled: true, maxUnavailable: 1 }
+    large:
+      enabled: true
+      replicas: 0
+      streamsPerWorker: 1
+      resources:
+        requests: { cpu: "8", memory: 32Gi }
+        limits: { cpu: "16", memory: 32Gi }
+      spillSizeLimit: 400Gi
+      keda:
+        minReplicaCount: 0
+        maxReplicaCount: 5
+        targetBytesPerReplica: 400Gi
+      pdb: { enabled: true, maxUnavailable: 1 }
+
+keda:
+  # -- Create a KEDA ScaledObject per enabled worker class (requires the KEDA operator). The scaler
+  # queries the coordinator's Postgres directly (connection from the worker's ARK_PG_URL env).
+  enabled: false
+  pollingInterval: 30
+  # -- Seconds without backlog before scaling to minReplicaCount (0 allowed: checkpoints keep state).
+  cooldownPeriod: 600
+  # -- Backlog query per class. Template variables: .schema .class .streamsPerWorker
+  # .targetBytes (bytes). Must return one number = desired replicas (targetQueryValue is 1).
+  query: >-
+    SELECT GREATEST(
+      CEIL(COUNT(DISTINCT f.interface_id)::float8 / {{ .streamsPerWorker }}),
+      CEIL(COALESCE(SUM(f.size), 0)::float8 / {{ .targetBytes }}))
+    FROM {{ .schema }}.files_ledger f JOIN {{ .schema }}.interfaces i ON i.id = f.interface_id
+    WHERE f.status IN ('queued', 'processing') AND i.class = '{{ .class }}'
+  # -- Scale from zero when the query returns more than this.
+  activationTargetQueryValue: 0
+  # -- Extra `advanced` block for the ScaledObject (HPA behavior etc.).
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:
+        scaleDown:
+          stabilizationWindowSeconds: 600
+          policies:
+            - { type: Pods, value: 1, periodSeconds: 120 }
+
+serviceMonitor:
+  # -- Create a prometheus-operator ServiceMonitor for the coordinator /metrics endpoint.
+  enabled: false
+  interval: 30s
+  scrapeTimeout: 10s
+  labels: {}
+
+viewer:
+  # -- Deploy a stock Arkime viewer configured for shared-FS pcaps (PLAN §7.9; no code changes).
+  enabled: false
+  replicas: 1
+  image:
+    registry: ghcr.io
+    repository: arkime/arkime/arkime
+    tag: v5-latest
+    pullPolicy: IfNotPresent
+  # -- Secret with keys passwordSecret and serverSecret. When empty a Secret is generated with
+  # random values (stable across upgrades via lookup).
+  existingSecret: ""
+  # -- Create the admin/admin user on first start (docker.sh --add-admin). Change the password!
+  addAdmin: false
+  # -- Values for [default] of the viewer config.ini.
+  config:
+    # Every node is "local" because all pcaps are on the shared FS (viewer/viewerUtils.js).
+    isLocalViewRegExp: ".*"
+    # Retention is owned by the coordinator; the viewer must never delete pcaps.
+    freeSpaceG: 0
+    # Grouped index mode only (coordinator indexMode=grouped), e.g. "arkime_g*_sessions3-*".
+    queryExtraIndices: ""
+    viewPort: 8005
+  # -- Raw ini appended to the viewer config (e.g. [custom-views], [keks]).
+  extraConfig: ""
+  resources:
+    requests: { cpu: 100m, memory: 256Mi }
+    limits: { memory: 1Gi }
+  service:
+    type: ClusterIP
+    port: 8005
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}

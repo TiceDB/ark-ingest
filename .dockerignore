@@ -1,0 +1,12 @@
+# Keep the build context small: only sources are needed (see docker/*.Dockerfile).
+.git
+**/target
+out
+oracle
+bench
+e2e
+docs
+deploy
+tests
+*.md
+!crates/**/*.md

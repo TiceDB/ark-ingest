@@ -1,0 +1,119 @@
+{{- $fullname := include "ark.fullname" . -}}
+{{- $cfgVars := "ARK_PG_URL" -}}
+{{- if .Values.elasticsearch.existingSecret }}{{ $cfgVars = "ARK_PG_URL ES_USERNAME ES_PASSWORD" }}{{ end -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $fullname }}-coordinator
+  labels:
+    {{- include "ark.labels" (dict "ctx" . "component" "coordinator") | nindent 4 }}
+spec:
+  replicas: {{ .Values.coordinator.replicas }}
+  selector:
+    matchLabels:
+      {{- include "ark.selectorLabels" (dict "ctx" . "component" "coordinator") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "ark.selectorLabels" (dict "ctx" . "component" "coordinator") | nindent 8 }}
+        {{- with .Values.coordinator.podLabels }}{{ toYaml . | nindent 8 }}{{ end }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap-coordinator.yaml") . | sha256sum }}
+        {{- with .Values.coordinator.podAnnotations }}{{ toYaml . | nindent 8 }}{{ end }}
+    spec:
+      serviceAccountName: {{ include "ark.serviceAccountName" . }}
+      automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets: {{ toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext: {{ toYaml .Values.podSecurityContext | nindent 8 }}
+      terminationGracePeriodSeconds: {{ .Values.coordinator.terminationGracePeriodSeconds }}
+      containers:
+        - name: coordinator
+          image: {{ include "ark.image" (dict "ctx" . "image" .Values.images.coordinator) }}
+          imagePullPolicy: {{ .Values.images.coordinator.pullPolicy }}
+          args: ["sh", "-c", 'exec ark-coordinator --config "$ARK_CONFIG" serve']
+          env:
+            {{- include "ark.pgEnv" . | nindent 12 }}
+            {{- include "ark.esEnv" . | nindent 12 }}
+            - name: ARK_CONFIG_TEMPLATE
+              value: /etc/ark-coordinator/coordinator.yaml
+            - name: ARK_CONFIG_VARS
+              value: {{ $cfgVars | quote }}
+            - name: ARK_CONFIG
+              value: /tmp/ark-config/coordinator.yaml
+            - name: RUST_LOG
+              value: {{ .Values.coordinator.logLevel | quote }}
+            {{- with .Values.coordinator.extraEnv }}{{ toYaml . | nindent 12 }}{{ end }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.coordinator.service.port }}
+          readinessProbe:
+            httpGet: { path: /v1/status, port: http }
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          resources: {{ toYaml .Values.coordinator.resources | nindent 12 }}
+          securityContext: {{ toYaml .Values.securityContext | nindent 12 }}
+          volumeMounts:
+            - { name: config, mountPath: /etc/ark-coordinator, readOnly: true }
+            - { name: tmp, mountPath: /tmp }
+            - { name: shared, mountPath: {{ .Values.sharedFs.mountPath }} }
+      volumes:
+        - name: config
+          configMap:
+            name: {{ $fullname }}-coordinator
+        - name: tmp
+          emptyDir: { medium: Memory, sizeLimit: 16Mi }
+        {{- include "ark.sharedVolume" . | nindent 8 }}
+      {{- with .Values.coordinator.nodeSelector }}
+      nodeSelector: {{ toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.coordinator.tolerations }}
+      tolerations: {{ toYaml . | nindent 8 }}
+      {{- end }}
+      affinity:
+        {{- if .Values.coordinator.affinity }}
+        {{- toYaml .Values.coordinator.affinity | nindent 8 }}
+        {{- else }}
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    {{- include "ark.selectorLabels" (dict "ctx" . "component" "coordinator") | nindent 20 }}
+        {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}-coordinator
+  labels:
+    {{- include "ark.labels" (dict "ctx" . "component" "coordinator") | nindent 4 }}
+spec:
+  type: {{ .Values.coordinator.service.type }}
+  selector:
+    {{- include "ark.selectorLabels" (dict "ctx" . "component" "coordinator") | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ .Values.coordinator.service.port }}
+      targetPort: http
+{{- if .Values.coordinator.pdb.enabled }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $fullname }}-coordinator
+  labels:
+    {{- include "ark.labels" (dict "ctx" . "component" "coordinator") | nindent 4 }}
+spec:
+  minAvailable: {{ .Values.coordinator.pdb.minAvailable }}
+  selector:
+    matchLabels:
+      {{- include "ark.selectorLabels" (dict "ctx" . "component" "coordinator") | nindent 6 }}
+{{- end }}
