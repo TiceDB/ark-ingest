@@ -1,0 +1,64 @@
+{{- /* WISE re-enrich backfill (PLAN §4.7/§8.2): retries the lookups of documents saved with tag
+wise-failed (coordinator wise_retry table) and updates them in ES. Rows stay pending while WISE is
+down; each run finishes when nothing is left to do. */ -}}
+{{- if .Values.reenrich.enabled }}
+{{- $fullname := include "ark.fullname" . -}}
+{{- $cfgVars := "ARK_PG_URL" -}}
+{{- if .Values.elasticsearch.existingSecret }}{{ $cfgVars = "ARK_PG_URL ES_USERNAME ES_PASSWORD" }}{{ end -}}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ $fullname }}-reenrich
+  labels:
+    {{- include "ark.labels" (dict "ctx" . "component" "reenrich") | nindent 4 }}
+spec:
+  schedule: {{ .Values.reenrich.schedule | quote }}
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      template:
+        metadata:
+          labels:
+            {{- include "ark.selectorLabels" (dict "ctx" . "component" "reenrich") | nindent 12 }}
+        spec:
+          restartPolicy: Never
+          serviceAccountName: {{ include "ark.serviceAccountName" . }}
+          automountServiceAccountToken: false
+          {{- with .Values.imagePullSecrets }}
+          imagePullSecrets: {{ toYaml . | nindent 12 }}
+          {{- end }}
+          securityContext: {{ toYaml .Values.podSecurityContext | nindent 12 }}
+          containers:
+            - name: reenrich
+              image: {{ include "ark.image" (dict "ctx" . "image" .Values.images.ingest) }}
+              imagePullPolicy: {{ .Values.images.ingest.pullPolicy }}
+              args:
+                - sh
+                - -c
+                - >-
+                  exec ark-ingest reenrich -c "$ARK_CONFIG" --coordinator "$ARK_COORDINATOR_URL"
+                  --max-attempts {{ .Values.reenrich.maxAttempts }} --batch {{ .Values.reenrich.batch }}
+                  {{- if .Values.reenrich.sweep }} --sweep{{ end }}
+              env:
+                {{- include "ark.pgEnv" . | nindent 16 }}
+                {{- include "ark.esEnv" . | nindent 16 }}
+                - { name: ARK_CONFIG_TEMPLATE, value: /etc/ark-ingest/config.ini }
+                - { name: ARK_CONFIG_VARS, value: {{ $cfgVars | quote }} }
+                - { name: ARK_CONFIG, value: /tmp/ark-config/config.ini }
+                - { name: ARK_COORDINATOR_URL, value: {{ include "ark.coordinatorUrl" . | quote }} }
+                - { name: NO_COLOR, value: "1" }
+              resources: {{ toYaml .Values.reenrich.resources | nindent 16 }}
+              securityContext: {{ toYaml .Values.securityContext | nindent 16 }}
+              volumeMounts:
+                - { name: config, mountPath: /etc/ark-ingest, readOnly: true }
+                - { name: tmp, mountPath: /tmp }
+          volumes:
+            - name: config
+              configMap:
+                name: {{ $fullname }}-ingest
+            - name: tmp
+              emptyDir: { medium: Memory, sizeLimit: 16Mi }
+{{- end }}

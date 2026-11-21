@@ -133,6 +133,30 @@ Mount the shared FS read-only at the same `mountPath`. `passwordSecret`/`serverS
 `viewer.existingSecret` or a generated Secret. Custom Python fields need `[custom-views]` entries
 (`viewer.extraConfig`); encrypted rewrites need `[keks]`.
 
+### Thousands of nodes (node = interface)
+
+Measured with `tests/viewer_ux/nodes_ux.py --nodes 3000` (stock viewer image against a scratch ES 8.15,
+768 MB heap, 2-core box): 3000 `stats` docs, 1.08 M `dstats` (per node 120 slots of the 60 s
+interval = one day of ~5-minute hourly batches, 240 of the 600 s interval = 10 days), 72 k `files`,
+30 k sessions.
+
+| Page / API | Result at 3000 nodes |
+|---|---|
+| Capture Stats `/api/stats` (200 rows/page) | 245 ms, all 3000 rows returned to the server and paged there (3.7 MB unpaged); `hide=old` 46 ms → only the 68 nodes updated in the last 5 min |
+| Capture Graphs (200 nodes/page → 200 `/api/dstats` calls, 6 in parallel) | 5.7 s per page; one node 50 ms. Cost grows with the page size, not with the fleet |
+| `/api/dstats` **Total / Average** | **fails** in the stock viewer at any node count: it asks for `size=100000` and `dstats` keeps ES's default `max_result_window` 10000 (viewer log `search_phase_execution_exception`, empty graph). With the window raised to 100000 it answers in 6.6 s but sums only 100 000 of the 348 k docs of the day (29 % of the true total) — wrong numbers |
+| ES Nodes `/api/esstats` | 24 ms (independent of capture nodes) |
+| Parliament `/api/parliament` | lists only 1000 nodes (`size: 1000`) |
+| Capture Stats "retention" column | 0 for every node: the viewer aggregates `files` with `locked: 0` only, and only for 1000 nodes; ark-ingest's in-place files are locked (`noLockPcap=false`) |
+| Sessions `/api/sessions` (24 h, 50 rows / one node / `node == if-ux00*`) | 50 / 47 / 63 ms — node count does not matter; spiview `node` 48 ms |
+
+Recommendations: open Capture Stats/Graphs with `hide=old` (the "hide out of date nodes" choice is
+kept in the URL/user settings) and keep the graph page length at 50–200; do not use the Total/Average
+graphs with hundreds of nodes (use the Grafana dashboard, `arkworker_*` metrics, for fleet totals);
+`dstatsIntervals=600` alone halves the `dstats` docs (one per hourly batch), `dstatsIntervals=` (empty)
+disables them, `stats` docs are always written; Parliament is not usable beyond 1000 nodes.
+No viewer code change is needed for sessions, SPI view, pcap or ES pages.
+
 ## 5. Sizing for < 10 TB/day (PLAN §4.10)
 
 10 TB/day is ~116 MB/s average; plan for 3–5× peaks (hourly batches arrive together).
@@ -217,7 +241,42 @@ updates, so tags on grouped sessions become searchable after the index `refresh_
 db.pl default); each group adds one index per rotation period (watch the shard count:
 groups × days); `db.pl expire`/ILM do not cover the grouped names (use the retention command).
 
-## 8. Monitoring
+## 8. WISE re-enrich backfill (PLAN §4.7, §8.2)
+
+A lookup that still fails after `wiseMaxHold` (default 600 s) never drops the session: the document is
+saved with tag `wise-failed`. The worker records each such document (index, `_id`, its lookups
+`[{t: type, v: value, m: match field}]`) in the coordinator's `wise_retry` table — inside the
+`complete` transaction, or with `POST /v1/wise_retry` before a progress checkpoint becomes the resume
+point. `ark-ingest reenrich` (helm: `reenrich.enabled`, a CronJob, default every 30 min) then:
+
+1. creates/continues a `reenrich` job (`POST /v1/reenrich`), claims batches of pending rows (claims
+   expire, so several runners can share a job and a crashed runner's rows come back);
+2. `_mget`s the documents (missing → retry later; no `wise-failed` tag any more → `skipped`), sends one
+   WISE request for all distinct lookups of the batch (WISE down → rows stay pending, `attempts`+1,
+   exit code 3; `failed` after `--max-attempts`);
+3. runs the reply's field ops on an empty session exactly like the live path (incl.
+   `[custom-fields-remap]` match positions), serialises it with the normal document writer, merges
+   it into the stored `_source` (arrays as sets, `*Cnt` recomputed, GEO/ASN/RIR arrays of IP fields
+   kept parallel), removes `wise-failed` and re-indexes with `if_seq_no`/`if_primary_term`;
+4. registers fields WISE defines in its replies in `<prefix>fields`.
+
+```bash
+ark-ingest reenrich -c config.ini --coordinator http://coord:8090 [--interface ID] [--max-attempts 10]
+    [--batch 200] [--sweep]            # --sweep: also record wise-failed docs found in ES (crash windows)
+ark-ingest reenrich -c config.ini --print-lookups doc.json   # what would be looked up for a document
+curl coord:8090/v1/wise_retry?state=failed    # counts by state + rows; also in /v1/status and
+                                              # arkcoord_wise_retry{state} (metrics)
+```
+
+Lookups are recomputed from the saved document, so two live-path inputs cannot be reproduced: the
+`;contentType` suffix of md5 lookups of hash fields with a per-value annotation, and `[wise-types]` on
+parser getters whose values are not in the document. Rules that match WISE-added fields are not
+re-run. Test: `wtest.py --only wise` (14 corpus pcaps, WISE down during ingest: 271/310 docs tagged
+— the rest have no lookups —, a run while WISE is still down leaves all rows pending, `--sweep`
+re-records rows deleted from the table, then with WISE up 310/310 documents are identical to a run
+with WISE up from the start (arrays compared as sets), no tag left, same `fields` docs; 3 s for 271 docs).
+
+## 9. Monitoring
 
 Import `deploy/grafana/ark-ingest.json` (regenerate with `python3 deploy/grafana/gen_dashboard.py`).
 Coordinator panels: backlog bytes/files/streams and oldest age by class, files and bytes by ledger
@@ -226,11 +285,12 @@ released, fenced), jobs, leader count. Worker panels: Kubernetes memory vs limit
 the worker's `arkworker_*` metrics (memory by subsystem vs budget, pressure, throughput, docs by result,
 spill, checkpoint latency, ES pending/retries, lease states and events, files by status).
 
-## 8. Worker tests
+## 10. Worker tests
 
 `tests/worker/wtest.py` (local Postgres + ES, real coordinator and worker processes; each test uses its
 own schema `wk_<name>` and ES prefix, deleted by exact name afterwards):
 `split` (2–10 hourly files == unsplit), `chaos` (kill -9 at ≥ 20 points), `dups`, `overlap`, `finalize`
-(max-wait and `final:true`), `multi` (3 workers, 20 interfaces, kills), `late`, `drafts`, `sigterm`, `grouped` (lease group -> `indexGroup`).
+(max-wait and `final:true`), `multi` (3 workers, 20 interfaces, kills), `late`, `drafts`, `sigterm`, `grouped` (lease group -> `indexGroup`),
+`wise` (re-enrich backfill, §8; stock WISE server via node). ES: `ES_URL` (use a throw-away ES).
 `tests/worker/kindtest.py`: the same 20×3 workload through the kind deployment with a worker pod killed,
 compared with a local single-worker run, plus viewer API checks (see the script header for the setup).
