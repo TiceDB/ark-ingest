@@ -1,0 +1,45 @@
+# Minimal Postgres for the coordinator (test only: emptyDir storage, static password).
+apiVersion: v1
+kind: Secret
+metadata:
+  name: ark-pg
+type: Opaque
+stringData:
+  pgUrl: postgres://arkingest:arkingest@ark-pg:5432/arkingest
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ark-pg
+  labels: { app: ark-pg }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: ark-pg } }
+  template:
+    metadata: { labels: { app: ark-pg } }
+    spec:
+      containers:
+        - name: postgres
+          image: postgres:16-alpine
+          env:
+            - { name: POSTGRES_USER, value: arkingest }
+            - { name: POSTGRES_PASSWORD, value: arkingest }
+            - { name: POSTGRES_DB, value: arkingest }
+          args: ["-c", "shared_buffers=32MB", "-c", "max_connections=100"]
+          ports: [{ containerPort: 5432 }]
+          readinessProbe:
+            exec: { command: ["pg_isready", "-U", "arkingest"] }
+            periodSeconds: 5
+          resources:
+            requests: { cpu: 50m, memory: 64Mi }
+            limits: { memory: 256Mi }
+          volumeMounts: [{ name: data, mountPath: /var/lib/postgresql/data }]
+      volumes: [{ name: data, emptyDir: {} }]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ark-pg
+spec:
+  selector: { app: ark-pg }
+  ports: [{ port: 5432 }]

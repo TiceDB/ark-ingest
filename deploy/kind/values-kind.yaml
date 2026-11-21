@@ -1,0 +1,40 @@
+# Helm values for the kind test cluster (tiny resources; see up.sh). elasticsearch.url is set by up.sh.
+images:
+  ingest: { repository: ark-ingest, tag: dev, pullPolicy: Never }
+  coordinator: { repository: ark-coordinator, tag: dev, pullPolicy: Never }
+postgres:
+  existingSecret: ark-pg
+  existingSecretKey: pgUrl
+sharedFs:
+  storageClassName: ark-shared
+  volumeName: ark-shared-pv
+  size: 50Gi
+  keep: false
+coordinator:
+  replicas: 2
+  resources:
+    requests: { cpu: 20m, memory: 32Mi }
+    limits: { memory: 128Mi }
+  config:
+    scanner:
+      enabled: true
+      templates: ["/data/incoming/{interface}/**/*.{pcap,pcapng,pcap.gz,pcap.zst}"]
+      scanIntervalSeconds: 15
+      readyQuietSeconds: 5
+worker:
+  terminationGracePeriodSeconds: 60
+  classes:
+    small:
+      replicas: 1
+      resources:
+        requests: { cpu: 20m, memory: 64Mi }
+        limits: { cpu: 500m, memory: 256Mi }
+      spillSizeLimit: 1Gi
+    standard:
+      replicas: 1
+      resources:
+        requests: { cpu: 20m, memory: 64Mi }
+        limits: { cpu: "1", memory: 512Mi }
+      spillSizeLimit: 2Gi
+    large:
+      enabled: false
