@@ -503,9 +503,11 @@ impl Wise {
                     match target {
                         Target::Internal(i) => {
                             if i.itype() == IType::Str
-                                && let Some(v) = i.str(s)
+                                && let Some(vs) = i.strs(s)
                             {
-                                self.lookup(st, &mut run, shard, s, &v, t, mpos);
+                                for v in vs {
+                                    self.lookup(st, &mut run, shard, s, &v, t, mpos);
+                                }
                             }
                         }
                         Target::Field(id) => {

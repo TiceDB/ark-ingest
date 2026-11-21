@@ -41,6 +41,23 @@ pub enum Internal {
     DatabytesDst,
     CommunityId,
     DstIpPort,
+    /// Registered by a parser (`arkime_field_by_exp_add_internal`, e.g. certs' `cert.alt`): string values.
+    Ext(u16),
+}
+
+/// Getter of a parser-registered internal string field.
+pub type ExtGetter = fn(&Session) -> Option<Vec<Vec<u8>>>;
+static EXT: std::sync::RwLock<Vec<(String, ExtGetter)>> = std::sync::RwLock::new(Vec::new());
+
+/// `arkime_field_by_exp_add_internal(exp, STR_ARRAY, getCb)` for parsers. Parsers then report values with
+/// `rules::internal_set(s, id, value)` (`ARKIME_RULES_RUN_FIELD_SET`).
+pub fn add_internal(exp: &str, get: ExtGetter) -> Internal {
+    let mut g = EXT.write().unwrap();
+    if let Some(i) = g.iter().position(|x| x.0 == exp) {
+        return Internal::Ext(i as u16);
+    }
+    g.push((exp.to_string(), get));
+    Internal::Ext((g.len() - 1) as u16)
 }
 
 /// What an expression refers to.
@@ -65,7 +82,7 @@ impl Internal {
     pub fn itype(self) -> IType {
         match self {
             Internal::SrcIp | Internal::DstIp => IType::Ip,
-            Internal::CommunityId | Internal::DstIpPort => IType::Str,
+            Internal::CommunityId | Internal::DstIpPort | Internal::Ext(_) => IType::Str,
             _ => IType::Int,
         }
     }
@@ -84,6 +101,7 @@ impl Internal {
             Internal::DatabytesDst => "databytes.dst".into(),
             Internal::CommunityId => "communityId".into(),
             Internal::DstIpPort => "ip.dst:port".into(),
+            Internal::Ext(i) => EXT.read().unwrap().get(i as usize).map(|x| x.0.clone()).unwrap_or_default(),
         }
     }
 
@@ -108,6 +126,17 @@ impl Internal {
     }
 
     /// String value; None = NULL (communityId of SESSION_OTHER).
+    /// All string values (STR or STR_ARRAY getCb); None = NULL.
+    pub fn strs(self, s: &Session) -> Option<Vec<Vec<u8>>> {
+        match self {
+            Internal::Ext(i) => {
+                let f = EXT.read().unwrap().get(i as usize).map(|x| x.1)?;
+                f(s)
+            }
+            _ => self.str(s).map(|v| vec![v]),
+        }
+    }
+
     pub fn str(self, s: &Session) -> Option<Vec<u8>> {
         match self {
             Internal::CommunityId => match s.ses {
@@ -167,6 +196,9 @@ pub fn resolve(exp: &str) -> Option<Target> {
         "databytes.dst" => Some(Internal::DatabytesDst),
         "communityId" => Some(Internal::CommunityId),
         "ip.dst:port" | "dst.ip:port" => Some(Internal::DstIpPort),
+        _ if EXT.read().unwrap().iter().any(|x| x.0 == exp) => {
+            EXT.read().unwrap().iter().position(|x| x.0 == exp).map(|i| Internal::Ext(i as u16))
+        }
         _ => exp.strip_prefix("tcpflags.").and_then(|f| TCPFLAG_NAMES.iter().find(|x| x.0 == f)).map(|x| Internal::TcpFlag(x.1)),
     };
     if let Some(it) = it {

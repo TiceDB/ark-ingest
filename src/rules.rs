@@ -671,9 +671,9 @@ fn check_fields(s: &Session, rule: &Rule, skip: Option<Target>) -> bool {
         let Some(n) = rule.not.get(&t) else { continue };
         let good = match t {
             Target::Internal(i) => match i.itype() {
-                IType::Str => match i.str(s) {
+                IType::Str => match i.strs(s) {
                     None => true,
-                    Some(v) => not_contains_any(n, std::iter::once(NVal::S(&v))),
+                    Some(v) => not_contains_any(n, v.iter().map(|x| NVal::S(x))),
                 },
                 IType::Int => not_contains_any(n, std::iter::once(NVal::I(i.int(s) as u32))),
                 IType::Ip => true,
@@ -728,9 +728,9 @@ fn check_fields(s: &Session, rule: &Rule, skip: Option<Target>) -> bool {
             Target::Internal(i) => match i.itype() {
                 IType::Ip => ip_match(m, &i.ip(s)),
                 IType::Int => int_match(m, i.int(s) as u32),
-                IType::Str => match i.str(s) {
+                IType::Str => match i.strs(s) {
                     None => false,
-                    Some(v) => str_match(m, &v),
+                    Some(v) => v.iter().any(|x| str_match(m, x)),
                 },
             },
             Target::Field(id) => match s.field(id).map(|f| &f.val) {
@@ -840,6 +840,13 @@ pub fn run_field_set(s: &mut Session, t: Target, v: SetVal) {
 /// Hook from the session field-add functions.
 pub fn field_set(s: &mut Session, pos: usize, v: SetVal) {
     run_field_set(s, Target::Field(FieldId(pos as i32)), v);
+}
+
+/// `ARKIME_RULES_RUN_FIELD_SET(session, internalField, value)` for parser-registered internal fields.
+pub fn internal_set(s: &mut Session, i: Internal, v: &[u8]) {
+    if rules().is_some_and(|r| r.internal_enabled.contains(&i)) {
+        run_field_set(s, Target::Internal(i), SetVal::Str(v));
+    }
 }
 
 /// `arkime_rules_session_create`: fieldSet rules on ip.src/port.src/ip.dst/port.dst.

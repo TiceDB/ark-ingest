@@ -64,6 +64,10 @@ pub trait FieldObject: Send {
     fn save(&self, out: &mut Vec<u8>);
     /// Like `save` but with the session's (save-time) first packet second, for objects whose JSON
     /// depends on the session (cert `remainingDays`). Defaults to `save`.
+    /// Downcast hook for parser-registered internal getters (certs' `cert.alt`).
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        None
+    }
     fn save_session(&self, out: &mut Vec<u8>, _first_packet_sec: i64) {
         self.save(out)
     }
