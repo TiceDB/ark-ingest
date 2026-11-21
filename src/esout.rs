@@ -103,7 +103,8 @@ pub struct FilesTable {
     pub files: Vec<InputFile>,
     /// Set when the files doc creation failed fatally.
     pub error: Option<String>,
-    next_local: u32,
+    /// Dry-run file numbers (shared by the in-place and rewrite writers).
+    pub next_local: u32,
 }
 
 pub type SharedFiles = Arc<Mutex<FilesTable>>;
@@ -407,6 +408,37 @@ impl EsClient {
             return Err(format!("couldn't update files doc {}-{}: HTTP {} {}", self.opt.node, f.num, r.status, r.body));
         }
         Ok(())
+    }
+
+    /// Create a files doc built by the caller (rewrite mode, `crates/arkime-pcap` files_doc) with
+    /// `refresh=true`, so it is searchable before any session referencing it is sent.
+    pub fn create_files_doc(&self, num: u32, body: &Value) -> Result<(), String> {
+        let key = format!("/{}files/_doc/{}-{num}?refresh=true", self.p(), path_enc(&self.opt.node));
+        let b = serde_json::to_vec(body).map_err(|e| e.to_string())?;
+        let r = self.sink.request_raw("POST", &key, &b).map_err(|e| format!("create files doc {num}: {e}"))?;
+        if !status_ok(&r) {
+            return Err(format!("couldn't create files doc {}-{num}: HTTP {} {}", self.opt.node, r.status, r.body));
+        }
+        Ok(())
+    }
+
+    /// `_update` of a files doc (close-time update), retried a few times: it is the marker that the
+    /// file is complete.
+    pub fn update_files_doc(&self, num: u32, body: &Value) -> Result<(), String> {
+        let key = format!("/{}files/_update/{}-{num}", self.p(), path_enc(&self.opt.node));
+        let b = serde_json::to_vec(body).map_err(|e| e.to_string())?;
+        let mut last = String::new();
+        for attempt in 0..5 {
+            if attempt > 0 {
+                std::thread::sleep(Duration::from_millis(500 << attempt));
+            }
+            match self.sink.request_raw("POST", &key, &b) {
+                Ok(r) if status_ok(&r) => return Ok(()),
+                Ok(r) => last = format!("HTTP {} {}", r.status, r.body),
+                Err(e) => last = e.to_string(),
+            }
+        }
+        Err(format!("couldn't update files doc {}-{num}: {last}", self.opt.node))
     }
 
     /// `/<prefix>*/_refresh` at exit (db.c arkime_db_exit).

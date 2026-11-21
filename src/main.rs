@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex};
 use ark_ingest::config::Config;
 use ark_ingest::db::{DocCtx, IdMode};
 use ark_ingest::engine::{Engine, TestsSink};
-use ark_ingest::esout::{self, DryrunSink, EsClient, EsDocSink, EsOptions, FilesTable, InplaceWriter, InputFile, LiveCounters, StatsThread};
+use ark_ingest::esout::{self, DryrunSink, EsClient, EsDocSink, EsOptions, FilesTable, InputFile, LiveCounters, StatsThread};
+use ark_ingest::writer::{self, Storage};
 use ark_ingest::field;
 use ark_ingest::mem;
 
@@ -223,6 +224,8 @@ fn run_output(cfg: Config, files: &[String], mode: Mode, stats_json: Option<&str
         None
     };
 
+    let table = Arc::new(Mutex::new(FilesTable::default()));
+    let storage = Storage::new(&cfg, table.clone(), es.clone()).unwrap_or_else(|e| die(e));
     let mut engine = Engine::new(cfg).unwrap_or_else(|e| die(e));
     install_flow_tap(&mut engine);
     if let Some(c) = &es {
@@ -240,10 +243,10 @@ fn run_output(cfg: Config, files: &[String], mode: Mode, stats_json: Option<&str
         }));
     }
 
-    let table = Arc::new(Mutex::new(FilesTable::default()));
+    engine.keep_oversize = storage.keeps_oversize();
     {
-        let (table, es) = (table.clone(), es.clone());
-        let wf: ark_ingest::engine::WriterFactory = Arc::new(move || Box::new(InplaceWriter::new(table.clone(), es.clone())));
+        let st = storage.clone();
+        let wf: ark_ingest::engine::WriterFactory = Arc::new(move || Box::new(st.clone()));
         engine.set_output(Some(wf), DocCtx::new(id_mode, &node, true));
     }
 
@@ -283,12 +286,23 @@ fn run_output(cfg: Config, files: &[String], mode: Mode, stats_json: Option<&str
             t.files[idx].name = abs.clone();
             t.files[idx].size = size;
         }
+        storage.set_input(idx as u32, writer::sniff_input(&abs));
         let res = match &mut es_sink {
             Some(s) => engine.file(&abs, idx as u32, s),
             None => engine.file(&abs, idx as u32, &mut dry_sink),
         };
         match res {
             Ok(r) => {
+                // rewritten outputs of this input: shards drained, then flush + fsync + files close update
+                // before it counts as done
+                match &mut es_sink {
+                    Some(s) => engine.sync(s),
+                    None => engine.sync(&mut dry_sink),
+                }
+                if let Err(e) = storage.finish_input(idx as u32) {
+                    eprintln!("ERROR - {e}");
+                    file_errors += 1;
+                }
                 if let Some(c) = &es {
                     let fi = table.lock().unwrap().files[idx].clone();
                     if let Err(e) = c.update_file(&fi, r.bytes, r.records, r.last_ts) {
@@ -309,6 +323,15 @@ fn run_output(cfg: Config, files: &[String], mode: Mode, stats_json: Option<&str
     }
     if let Some(line) = ark_ingest::engine::python_finish() {
         eprintln!("INFO - {line}");
+    }
+    // outputs reopened for late packets (fragments completed by a later input)
+    if let Err(e) = storage.finish() {
+        eprintln!("ERROR - {e}");
+        file_errors += 1;
+    }
+    let rw = storage.stats();
+    if rw.files > 0 {
+        eprintln!("INFO - rewrite: {} file(s), {} packets, {} truncated to 65535", rw.files, rw.packets, rw.truncated);
     }
     publish_counters(&live, &engine, true);
     if mem_rep {

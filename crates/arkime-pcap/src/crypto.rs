@@ -1,9 +1,12 @@
 //! aes-256-ctr data encryption and DEK wrapping, as in writer-simple.c
-//! (`writer_simple_encrypt_key` with `simpleDEKEncoding=aes-256-gcm`) and
-//! unwrapping as in common/arkimeUtil.js `decryptDEKWithGCM`.
+//! (`writer_simple_encrypt_key`, `simpleDEKEncoding=aes-256-gcm` or the
+//! Arkime default `aes-192-cbc`) and unwrapping as in common/arkimeUtil.js
+//! (`decryptDEKWithGCM`, `createDecipherAES192NoIV`).
 
 use aes_gcm::aead::AeadInPlace;
+use aes::cipher::{BlockDecrypt, BlockEncrypt};
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
+use md5::{Digest, Md5};
 use ctr::cipher::{KeyIvInit, StreamCipher};
 use std::io;
 
@@ -21,6 +24,30 @@ pub struct Kek {
     pub passphrase: String,
 }
 
+/// How the DEK is wrapped with the KEK (`simpleDEKEncoding`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum DekEncoding {
+    /// PBKDF2-SHA256 (350000 it.) + AES-256-GCM; files doc gets `dekEncoding`,
+    /// `dekSalt`, `dekIv`, `dekTag`.
+    Aes256Gcm,
+    /// Arkime's default (`simpleDEKEncoding` unset): OpenSSL
+    /// `EVP_BytesToKey(aes-192-cbc, md5, no salt, 1 iteration)` key+iv,
+    /// AES-192-CBC with PKCS#7 padding; files doc has only `dek`.
+    #[default]
+    Aes192Cbc,
+}
+
+impl DekEncoding {
+    /// Parse a `simpleDEKEncoding` value.
+    pub fn parse(s: &str) -> Option<DekEncoding> {
+        match s {
+            "aes-256-gcm" => Some(DekEncoding::Aes256Gcm),
+            "aes-192-cbc" => Some(DekEncoding::Aes192Cbc),
+            _ => None,
+        }
+    }
+}
+
 /// Fields a files doc carries for an aes-256-ctr file (all hex lowercase).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EncryptionInfo {
@@ -28,11 +55,12 @@ pub struct EncryptionInfo {
     pub encoding: &'static str,
     /// 12 byte CTR IV (counter = 4 zero bytes appended by the viewer).
     pub iv: String,
-    /// The 32 byte DEK encrypted with AES-256-GCM.
+    /// The 32 byte DEK wrapped with the KEK.
     pub dek: String,
     pub kek_id: String,
-    /// Always `aes-256-gcm`.
-    pub dek_encoding: &'static str,
+    /// `Some("aes-256-gcm")`, or None for aes-192-cbc (field omitted, like Arkime).
+    pub dek_encoding: Option<&'static str>,
+    /// GCM only (empty for aes-192-cbc).
     pub dek_salt: String,
     pub dek_iv: String,
     pub dek_tag: String,
@@ -75,9 +103,76 @@ pub fn wrap_dek(passphrase: &str, dek: &[u8], salt: &[u8; 16], iv: &[u8; 12]) ->
     (buf, tag.into())
 }
 
-/// Unwrap a DEK from files-doc hex fields (mirror of `decryptDEKWithGCM`).
+/// OpenSSL `EVP_BytesToKey(EVP_aes_192_cbc(), EVP_md5(), NULL, pass, len, 1, key, iv)`
+/// (= arkimeUtil.js `#evpBytesToKey(password, 24, 16)`).
+fn evp_bytes_to_key_192(passphrase: &str) -> ([u8; 24], [u8; 16]) {
+    let mut data = Vec::with_capacity(48);
+    let mut prev: Vec<u8> = Vec::new();
+    while data.len() < 40 {
+        let mut h = Md5::new();
+        h.update(&prev);
+        h.update(passphrase.as_bytes());
+        prev = h.finalize().to_vec();
+        data.extend_from_slice(&prev);
+    }
+    let mut key = [0u8; 24];
+    let mut iv = [0u8; 16];
+    key.copy_from_slice(&data[..24]);
+    iv.copy_from_slice(&data[24..40]);
+    (key, iv)
+}
+
+/// Wrap a DEK the old way: AES-192-CBC with PKCS#7 padding, key/iv from
+/// EVP_BytesToKey(md5) of the passphrase.
+pub fn wrap_dek_cbc(passphrase: &str, dek: &[u8]) -> Vec<u8> {
+    let (key, iv) = evp_bytes_to_key_192(passphrase);
+    let c = aes::Aes192::new_from_slice(&key).expect("24 byte key");
+    let pad = 16 - dek.len() % 16;
+    let mut buf = dek.to_vec();
+    buf.extend(std::iter::repeat_n(pad as u8, pad));
+    let mut prev = iv;
+    for chunk in buf.chunks_mut(16) {
+        for (b, p) in chunk.iter_mut().zip(prev.iter()) {
+            *b ^= p;
+        }
+        c.encrypt_block(chunk.into());
+        prev.copy_from_slice(chunk);
+    }
+    buf
+}
+
+/// Inverse of [`wrap_dek_cbc`] (viewer `createDecipherAES192NoIV`).
+pub fn unwrap_dek_cbc(passphrase: &str, wrapped: &[u8]) -> io::Result<Vec<u8>> {
+    if wrapped.is_empty() || wrapped.len() % 16 != 0 {
+        return Err(io::Error::other("bad aes-192-cbc DEK length"));
+    }
+    let (key, iv) = evp_bytes_to_key_192(passphrase);
+    let c = aes::Aes192::new_from_slice(&key).expect("24 byte key");
+    let mut buf = wrapped.to_vec();
+    let mut prev = iv;
+    for chunk in buf.chunks_mut(16) {
+        let mut cur = [0u8; 16];
+        cur.copy_from_slice(chunk);
+        c.decrypt_block(chunk.into());
+        for (b, p) in chunk.iter_mut().zip(prev.iter()) {
+            *b ^= p;
+        }
+        prev = cur;
+    }
+    let pad = *buf.last().unwrap_or(&0) as usize;
+    if pad == 0 || pad > 16 || buf[buf.len() - pad..].iter().any(|&b| b as usize != pad) {
+        return Err(io::Error::other("DEK unwrap failed (wrong KEK?)"));
+    }
+    buf.truncate(buf.len() - pad);
+    Ok(buf)
+}
+
+/// Unwrap a DEK from files-doc hex fields (mirror of viewer/pcap.js `open`).
 pub fn unwrap_dek(passphrase: &str, info: &EncryptionInfo) -> io::Result<Vec<u8>> {
     let h = |s: &str| hex::decode(s).map_err(io::Error::other);
+    if info.dek_encoding != Some("aes-256-gcm") {
+        return unwrap_dek_cbc(passphrase, &h(&info.dek)?);
+    }
     let (mut dek, salt, iv, tag) = (h(&info.dek)?, h(&info.dek_salt)?, h(&info.dek_iv)?, h(&info.dek_tag)?);
     if iv.len() != 12 || tag.len() != 16 {
         return Err(io::Error::other("bad dekIv/dekTag length"));
@@ -91,20 +186,34 @@ pub fn unwrap_dek(passphrase: &str, info: &EncryptionInfo) -> io::Result<Vec<u8>
 }
 
 /// Build the stream cipher and the files-doc fields for a new file.
-pub(crate) fn setup(kek: &Kek, m: &KeyMaterial) -> (Aes256Ctr, EncryptionInfo) {
-    let (wrapped, tag) = wrap_dek(&kek.passphrase, &m.dek, &m.dek_salt, &m.dek_iv);
+pub(crate) fn setup(kek: &Kek, m: &KeyMaterial, de: DekEncoding) -> (Aes256Ctr, EncryptionInfo) {
     let mut iv16 = [0u8; 16];
     iv16[..12].copy_from_slice(&m.iv);
     let cipher = Aes256Ctr::new(&m.dek.into(), &iv16.into());
-    let info = EncryptionInfo {
-        encoding: "aes-256-ctr",
-        iv: hex::encode(m.iv),
-        dek: hex::encode(wrapped),
-        kek_id: kek.id.clone(),
-        dek_encoding: "aes-256-gcm",
-        dek_salt: hex::encode(m.dek_salt),
-        dek_iv: hex::encode(m.dek_iv),
-        dek_tag: hex::encode(tag),
+    let info = match de {
+        DekEncoding::Aes256Gcm => {
+            let (wrapped, tag) = wrap_dek(&kek.passphrase, &m.dek, &m.dek_salt, &m.dek_iv);
+            EncryptionInfo {
+                encoding: "aes-256-ctr",
+                iv: hex::encode(m.iv),
+                dek: hex::encode(wrapped),
+                kek_id: kek.id.clone(),
+                dek_encoding: Some("aes-256-gcm"),
+                dek_salt: hex::encode(m.dek_salt),
+                dek_iv: hex::encode(m.dek_iv),
+                dek_tag: hex::encode(tag),
+            }
+        }
+        DekEncoding::Aes192Cbc => EncryptionInfo {
+            encoding: "aes-256-ctr",
+            iv: hex::encode(m.iv),
+            dek: hex::encode(wrap_dek_cbc(&kek.passphrase, &m.dek)),
+            kek_id: kek.id.clone(),
+            dek_encoding: None,
+            dek_salt: String::new(),
+            dek_iv: String::new(),
+            dek_tag: String::new(),
+        },
     };
     (cipher, info)
 }
@@ -120,4 +229,26 @@ pub(crate) fn decrypt_all(dek: &[u8], iv_hex: &str, data: &mut [u8]) -> io::Resu
     let mut c = Aes256Ctr::new(dek.into(), &iv16.into());
     c.apply_keystream(data);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn evp_bytes_to_key_matches_openssl() {
+        // `openssl enc -aes-192-cbc -k secret -nosalt -md md5 -P`
+        let (k, iv) = evp_bytes_to_key_192("secret");
+        assert_eq!(hex::encode(k), "5ebe2294ecd0e0f08eab7690d2a6ee6926ae5cc854e36b6b");
+        assert_eq!(hex::encode(iv), "dfca366848dea6bbe8c80b4b831fbb64");
+    }
+
+    #[test]
+    fn cbc_roundtrip() {
+        let dek: Vec<u8> = (0..32u8).collect();
+        let w = wrap_dek_cbc("kek pass", &dek);
+        assert_eq!(w.len(), 48);
+        assert_eq!(unwrap_dek_cbc("kek pass", &w).unwrap(), dek);
+        assert!(unwrap_dek_cbc("other", &w).map(|d| d != dek).unwrap_or(true));
+    }
 }

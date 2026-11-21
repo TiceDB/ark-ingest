@@ -72,7 +72,7 @@ impl Engine {
     }
 
     /// Barrier: every dispatched packet is processed and its documents are in `sink`; counters published.
-    pub fn sync(&mut self, sink: &mut dyn DocSink) {
+    pub fn barrier(&mut self, sink: &mut dyn DocSink) {
         self.on_shards(sink, |_, sh| sh.publish());
     }
 
