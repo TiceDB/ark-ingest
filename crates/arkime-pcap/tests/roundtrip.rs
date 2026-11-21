@@ -30,7 +30,7 @@ fn corpus(n: usize, seed: u64) -> Vec<(u32, u32, Vec<u8>, u32)> {
             _ => 40 + (r.next() % 400) as usize,
         };
         let len = if i == 7 { 70000 } else { len };
-        let random = r.next() % 2 == 0;
+        let random = r.next() & 1 == 0;
         let data: Vec<u8> = (0..len).map(|j| if random { r.next() as u8 } else { (j % 7) as u8 }).collect();
         v.push((1_700_000_000 + i as u32, (i as u32 * 37) % 1_000_000, data, len as u32 + 4));
     }
