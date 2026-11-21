@@ -79,8 +79,12 @@ impl Metrics {
     pub fn render(&self, worker: &str, class: &str) -> String {
         let l = format!("worker=\"{worker}\",class=\"{class}\"");
         let mut o = String::new();
+        let mut typed: std::collections::HashSet<String> = Default::default();
         let mut put = |name: &str, typ: &str, lab: &str, v: String| {
-            o.push_str(&format!("# TYPE {name} {typ}\n{name}{{{l}{}{lab}}} {v}\n", if lab.is_empty() { "" } else { "," }));
+            if typed.insert(name.to_string()) {
+                o.push_str(&format!("# TYPE {name} {typ}\n"));
+            }
+            o.push_str(&format!("{name}{{{l}{}{lab}}} {v}\n", if lab.is_empty() { "" } else { "," }));
         };
         let g = |c: &AtomicU64| c.load(Relaxed).to_string();
         put("arkworker_packets_read_total", "counter", "", g(&self.packets_read));

@@ -178,13 +178,15 @@ ingestConfig:
   extra: ""
 
 worker:
-  # -- The lease-driven worker mode (`ark-ingest worker`) is not implemented yet. While true, worker
-  # pods run an idle placeholder (they start, log their settings and sleep) so the rest of the
-  # deployment can be exercised. Set to false once the worker loop exists.
-  placeholder: true
+  # -- true: worker pods run an idle placeholder (they start, log their settings and sleep) instead
+  # of `ark-ingest worker`, to exercise the deployment without ingesting.
+  placeholder: false
+  # -- Prometheus endpoint of the worker (`arkworker_*`, GET /metrics); pods carry prometheus.io annotations.
+  metricsPort: 9300
   # -- Command when placeholder=false. Settings are also passed as environment variables
   # (ARK_COORDINATOR_URL, ARK_WORKER_CLASS, ARK_WORKER_ID, ARK_MEMORY_BUDGET, ARK_SPILL_DIR,
-  # ARK_STREAMS_PER_WORKER, ARK_CONFIG).
+  # ARK_STREAMS_PER_WORKER, ARK_CONFIG, ARK_CHECKPOINT_DIR, ARK_METRICS_LISTEN); the worker reads them
+  # itself, so the flags below are only explicit.
   command:
     - sh
     - -c
