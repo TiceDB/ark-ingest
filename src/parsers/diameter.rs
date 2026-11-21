@@ -144,6 +144,7 @@ fn decode_message(s: &mut Session, msg: &[u8]) {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct DiameterTcp {
     pb: ParserBuf,
 }
@@ -173,6 +174,7 @@ impl Parser for DiameterTcp {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct DiameterSctp;
 
 impl Parser for DiameterSctp {
@@ -220,6 +222,8 @@ fn sctp_classify(s: &mut Session, d: &[u8], _w: usize, _uw: &'static str) {
 }
 
 pub fn init(c: &mut ParserInit) {
+    crate::spill::register_parser::<DiameterTcp>();
+    crate::spill::register_parser::<DiameterSctp>();
     let mut d = |kind: &str, exp: &str, fr: &str, db: &str, help: &str, t: FieldType| c.fields.define("diameter", kind, exp, fr, db, help, t, flags::CNT);
     let origin_host = d("termfield", "diameter.origin-host", "Origin Host", "diameter.originHost", "Diameter Origin-Host AVP", FieldType::StrGHash);
     let origin_realm = d("termfield", "diameter.origin-realm", "Origin Realm", "diameter.originRealm", "Diameter Origin-Realm AVP", FieldType::StrGHash);

@@ -326,6 +326,7 @@ pub trait HttpCallbacks {
 }
 
 #[derive(Clone, Copy, Debug)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct HttpParser {
     pub ptype: u8,
     pub flags: u8,

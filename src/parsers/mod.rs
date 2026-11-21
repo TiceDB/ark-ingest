@@ -513,6 +513,7 @@ pub fn classify_sctp(s: &mut Session, proto: u32, data: &[u8], which: usize) {
 
 /// `ArkimeParserBuf_t`: per-direction reassembly buffer for framed protocols.
 #[derive(Clone)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct ParserBuf {
     pub buf: [Vec<u8>; 2],
     pub skipping: [usize; 2],
