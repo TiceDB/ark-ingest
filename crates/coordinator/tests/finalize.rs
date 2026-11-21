@@ -9,7 +9,7 @@ fn done(id: i64) -> FileResult {
 }
 
 fn complete(generation: i64, files: Vec<FileResult>, state: &str) -> CompleteRequest {
-    CompleteRequest { generation, worker_id: None, files, checkpoint_ref: Some(format!("ck-{generation}")), watermark: None, state: state.into(), deadletters: vec![] }
+    CompleteRequest { generation, worker_id: None, files, checkpoint_ref: Some(format!("ck-{generation}")), watermark: None, state: state.into(), deadletters: vec![], wise_retry: vec![] }
 }
 
 #[tokio::test]

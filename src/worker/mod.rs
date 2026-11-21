@@ -10,6 +10,7 @@ pub mod ckptfile;
 pub mod coord;
 pub mod input;
 pub mod metrics;
+pub mod reenrich;
 pub mod stream;
 
 use std::collections::HashSet;

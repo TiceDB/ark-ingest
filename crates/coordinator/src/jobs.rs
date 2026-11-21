@@ -403,6 +403,7 @@ async fn delete_step(st: &AppState, tx: &Transaction<'_>, iface: &str, params: &
             "ledger" => {
                 let n = tx.execute("DELETE FROM files_ledger WHERE interface_id = $1", &[&iface]).await?;
                 tx.execute("DELETE FROM deadletters WHERE interface_id = $1", &[&iface]).await?;
+                tx.execute("DELETE FROM wise_retry WHERE interface_id = $1", &[&iface]).await?;
                 tx.execute("DELETE FROM stream_files WHERE interface_id = $1", &[&iface]).await?;
                 tx.execute("DELETE FROM streams WHERE interface_id = $1", &[&iface]).await?;
                 tx.execute(

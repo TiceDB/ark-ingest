@@ -66,6 +66,13 @@
 - `budget_exhausted` covered by `wtest.py budget` (standard worker at a 16 MB budget with only unspillable
   sessions releases, the stream is promoted to `large`, a large worker resumes from the checkpoint).
 - Not done: KEDA-driven scale-to-zero run with real ingest; 200-interface kind run.
+- Scale run on kind (`tests/worker/scaletest.py`, docs/DEPLOY.md §6): 200 interfaces, scanner discovery, KEDA with 2
+  classes, 6 random pod kills, small class 0 -> 3 -> 0 -> 1 -> 0, stock viewer: ledger all done, 0 dead letters,
+  202 694 docs = local reference, ids unique, viewer OK. Fixes: scanner registration order, KEDA query counts
+  pending finalizes, KEDA/Postgres probe tolerance on kind.
+- Viewer with 3000 nodes (`tests/viewer_ux/nodes_ux.py`, docs/DEPLOY.md §4): stats 245 ms, sessions ~50 ms;
+  stock Total/Average dstats graphs fail (max_result_window), Parliament and retention capped at 1000 nodes.
+- Not done: automated `budget_exhausted` test.
 
 ## ES output (done)
 - `ark-ingest -c X -n N -r F...` writes to ES like capture: template version check (>= 83), fields load +
@@ -150,6 +157,12 @@ ptp 8, rdp 8 (+ protocol 1208, tags 164, user 70 values spread over these).
   Fixed for str/int/float/ip adds; back to 198/198, 880/880 sessions. Guarded by `tests/rules_oracle.rs`
   (cargo test on the affected pcaps vs the goldens) and `scripts/all-oracles.sh` (corpus 198/198, rules 198/198,
   python 28/28, filenameOps 6/6, one summary, non-zero exit on any mismatch; WISE needs ES + a WISE server).
+- WISE backfill (PLAN §4.7/§8.2, docs/DEPLOY.md §8): worker records `wise-failed` docs + their lookups in
+  `wise_retry` (complete / `POST /v1/wise_retry`); `reenrich` job API in the coordinator (claim/results/finish,
+  attempts, status + metrics, delete-job cleanup); `ark-ingest reenrich` (+ `--sweep`, `--print-lookups`,
+  helm CronJob `reenrich.enabled`). `wtest.py --only wise`: WISE down -> 271/310 tagged; backfill -> 310/310
+  docs identical to a WISE-up run, tag gone, WISE fields registered.
+- Not done: rules reload on file change; `filenameOps`.
 
 ## Phase 5: memory model + multi-threading (done)
 - Compact sessions: 88 B resident slot + boxed body, fingerprint table, sparse interned fields, varint packet

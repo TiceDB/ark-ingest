@@ -6,7 +6,10 @@ use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod};
 use tokio_postgres::NoTls;
 
 /// Embedded migrations, applied in order at startup and by `ark-coordinator migrate`.
-pub const MIGRATIONS: &[(i32, &str, &str)] = &[(1, "init", include_str!("../migrations/0001_init.sql"))];
+pub const MIGRATIONS: &[(i32, &str, &str)] = &[
+    (1, "init", include_str!("../migrations/0001_init.sql")),
+    (2, "wise_retry", include_str!("../migrations/0002_wise_retry.sql")),
+];
 
 const MIGRATION_LOCK: i64 = 0x41524b4d; // "ARKM"
 
