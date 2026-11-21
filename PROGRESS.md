@@ -71,6 +71,18 @@ ptp 8, rdp 8 (+ protocol 1208, tags 164, user 70 values spread over these).
 - http (http, http2, websocket, socks): all http/websocket/socks values match except `http.host` values the
   tls parser adds from SNI (tls is unported). Shared helpers: util/http_parser.rs, util/hpack.rs, util/magic.rs, util/glib.rs.
 
+## Flow sources and spooler (Phase 10, see docs/INPUTS.md)
+- `ark-ingest --flows <format>`: NetFlow v5/v9, IPFIX (templates, options, varlen, enterprise skip, RFC 5103 biflow,
+  data-before-template buffering), sFlow v5 (raw headers via the packet decoder, scaled), native nfcapd
+  (nfdump 1.7 layout 2, none/LZ4/ZSTD) -> packet-less sessions3 docs, bidirectional merge, deterministic ids.
+  Pcap-mode tap only with `flowCollectorPorts` (corpus parity still 100.00%).
+- Generated NetFlow v5/v9/IPFIX/sFlow/nfcapd test data verify exactly (`tests/flows`); parity vs
+  contrib/netflow2arkime.pl documented (script: 0 docs for v5 and nfcapd 1.7, legacy field names).
+- Stock viewer: list/detail/spiview/connections/unique/tags pass; packet panes report "No pcap data found" (graceful).
+- `ark-spool` (crates/spooler): PCAP-over-IP server/client, TZSP, flow UDP -> rolling atomic pcaps, disk-full
+  back-pressure, kill -9 safe (.tmp salvage), coordinator registration; `tests/spool/spool_test.py` all pass.
+- Not done: nfcapd layout 1 / LZO / BZ2, sFlow enterprise records, NetFlow v1/v7, IPFIX over TCP/SCTP.
+
 ## Phase 8: rules, field ops, custom fields, WISE (done)
 - Field ops + all pseudo-fields, int ops, `[custom-fields]`, `[custom-fields-remap]`, `[override-ips]`/`overrideIpsFiles`,
   `[packet-drop-ips]`/`packetDropIpsFiles` (discard `ip_dropped`), extraTags (`-t`), extraOps (`--op`), `_dropBy*`
