@@ -723,9 +723,26 @@ def test_sigterm():
         env.cleanup()
 
 
+def test_grouped():
+    """indexMode=grouped: the lease's group goes to indexGroup; sessions land in <prefix>gNNN_sessions3-*."""
+    mash, mixed = inputs()
+    env = Env('grouped', 'wkgrp', coord_extra={'indexMode': 'grouped'})
+    try:
+        sh(sys.executable, f'{REPO}/scripts/grouped-indices.py', '--es', ES, '--prefix', 'wkgrp', 'templates')
+        run_single(env, 'gi', [mash])
+        g = env.interface('gi').get('group_no')
+        r = requests.post(f'{ES}/wkgrp_g*_sessions3-*/_refresh')
+        idx = requests.get(f'{ES}/_cat/indices/wkgrp_g*_sessions3-*?h=index,docs.count').text.split()
+        n = sum(int(x) for x in idx[1::2]) if idx else 0
+        shared = requests.get(f'{ES}/_cat/indices/wkgrp_sessions3-*?h=index').text.split()
+        return check('grouped', g is not None and n == 488 and not shared, f'group={g} indices={idx[::2]} docs={n} shared={shared}')
+    finally:
+        env.cleanup()
+
+
 TESTS = {'split': test_split, 'chaos': test_chaos, 'dups': test_dups, 'overlap': test_overlap,
          'finalize': test_finalize, 'multi': test_multi, 'late': test_late, 'drafts': test_drafts,
-         'sigterm': test_sigterm}
+         'sigterm': test_sigterm, 'grouped': test_grouped}
 
 
 def main():
