@@ -1,0 +1,168 @@
+//! Client of the ark-coordinator lease API (crates/coordinator/src/lease.rs).
+
+use std::time::Duration;
+
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct LeaseFile {
+    pub file_id: i64,
+    pub path: String,
+    pub size: i64,
+    pub format: Option<String>,
+    pub compression: Option<String>,
+    pub linktype: Option<i32>,
+    pub first_ts: Option<i64>,
+    pub last_ts: Option<i64>,
+    pub sequence: Option<i64>,
+    pub overlap_group: i64,
+    pub is_final: bool,
+    pub late: bool,
+    pub arkime_file_num: Option<i64>,
+    pub sha256: Option<String>,
+    pub meta: Option<Value>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Lease {
+    pub stream: String,
+    pub interface: String,
+    pub node: String,
+    #[serde(rename = "gen")]
+    pub generation: i64,
+    pub kind: String,
+    pub ttl_seconds: u32,
+    pub checkpoint_ref: Option<String>,
+    pub watermark: Option<i64>,
+    pub state: String,
+    pub finalize: bool,
+    pub class: String,
+    pub sessions_index_prefix: String,
+    pub es_prefix: String,
+    pub group_no: Option<i32>,
+    #[serde(default)]
+    pub policies: Value,
+    pub reparse: Option<Value>,
+    pub files: Vec<LeaseFile>,
+}
+
+#[derive(Debug)]
+pub enum CoordError {
+    /// 409: the lease generation is not current (fenced).
+    Stale(String),
+    /// Other HTTP status.
+    Status(u16, String),
+    /// Transport error (retryable).
+    Transport(String),
+}
+
+impl std::fmt::Display for CoordError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CoordError::Stale(s) => write!(f, "stale lease: {s}"),
+            CoordError::Status(c, s) => write!(f, "coordinator HTTP {c}: {s}"),
+            CoordError::Transport(s) => write!(f, "coordinator unreachable: {s}"),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Coordinator {
+    base: String,
+    agent: ureq::Agent,
+    pub worker_id: String,
+}
+
+impl Coordinator {
+    pub fn new(base: &str, worker_id: &str) -> Coordinator {
+        let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(5)).timeout(Duration::from_secs(120)).build();
+        Coordinator { base: base.trim_end_matches('/').to_string(), agent, worker_id: worker_id.to_string() }
+    }
+
+    /// One POST; JSON in, JSON out.
+    fn post_once(&self, path: &str, body: &Value) -> Result<Value, CoordError> {
+        let url = format!("{}{path}", self.base);
+        match self.agent.post(&url).set("content-type", "application/json").send_string(&body.to_string()) {
+            Ok(r) => {
+                let t = r.into_string().map_err(|e| CoordError::Transport(e.to_string()))?;
+                serde_json::from_str(&t).map_err(|e| CoordError::Status(200, format!("bad JSON: {e}: {t}")))
+            }
+            Err(ureq::Error::Status(409, r)) => Err(CoordError::Stale(r.into_string().unwrap_or_default())),
+            Err(ureq::Error::Status(c, r)) => Err(CoordError::Status(c, r.into_string().unwrap_or_default())),
+            Err(e) => Err(CoordError::Transport(e.to_string())),
+        }
+    }
+
+    /// POST with retries on transport errors and 5xx (the coordinator may restart / fail over).
+    /// `deadline`: give up after this long (None = keep trying).
+    fn post(&self, path: &str, body: &Value, deadline: Option<Duration>) -> Result<Value, CoordError> {
+        let t0 = std::time::Instant::now();
+        let mut delay = Duration::from_millis(200);
+        loop {
+            match self.post_once(path, body) {
+                Err(CoordError::Transport(e)) | Err(CoordError::Status(500..=599, e)) => {
+                    if deadline.is_some_and(|d| t0.elapsed() >= d) {
+                        return Err(CoordError::Transport(e));
+                    }
+                    eprintln!("WARNING - coordinator {path}: {e}; retrying");
+                    std::thread::sleep(delay);
+                    delay = (delay * 2).min(Duration::from_secs(5));
+                }
+                r => return r,
+            }
+        }
+    }
+
+    pub fn lease(&self, class: &str, capacity: u32, max_files: Option<u32>) -> Result<Vec<Lease>, CoordError> {
+        let mut b = json!({"worker_id": self.worker_id, "class": class, "capacity": capacity});
+        if let Some(m) = max_files {
+            b["max_files"] = m.into();
+        }
+        let v = self.post_once("/v1/lease", &b)?;
+        serde_json::from_value(v["leases"].clone()).map_err(|e| CoordError::Status(200, format!("bad lease JSON: {e}")))
+    }
+
+    pub fn heartbeat(&self, stream: &str, generation: i64, checkpoint_ref: Option<&str>) -> Result<(), CoordError> {
+        let mut b = json!({"gen": generation, "worker_id": self.worker_id});
+        if let Some(r) = checkpoint_ref {
+            b["checkpoint_ref"] = r.into();
+        }
+        // a heartbeat must land within the lease TTL; retry for a while only
+        self.post(&format!("/v1/lease/{}/heartbeat", enc(stream)), &b, Some(Duration::from_secs(20))).map(|_| ())
+    }
+
+    pub fn file_num(&self, stream: &str, generation: i64, file_id: i64, num: i64) -> Result<i64, CoordError> {
+        let b = json!({"gen": generation, "worker_id": self.worker_id, "file_id": file_id, "num": num});
+        let v = self.post(&format!("/v1/lease/{}/filenum", enc(stream)), &b, Some(Duration::from_secs(60)))?;
+        v["num"].as_i64().ok_or_else(|| CoordError::Status(200, format!("no num in {v}")))
+    }
+
+    pub fn complete(&self, stream: &str, body: &Value) -> Result<Value, CoordError> {
+        self.post(&format!("/v1/lease/{}/complete", enc(stream)), body, Some(Duration::from_secs(300)))
+    }
+
+    pub fn release(&self, stream: &str, generation: i64, reason: &str, checkpoint_ref: Option<&str>, watermark: Option<i64>) -> Result<Value, CoordError> {
+        let b = json!({"gen": generation, "worker_id": self.worker_id, "reason": reason, "checkpoint_ref": checkpoint_ref, "watermark": watermark});
+        self.post(&format!("/v1/lease/{}/release", enc(stream)), &b, Some(Duration::from_secs(60)))
+    }
+
+    /// `lateFilePolicy=reparse-window`: ask for a re-parse of `[from, to]` (seconds) of an interface.
+    pub fn reparse(&self, interface: &str, from: f64, to: f64, reason: &str) -> Result<Value, CoordError> {
+        let b = json!({"interface": interface, "from": from, "to": to, "reason": reason});
+        self.post("/v1/reparse", &b, Some(Duration::from_secs(60)))
+    }
+}
+
+/// Percent-encode a path segment.
+fn enc(s: &str) -> String {
+    let mut o = String::new();
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            o.push(b as char);
+        } else {
+            o.push_str(&format!("%{b:02X}"));
+        }
+    }
+    o
+}

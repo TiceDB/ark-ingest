@@ -28,3 +28,4 @@ pub mod ipconf;
 pub mod iptrie;
 pub mod rules;
 pub mod wise;
+pub mod worker;

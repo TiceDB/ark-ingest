@@ -9,6 +9,9 @@ use std::sync::Arc;
 use crate::config::Config;
 use crate::packet::*;
 
+mod ckpt;
+pub use ckpt::{DecoderState, FragRec, PktRec};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rc {
     DoProcess,

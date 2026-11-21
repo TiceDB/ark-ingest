@@ -42,6 +42,24 @@
   (+8.6 MB, Python heap 3.75 MB); worst case parser on every TCP/UDP session (210k calls): user 9.26 s (+17%), RSS 94.8 MB.
 - Next: `per-shard-subinterpreters` / `free-threaded` modes, getters of ported parsers (dns.host, cert.alt).
 
+## Lease worker (Phase 6 worker side + Phase 7 integration, `src/worker`, `ark-ingest worker`)
+- Lease loop (capacity = `--streams`), heartbeats with fencing (409 stops all writes), one thread per lease,
+  per-lease engine/ES client/stats, deterministic ids + `create` (`index` for re-parse), file numbers allocated
+  before reading and recorded with the coordinator (`/filenum`), files docs, rewrite storage (`Storage`,
+  `Engine::sync` + `finish_input` before an input is done), per-file accounting (balanced) + full BLAKE3.
+- K-way merge of overlap groups with exact-duplicate dropping (`duplicate_overlap`).
+- Checkpoints on the shared FS: engine state (dispatcher, decoder frags, all shards' sessions incl. parser
+  state, queues, timers), files table, drafts; batch checkpoints (`waiting`), progress checkpoints every
+  `checkpointEvery` recorded via heartbeat; resume from either (shard count may change); finalize leases;
+  `fileBoundaryPolicy=midsave`; drafts; late files (`separate` / `reparse-window`); re-parse leases (delete first).
+- SIGTERM: checkpoint + release; `budget_exhausted` release; Prometheus `/metrics`; Helm runs the real worker.
+- Coordinator additions: heartbeat `checkpoint_ref`, `POST /v1/lease/{stream}/filenum`, re-parse picks up
+  handed-back late files, standalone `[workspace]`.
+- Tests: `cargo test --release --test ckpt` (checkpoint/restore after every file, 1↔2↔3 shards: identical docs);
+  `tests/worker/wtest.py` (split, chaos, dups, overlap, finalize, multi, late, drafts, sigterm — all pass, see
+  docs/DEPLOY.md §8); `tests/worker/kindtest.py` on kind.
+- Not done: automated `budget_exhausted` test; KEDA-driven scale-to-zero run with real ingest; 200-interface kind run.
+
 ## ES output (done)
 - `ark-ingest -c X -n N -r F...` writes to ES like capture: template version check (>= 83), fields load +
   registration, `fn-<node>` sequence (seeded at 100), in-place files docs (refresh before sessions, reliable

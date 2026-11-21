@@ -123,10 +123,9 @@ ts("Worker restarts / OOM kills", [
 ], x=12)
 down(8)
 
-row("Workers (engine metrics - placeholders until the worker loop exports them)", collapsed=False)
+row("Workers (engine metrics, ark-ingest worker /metrics)", collapsed=False)
 P = 'job=~"$worker_job",' + NS
-note = ("PLACEHOLDER: metric name proposed for the worker /metrics endpoint (PLAN §4.6, §8.1); "
-        "panel stays empty until the worker exports it.")
+note = "Exported by `ark-ingest worker` on --metrics-listen (default :9300, /metrics)."
 ts("Memory by subsystem vs budget", [
     (f"sum by (subsystem) (arkworker_memory_bytes{{{P}}})", "{{subsystem}}"),
     (f"sum(arkworker_memory_budget_bytes{{{P}}})", "budget"),
@@ -142,17 +141,28 @@ ts("Throughput", [
 ], "Bps", x=0, desc=note)
 ts("Documents", [
     (f"sum by (result) (rate(arkworker_docs_total{{{P}}}[5m]))", "{{result}}"),
-], "ops", x=12, desc=note + " result = emitted|acked|dup_409|dead_lettered.")
+], "ops", x=12, desc=note + " result = emitted|acked|dup_409|dead_lettered|draft.")
 down(8)
 ts("Spill", [
-    (f"sum(rate(arkworker_spill_bytes_out_total{{{P}}}[5m]))", "out"),
-    (f"sum(rate(arkworker_spill_bytes_in_total{{{P}}}[5m]))", "in"),
-    (f"sum(arkworker_unspillable_bytes{{{P}}})", "unspillable"),
-], "Bps", x=0, desc=note)
-ts("Checkpoints / ES bulk latency", [
-    (f"histogram_quantile(0.95, sum by (le) (rate(arkworker_checkpoint_seconds_bucket{{{P}}}[15m])))", "checkpoint p95"),
-    (f"histogram_quantile(0.95, sum by (le) (rate(arkworker_es_bulk_seconds_bucket{{{P}}}[5m])))", "ES bulk p95"),
-], "s", x=12, desc=note)
+    (f"sum(rate(arkworker_spill_writes_total{{{P}}}[5m]))", "sessions spilled/s"),
+    (f"sum(rate(arkworker_spill_restores_total{{{P}}}[5m]))", "sessions restored/s"),
+    (f"sum(arkworker_spill_bytes{{{P}}})", "spill file bytes"),
+    (f"sum(arkworker_unspillable_bytes{{{P}}})", "unspillable bytes"),
+], x=0, desc=note)
+ts("Checkpoints / ES", [
+    (f"histogram_quantile(0.95, sum by (le) (rate(arkworker_checkpoint_seconds_bucket{{{P}}}[15m])))", "checkpoint p95 (s)"),
+    (f"sum(arkworker_es_pending_ops{{{P}}})", "ES pending ops"),
+    (f"sum(rate(arkworker_es_retries_total{{{P}}}[5m]))", "ES retries/s"),
+], x=12, desc=note)
+down(8)
+ts("Leases / open sessions", [
+    (f"sum by (state) (arkworker_lease_state{{{P}}})", "lease {{state}}"),
+    (f"sum by (event) (rate(arkworker_lease_events_total{{{P}}}[15m]))", "{{event}}"),
+    (f"sum(arkworker_open_sessions{{{P}}})", "open sessions"),
+], x=0, desc=note)
+ts("Files by result", [
+    (f"sum by (status) (rate(arkworker_files_total{{{P}}}[15m]))", "{{status}}"),
+], "ops", x=12, desc=note)
 down(8)
 
 dash = {
