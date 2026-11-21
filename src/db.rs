@@ -136,6 +136,38 @@ pub fn ip_str(a: &[u8; 16]) -> String {
     }
 }
 
+/// Display of a session address without an intermediate String (same text as [`ip_str`]).
+pub struct Ip<'a>(pub &'a [u8; 16]);
+
+impl std::fmt::Display for Ip<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let a = self.0;
+        if is_v4mapped(a) {
+            write!(f, "{}.{}.{}.{}", a[12], a[13], a[14], a[15])
+        } else {
+            std::fmt::Display::fmt(&std::net::Ipv6Addr::from(*a), f)
+        }
+    }
+}
+
+/// `fmt::Write` into a document buffer (no temporary String, no io adapter).
+struct W<'a>(&'a mut Vec<u8>);
+
+impl std::fmt::Write for W<'_> {
+    #[inline]
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.0.extend_from_slice(s.as_bytes());
+        Ok(())
+    }
+}
+
+/// `w!(out, "fmt", args..)` appends formatted text to `out` (`Vec<u8>` or `&mut Vec<u8>`).
+macro_rules! w {
+    ($out:expr, $($a:tt)*) => {
+        let _ = std::fmt::Write::write_fmt(&mut W(std::borrow::BorrowMut::<Vec<u8>>::borrow_mut(&mut $out)), format_args!($($a)*));
+    };
+}
+
 fn push(out: &mut Vec<u8>, s: &str) {
     out.extend_from_slice(s.as_bytes());
 }
@@ -148,10 +180,10 @@ fn geo_obj(out: &mut Vec<u8>, g: &GeoInfo) {
     if g.country.is_some() || g.region.is_some() || g.city.is_some() {
         push(out, "\"geo\":{");
         if let Some(c) = &g.country {
-            push(out, &format!("\"country_iso_code\":\"{c}\","));
+            w!(*out, "\"country_iso_code\":\"{c}\",");
         }
         if let Some(r) = &g.region {
-            push(out, &format!("\"region_iso_code\":\"{r}\","));
+            w!(*out, "\"region_iso_code\":\"{r}\",");
         }
         if let Some(c) = &g.city {
             push(out, "\"city_name\":\"");
@@ -162,7 +194,7 @@ fn geo_obj(out: &mut Vec<u8>, g: &GeoInfo) {
         push(out, "},");
     }
     if let Some(a) = &g.asn {
-        push(out, &format!("\"as\":{{\"number\":{},\"full\":\"AS{} ", g.as_num, g.as_num));
+        w!(*out, "\"as\":{{\"number\":{},\"full\":\"AS{} ", g.as_num, g.as_num);
         js0n_str_unquoted(out, a.as_bytes(), true);
         push(out, "\",\"organization\":{\"name\":\"");
         js0n_str_unquoted(out, a.as_bytes(), true);
@@ -175,12 +207,12 @@ fn str_hash(out: &mut Vec<u8>, s: &Session, id: field::FieldId, fl: u32, db: &st
         && let FieldVal::StrHash(m) = &f.val
     {
         if fl & flags::CNT != 0 {
-            push(out, &format!("\"{db}Cnt\":{},", m.len()));
+            w!(*out, "\"{db}Cnt\":{},", m.len());
         }
         if fl & flags::ECS_CNT != 0 {
-            push(out, &format!("\"{db}-cnt\":{},", m.len()));
+            w!(*out, "\"{db}-cnt\":{},", m.len());
         }
-        push(out, &format!("\"{db}\":["));
+        w!(*out, "\"{db}\":[");
         for (v, u8f) in m {
             js0n_str(out, v, *u8f || fl & flags::FORCE_UTF8 != 0);
             out.push(b',');
@@ -342,22 +374,19 @@ pub fn save_session(cfg: &Config, ctx: &mut DocCtx, s: &mut Session, final_: boo
     let mut out: Vec<u8> = Vec::with_capacity(2048);
     out.push(b'{');
     let diff = if first_ms <= last_ms {
-        push(&mut out, &format!("\"packetRange\":{{\"gte\":{first_ms},\"lte\":{last_ms}}},"));
+        w!(out, "\"packetRange\":{{\"gte\":{first_ms},\"lte\":{last_ms}}},");
         last_ms - first_ms
     } else {
-        push(&mut out, &format!("\"packetRange\":{{\"gte\":{last_ms},\"lte\":{first_ms}}},"));
+        w!(out, "\"packetRange\":{{\"gte\":{last_ms},\"lte\":{first_ms}}},");
         first_ms - last_ms
     };
-    push(&mut out, &format!("\"firstPacket\":{first_ms},\"lastPacket\":{last_ms},\"length\":{diff},\"ipProtocol\":{},", s.ip_protocol));
+    w!(out, "\"firstPacket\":{first_ms},\"lastPacket\":{last_ms},\"length\":{diff},\"ipProtocol\":{},", s.ip_protocol);
     if s.ethertype != 0 {
-        push(&mut out, &format!("\"ethertype\":{},", s.ethertype));
+        w!(out, "\"ethertype\":{},", s.ethertype);
     }
     if s.ip_protocol == 6 {
         let c = &s.tcp.flag_cnt;
-        push(
-            &mut out,
-            &format!(
-                "\"tcpflags\":{{\"syn\":{},\"syn-ack\":{},\"ack\":{},\"psh\":{},\"fin\":{},\"rst\":{},\"urg\":{},\"ece\":{},\"cwr\":{},\"ae\":{},\"srcZero\":{},\"dstZero\":{}}},",
+        w!(out, "\"tcpflags\":{{\"syn\":{},\"syn-ack\":{},\"ack\":{},\"psh\":{},\"fin\":{},\"rst\":{},\"urg\":{},\"ece\":{},\"cwr\":{},\"ae\":{},\"srcZero\":{},\"dstZero\":{}}},",
                 c[tcpflag::SYN],
                 c[tcpflag::SYN_ACK],
                 c[tcpflag::ACK],
@@ -369,42 +398,40 @@ pub fn save_session(cfg: &Config, ctx: &mut DocCtx, s: &mut Session, final_: boo
                 c[tcpflag::CWR],
                 c[tcpflag::AE],
                 c[tcpflag::SRC_ZERO],
-                c[tcpflag::DST_ZERO]
-            ),
-        );
+                c[tcpflag::DST_ZERO]);
         let t = &s.tcp;
         if t.syn_time != 0 && t.ack_time != 0 {
-            push(&mut out, &format!("\"initRTT\":{},", t.ack_time.wrapping_sub(t.syn_time) / 2));
+            w!(out, "\"initRTT\":{},", t.ack_time.wrapping_sub(t.syn_time) / 2);
         }
         if t.syn_time != 0 || c[tcpflag::SYN_ACK] != 0 {
             push(&mut out, "\"tcpseq\":{");
             if t.syn_time != 0 {
-                push(&mut out, &format!("\"src\":{},", t.syn_seq[0]));
+                w!(out, "\"src\":{},", t.syn_seq[0]);
             }
             if c[tcpflag::SYN_ACK] != 0 {
-                push(&mut out, &format!("\"dst\":{}", t.syn_seq[1]));
+                w!(out, "\"dst\":{}", t.syn_seq[1]);
             } else {
                 rewind(&mut out);
             }
             push(&mut out, "},");
-            push(&mut out, &format!("\"tcpSynValidated\":{},", if t.syn_validated != 0 { "true" } else { "false" }));
-            push(&mut out, &format!("\"tcpSynAckValidated\":{},", if t.syn_ack_validated != 0 { "true" } else { "false" }));
+            w!(out, "\"tcpSynValidated\":{},", if t.syn_validated != 0 { "true" } else { "false" });
+            w!(out, "\"tcpSynAckValidated\":{},", if t.syn_ack_validated != 0 { "true" } else { "false" });
             if t.src_isn_cnt != 0 {
-                push(&mut out, &format!("\"srcISNCnt\":{},", t.src_isn_cnt));
+                w!(out, "\"srcISNCnt\":{},", t.src_isn_cnt);
             }
         }
     }
     for (dir, name) in [(0usize, "srcPayload8"), (1, "dstPayload8")] {
         if s.first_bytes_len[dir] > 0 {
-            push(&mut out, &format!("\"{name}\":\""));
+            w!(out, "\"{name}\":\"");
             for b in &s.first_bytes[dir][..s.first_bytes_len[dir] as usize] {
-                push(&mut out, &format!("{b:02x}"));
+                w!(out, "{b:02x}");
             }
             push(&mut out, "\",");
         }
     }
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
-    push(&mut out, &format!("\"@timestamp\":{now},"));
+    w!(out, "\"@timestamp\":{now},");
 
     let reg = field::registry();
     let cf = core();
@@ -413,66 +440,58 @@ pub fn save_session(cfg: &Config, ctx: &mut DocCtx, s: &mut Session, final_: boo
         let (a1, a2) = (s.addr1, s.addr2);
         let g1 = crate::ipconf::geo_lookup(Some(&mut *s), &a1);
         let g2 = crate::ipconf::geo_lookup(Some(&mut *s), &a2);
-        push(&mut out, &format!("\"source\":{{\"ip\":\"{}\",\"port\":{},\"bytes\":{},\"packets\":{},", ip_str(&s.addr1), s.port1, s.bytes[0], s.packets[0]));
+        w!(out, "\"source\":{{\"ip\":\"{}\",\"port\":{},\"bytes\":{},\"packets\":{},", Ip(&s.addr1), s.port1, s.bytes[0], s.packets[0]);
         geo_obj(&mut out, &g1);
         str_hash(&mut out, s, cf.mac1, flags::ECS_CNT | (mac_flags(cf.mac1) & flags::FORCE_UTF8), "mac");
         rewind(&mut out);
         push(&mut out, "},");
-        push(&mut out, &format!("\"destination\":{{\"ip\":\"{}\",\"port\":{},\"bytes\":{},\"packets\":{},", ip_str(&s.addr2), s.port2, s.bytes[1], s.packets[1]));
+        w!(out, "\"destination\":{{\"ip\":\"{}\",\"port\":{},\"bytes\":{},\"packets\":{},", Ip(&s.addr2), s.port2, s.bytes[1], s.packets[1]);
         geo_obj(&mut out, &g2);
         str_hash(&mut out, s, cf.mac2, flags::ECS_CNT | (mac_flags(cf.mac2) & flags::FORCE_UTF8), "mac");
         rewind(&mut out);
         push(&mut out, "},");
         if let Some(r) = &g1.rir {
-            push(&mut out, &format!("\"srcRIR\":\"{r}\","));
+            w!(out, "\"srcRIR\":\"{r}\",");
         }
         if let Some(r) = &g2.rir {
-            push(&mut out, &format!("\"dstRIR\":\"{r}\","));
+            w!(out, "\"dstRIR\":\"{r}\",");
         }
     } else {
-        push(&mut out, &format!("\"source\":{{\"bytes\":{},\"packets\":{},", s.bytes[0], s.packets[0]));
+        w!(out, "\"source\":{{\"bytes\":{},\"packets\":{},", s.bytes[0], s.packets[0]);
         str_hash(&mut out, s, cf.mac1, flags::ECS_CNT, "mac");
         rewind(&mut out);
         push(&mut out, "},");
-        push(&mut out, &format!("\"destination\":{{\"bytes\":{},\"packets\":{},", s.bytes[1], s.packets[1]));
+        w!(out, "\"destination\":{{\"bytes\":{},\"packets\":{},", s.bytes[1], s.packets[1]);
         str_hash(&mut out, s, cf.mac2, flags::ECS_CNT, "mac");
         rewind(&mut out);
         push(&mut out, "},");
     }
-    push(
-        &mut out,
-        &format!("\"network\":{{\"packets\":{},\"bytes\":{}", s.packets[0].wrapping_add(s.packets[1]), s.bytes[0].wrapping_add(s.bytes[1])),
-    );
+    w!(out, "\"network\":{{\"packets\":{},\"bytes\":{}", s.packets[0].wrapping_add(s.packets[1]), s.bytes[0].wrapping_add(s.bytes[1]));
     if s.ses == SesType::Icmp {
-        push(&mut out, &format!(",\"community_id\":\"1:{}\"", community_id_icmp(s)));
+        w!(out, ",\"community_id\":\"1:{}\"", community_id_icmp(s));
     } else if s.ses != SesType::Other {
-        push(&mut out, &format!(",\"community_id\":\"1:{}\"", community_id(s)));
+        w!(out, ",\"community_id\":\"1:{}\"", community_id(s));
     }
     if let Some(f) = s.field(cf.vlan)
         && let FieldVal::IntArray(a) = &f.val
     {
         push(&mut out, ",\"vlan\":{");
-        push(&mut out, &format!("\"id-cnt\":{},\"id\":[", a.len()));
+        w!(out, "\"id-cnt\":{},\"id\":[", a.len());
         for v in a {
-            push(&mut out, &format!("{},", *v as u32));
+            w!(out, "{},", *v as u32);
         }
         rewind(&mut out);
         push(&mut out, "]}");
     }
     push(&mut out, "},");
-    push(&mut out, &format!("\"client\":{{\"bytes\":{}}},", s.databytes[0]));
-    push(&mut out, &format!("\"server\":{{\"bytes\":{}}},", s.databytes[1]));
-    push(
-        &mut out,
-        &format!(
-            "\"totDataBytes\":{},\"segmentCnt\":{},\"node\":\"{}\",",
+    w!(out, "\"client\":{{\"bytes\":{}}},", s.databytes[0]);
+    w!(out, "\"server\":{{\"bytes\":{}}},", s.databytes[1]);
+    w!(out, "\"totDataBytes\":{},\"segmentCnt\":{},\"node\":\"{}\",",
             s.databytes[0].wrapping_add(s.databytes[1]),
             s.segments,
-            cfg.node_name
-        ),
-    );
+            cfg.node_name);
     if let RootId::Id(r) = &s.root_id {
-        push(&mut out, &format!("\"rootId\":\"{r}\","));
+        w!(out, "\"rootId\":\"{r}\",");
     }
     let (file_pos, file_len, file_num) = s.pos.decode(cfg.enable_packet_len);
     push(&mut out, "\"packetPos\":[");
@@ -553,7 +572,7 @@ pub fn save_session(cfg: &Config, ctx: &mut DocCtx, s: &mut Session, final_: boo
             }
             in_group = grp;
             if let Some(g) = grp {
-                push(&mut out, &format!("\"{g}\":{{"));
+                w!(out, "\"{g}\":{{");
             }
         }
         let db = info.db_field.as_str();
@@ -572,29 +591,29 @@ pub fn save_session(cfg: &Config, ctx: &mut DocCtx, s: &mut Session, final_: boo
         };
         let f = s.fields.get(pos).expect("field");
         match &f.val {
-            FieldVal::Int(i) => push(&mut out, &format!("\"{db}\":{i},")),
+            FieldVal::Int(i) => { w!(out, "\"{db}\":{i},"); }
             FieldVal::Str(v) => {
-                push(&mut out, &format!("\"{db}\":"));
+                w!(out, "\"{db}\":");
                 js0n_str(&mut out, v, utf8);
                 out.push(b',');
             }
-            FieldVal::Float(x) => push(&mut out, &format!("\"{db}\":{},", fmt_f(*x as f64))),
+            FieldVal::Float(x) => { w!(out, "\"{db}\":{},", fmt_f(*x as f64)); }
             FieldVal::IntArray(a) => {
                 if cnt {
-                    push(&mut out, &format!("\"{db}Cnt\":{},", a.len()));
+                    w!(out, "\"{db}Cnt\":{},", a.len());
                 }
-                push(&mut out, &format!("\"{db}\":["));
+                w!(out, "\"{db}\":[");
                 for v in a {
-                    push(&mut out, &format!("{},", *v as u32));
+                    w!(out, "{},", *v as u32);
                 }
                 rewind(&mut out);
                 push(&mut out, "],");
             }
             FieldVal::StrArray(a) => {
                 if cnt {
-                    push(&mut out, &format!("\"{db}Cnt\":{},", a.len()));
+                    w!(out, "\"{db}Cnt\":{},", a.len());
                 }
-                push(&mut out, &format!("\"{db}\":["));
+                w!(out, "\"{db}\":[");
                 for v in a {
                     js0n_str(&mut out, v, utf8);
                     out.push(b',');
@@ -604,12 +623,12 @@ pub fn save_session(cfg: &Config, ctx: &mut DocCtx, s: &mut Session, final_: boo
             }
             FieldVal::StrHash(m) => {
                 if cnt {
-                    push(&mut out, &format!("\"{db}Cnt\":{},", m.len()));
+                    w!(out, "\"{db}Cnt\":{},", m.len());
                 }
                 if fl & flags::ECS_CNT != 0 {
-                    push(&mut out, &format!("\"{db}-cnt\":{},", m.len()));
+                    w!(out, "\"{db}-cnt\":{},", m.len());
                 }
-                push(&mut out, &format!("\"{db}\":["));
+                w!(out, "\"{db}\":[");
                 for (v, u) in m {
                     js0n_str(&mut out, v, *u || utf8);
                     out.push(b',');
@@ -619,9 +638,9 @@ pub fn save_session(cfg: &Config, ctx: &mut DocCtx, s: &mut Session, final_: boo
             }
             FieldVal::StrGHash(m) => {
                 if cnt {
-                    push(&mut out, &format!("\"{db}Cnt\":{},", m.len()));
+                    w!(out, "\"{db}Cnt\":{},", m.len());
                 }
-                push(&mut out, &format!("\"{db}\":["));
+                w!(out, "\"{db}\":[");
                 for v in m {
                     js0n_str(&mut out, v, utf8);
                     out.push(b',');
@@ -631,33 +650,33 @@ pub fn save_session(cfg: &Config, ctx: &mut DocCtx, s: &mut Session, final_: boo
             }
             FieldVal::IntHash(m) => {
                 if cnt {
-                    push(&mut out, &format!("\"{db}Cnt\":{},", m.len()));
+                    w!(out, "\"{db}Cnt\":{},", m.len());
                 }
-                push(&mut out, &format!("\"{db}\":["));
+                w!(out, "\"{db}\":[");
                 for v in m {
-                    push(&mut out, &format!("{},", *v as u32));
+                    w!(out, "{},", *v as u32);
                 }
                 rewind(&mut out);
                 push(&mut out, "],");
             }
             FieldVal::FloatArray(a) => {
                 if cnt {
-                    push(&mut out, &format!("\"{db}Cnt\":{},", a.len()));
+                    w!(out, "\"{db}Cnt\":{},", a.len());
                 }
-                push(&mut out, &format!("\"{db}\":["));
+                w!(out, "\"{db}\":[");
                 for v in a {
-                    push(&mut out, &format!("{},", fmt_f(*v as f64)));
+                    w!(out, "{},", fmt_f(*v as f64));
                 }
                 rewind(&mut out);
                 push(&mut out, "],");
             }
             FieldVal::FloatGHash(m) => {
                 if cnt {
-                    push(&mut out, &format!("\"{db}Cnt\":{},", m.len()));
+                    w!(out, "\"{db}Cnt\":{},", m.len());
                 }
-                push(&mut out, &format!("\"{db}\":["));
+                w!(out, "\"{db}\":[");
                 for v in m {
-                    push(&mut out, &format!("{},", fmt_f(f32::from_bits(*v) as f64)));
+                    w!(out, "{},", fmt_f(f32::from_bits(*v) as f64));
                 }
                 rewind(&mut out);
                 push(&mut out, "],");
@@ -669,47 +688,47 @@ pub fn save_session(cfg: &Config, ctx: &mut DocCtx, s: &mut Session, final_: boo
                 };
                 let base = &db[..db.len().saturating_sub(2)];
                 if let Some(c) = &g.country {
-                    push(&mut out, &format!("\"{base}GEO\":\"{c}\","));
+                    w!(out, "\"{base}GEO\":\"{c}\",");
                 }
                 if let Some(asn) = &g.asn {
-                    push(&mut out, &format!("\"{base}ASN\":\"AS{} ", g.as_num));
+                    w!(out, "\"{base}ASN\":\"AS{} ", g.as_num);
                     js0n_str_unquoted(&mut out, asn.as_bytes(), true);
                     push(&mut out, "\",");
                 }
                 if let Some(r) = &g.rir {
-                    push(&mut out, &format!("\"{base}RIR\":\"{r}\","));
+                    w!(out, "\"{base}RIR\":\"{r}\",");
                 }
-                push(&mut out, &format!("\"{db}\":\"{}\",", ip_str(a)));
+                w!(out, "\"{db}\":\"{}\",", Ip(a));
             }
             FieldVal::IpGHash(m) => {
                 if cnt {
-                    push(&mut out, &format!("\"{db}Cnt\":{},", m.len()));
+                    w!(out, "\"{db}Cnt\":{},", m.len());
                 }
                 let base = &db[..db.len().saturating_sub(2)];
                 let gs: Vec<GeoInfo> = match ip_geos {
                     Some(v) => v,
                     None => m.iter().take(2000).map(|a| geo().lookup(a)).collect(),
                 };
-                push(&mut out, &format!("\"{db}\":["));
+                w!(out, "\"{db}\":[");
                 for a in m.iter().take(2000) {
-                    push(&mut out, &format!("\"{}\",", ip_str(a)));
+                    w!(out, "\"{}\",", Ip(a));
                 }
                 rewind(&mut out);
                 push(&mut out, "],");
-                push(&mut out, &format!("\"{base}GEO\":["));
+                w!(out, "\"{base}GEO\":[");
                 for g in &gs {
                     match &g.country {
-                        Some(c) => push(&mut out, &format!("\"{c}\",")),
+                        Some(c) => { w!(out, "\"{c}\","); }
                         None => push(&mut out, "\"---\","),
                     }
                 }
                 rewind(&mut out);
                 push(&mut out, "],");
-                push(&mut out, &format!("\"{base}ASN\":["));
+                w!(out, "\"{base}ASN\":[");
                 for g in &gs {
                     match &g.asn {
                         Some(a) => {
-                            push(&mut out, &format!("\"AS{} ", g.as_num));
+                            w!(out, "\"AS{} ", g.as_num);
                             js0n_str_unquoted(&mut out, a.as_bytes(), true);
                             push(&mut out, "\",");
                         }
@@ -718,10 +737,10 @@ pub fn save_session(cfg: &Config, ctx: &mut DocCtx, s: &mut Session, final_: boo
                 }
                 rewind(&mut out);
                 push(&mut out, "],");
-                push(&mut out, &format!("\"{base}RIR\":["));
+                w!(out, "\"{base}RIR\":[");
                 for g in &gs {
                     match &g.rir {
-                        Some(r) => push(&mut out, &format!("\"{r}\",")),
+                        Some(r) => { w!(out, "\"{r}\","); }
                         None => push(&mut out, "\"\","),
                     }
                 }
@@ -729,8 +748,8 @@ pub fn save_session(cfg: &Config, ctx: &mut DocCtx, s: &mut Session, final_: boo
                 push(&mut out, "],");
             }
             FieldVal::Object(m) => {
-                push(&mut out, &format!("\"{db}Cnt\":{},", m.len()));
-                push(&mut out, &format!("\"{db}\":["));
+                w!(out, "\"{db}Cnt\":{},", m.len());
+                w!(out, "\"{db}\":[");
                 let mut objs: Vec<&Box<dyn crate::field::FieldObject>> = m.values().collect();
                 // Arkime HASH_FORALL_POP_HEAD2 order over a 13-bucket hash (stable sort keeps insertion order).
                 objs.sort_by_key(|o| {
