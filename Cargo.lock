@@ -30,6 +30,7 @@ dependencies = [
  "blake3",
  "es-sink",
  "flate2",
+ "hashbrown",
  "indexmap",
  "libc",
  "maxminddb",

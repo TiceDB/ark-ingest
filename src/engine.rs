@@ -117,6 +117,8 @@ pub struct Engine {
     pub decoder: Decoder,
     pub shard: Shard,
     pending: Vec<Packet>,
+    /// Dispatch sequence number of the last packet.
+    seq: u64,
     pub totals: StreamTotals,
     /// Called every few thousand packets and at the end of each file (stats publishing).
     pub tick: Option<Box<dyn FnMut(&Engine)>>,
@@ -148,6 +150,7 @@ impl Engine {
             shard: Shard::new(cfg.clone()),
             cfg,
             pending: Vec::new(),
+            seq: 0,
             totals: StreamTotals::default(),
             tick: None,
             mem_start: MemSnap::take(0),
@@ -165,7 +168,9 @@ impl Engine {
     pub fn packet(&mut self, p: Packet, sink: &mut dyn DocSink) {
         self.decoder.batch(p, &mut self.pending);
         let pend = std::mem::take(&mut self.pending);
-        for p in pend {
+        for mut p in pend {
+            self.seq += 1;
+            p.seq = self.seq;
             self.shard.process_commands();
             self.shard.process_packet(p);
             self.drain(sink);
@@ -219,7 +224,11 @@ impl Engine {
     /// End of stream: save all sessions.
     pub fn finish(&mut self, sink: &mut dyn DocSink) {
         self.mem_eof = MemSnap::take(self.shard.session_count());
-        self.shard.flush();
+        self.shard.flush_with(|docs| {
+            for d in docs.drain(..) {
+                sink.doc(d);
+            }
+        });
         self.drain(sink);
         self.run_tick();
     }

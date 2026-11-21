@@ -1,9 +1,11 @@
 //! A session shard: owns a session table, the idle/closing/long-open queues and the packet clock
 //! (session.c + packet.c arkime_packet_process). One shard == one Arkime packet thread.
-//! Nothing here is shared, so shards can later run on separate threads keyed by session hash.
+//! Nothing here is shared, so shards run on separate threads keyed by session hash.
+//!
+//! Memory layout (PLAN §4.6.2): the table maps a session fingerprint to a slot index; a slot is a small
+//! always-resident stub (fingerprint, queue links, timeout bookkeeping) plus the session body, which is
+//! either in RAM (`Box<Session>`) or spilled to the shard's spill file.
 
-use std::collections::HashMap;
-use std::hash::BuildHasher;
 use std::sync::Arc;
 
 use crate::config::Config;
@@ -11,7 +13,7 @@ use crate::corefields::core;
 use crate::db::{self, Doc};
 use crate::decode::{DLT_EN10MB, DLT_ETHERNET_MPACKET};
 use crate::packet::*;
-use crate::session::{create_session_id, RootId, Session, SessionId, TimeVal, NIL};
+use crate::session::{create_session_id, session_fp, RootId, Session, SessionId, TimeVal, NIL};
 use crate::{sctp, tcp};
 
 #[derive(Default, Clone, Copy)]
@@ -37,14 +39,12 @@ enum QKind {
 #[derive(Clone, Default)]
 pub struct FixedState;
 
-impl BuildHasher for FixedState {
+impl std::hash::BuildHasher for FixedState {
     type Hasher = ahash::AHasher;
     fn build_hasher(&self) -> ahash::AHasher {
         ahash::RandomState::with_seeds(0x41726b69, 0x6d65_5275, 0x7374_2121, 0x0102_0304).build_hasher()
     }
 }
-
-type Key = (u8, SessionId);
 
 /// Pcap "writer" (Arkime `arkime_writer_write`): maps a packet to the file number its position refers to.
 /// In-place mode creates the files doc for an input file on its first written packet.
@@ -68,16 +68,114 @@ pub struct ShardStats {
     pub written_bytes: u64,
 }
 
+/// Where a session body lives.
+enum Body {
+    Free,
+    Ram(Box<Session>),
+}
+
+const F_IN_Q: u8 = 1;
+const F_IN_TCPQ: u8 = 2;
+const F_CLOSING: u8 = 4;
+const F_IN_PQ: u8 = 8;
+
+/// Always-resident part of a session.
+struct Slot {
+    fp: [u64; 2],
+    q_prev: u32,
+    q_next: u32,
+    tcp_prev: u32,
+    tcp_next: u32,
+    /// `last_packet.sec` (idle timeout)
+    last_sec: i64,
+    /// closing / long-open queue deadline
+    save_time: i64,
+    /// creation order (flush order)
+    created: u64,
+    body: Body,
+    mprotocol: MProto,
+    flags: u8,
+}
+
+impl Slot {
+    fn free() -> Slot {
+        Slot {
+            fp: [0; 2],
+            q_prev: NIL,
+            q_next: NIL,
+            tcp_prev: NIL,
+            tcp_next: NIL,
+            last_sec: 0,
+            save_time: 0,
+            created: 0,
+            body: Body::Free,
+            mprotocol: MProto::None,
+            flags: 0,
+        }
+    }
+    #[inline]
+    fn has(&self, f: u8) -> bool {
+        self.flags & f != 0
+    }
+    #[inline]
+    fn set(&mut self, f: u8, on: bool) {
+        if on {
+            self.flags |= f;
+        } else {
+            self.flags &= !f;
+        }
+    }
+}
+
+const CHUNK_BITS: u32 = 12;
+const CHUNK: usize = 1 << CHUNK_BITS;
+
+/// Slots in fixed-size chunks (no big reallocations), with a free list.
+struct Slab {
+    chunks: Vec<Vec<Slot>>,
+    free: Vec<u32>,
+    len: usize,
+}
+
+impl Slab {
+    fn new() -> Slab {
+        Slab { chunks: Vec::new(), free: Vec::new(), len: 0 }
+    }
+    #[inline]
+    fn get(&self, i: u32) -> &Slot {
+        &self.chunks[(i >> CHUNK_BITS) as usize][i as usize & (CHUNK - 1)]
+    }
+    #[inline]
+    fn get_mut(&mut self, i: u32) -> &mut Slot {
+        &mut self.chunks[(i >> CHUNK_BITS) as usize][i as usize & (CHUNK - 1)]
+    }
+    fn alloc(&mut self, s: Slot) -> u32 {
+        if let Some(i) = self.free.pop() {
+            *self.get_mut(i) = s;
+            return i;
+        }
+        if self.chunks.last().is_none_or(|c| c.len() == CHUNK) {
+            self.chunks.push(Vec::with_capacity(CHUNK));
+        }
+        let i = self.len as u32;
+        self.chunks.last_mut().unwrap().push(s);
+        self.len += 1;
+        i
+    }
+    fn release(&mut self, i: u32) {
+        *self.get_mut(i) = Slot::free();
+        self.free.push(i);
+    }
+}
+
 pub struct Shard {
     cfg: Arc<Config>,
-    slab: Vec<Option<Session>>,
-    free: Vec<u32>,
-    table: HashMap<Key, u32, FixedState>,
+    slab: Slab,
+    table: hashbrown::HashTable<u32>,
     queues: Vec<List>, // indexed by MProto as usize
     closing: List,
     tcpq: List,
     last_packet_secs: i64,
-    created: u64,
     pub docs: Vec<Doc>,
     /// Pcap writer (ES / dry-run modes). None = `--tests` behaviour (no file markers).
     pub writer: Option<Box<dyn PcapWriter>>,
@@ -88,20 +186,25 @@ pub struct Shard {
     pqs: Vec<indexmap::IndexMap<u32, (i64, u64)>>,
     pq_entries: usize,
     pq_last_run: i64,
+    /// Open sessions per `SesType`.
+    ses_counts: [u32; 6],
+}
+
+/// (size of the resident slot stub, size of a session body) in bytes.
+pub fn layout_sizes() -> (usize, usize) {
+    (std::mem::size_of::<Slot>(), std::mem::size_of::<Session>())
 }
 
 impl Shard {
     pub fn new(cfg: Arc<Config>) -> Shard {
         Shard {
             cfg,
-            slab: Vec::new(),
-            free: Vec::new(),
-            table: HashMap::with_hasher(FixedState),
+            slab: Slab::new(),
+            table: hashbrown::HashTable::new(),
             queues: vec![List::new(); 32],
             closing: List::new(),
             tcpq: List::new(),
             last_packet_secs: 0,
-            created: 0,
             docs: Vec::new(),
             writer: None,
             doc_ctx: db::DocCtx::default(),
@@ -109,6 +212,7 @@ impl Shard {
             pqs: vec![indexmap::IndexMap::new(); crate::parsers::pqs().len()],
             pq_entries: 0,
             pq_last_run: 0,
+            ses_counts: [0; 6],
         }
     }
 
@@ -118,24 +222,26 @@ impl Shard {
 
     /// Open sessions per `SesType` (tcp, udp, icmp, sctp, esp, other) — `arkime_session_watch_count`.
     pub fn ses_counts(&self) -> [u32; 6] {
-        let mut c = [0u32; 6];
-        for k in self.table.keys() {
-            if let Some(x) = c.get_mut(k.0 as usize) {
-                *x += 1;
-            }
-        }
-        c
+        self.ses_counts
     }
 
     #[inline]
     fn s(&mut self, i: u32) -> &mut Session {
-        self.slab[i as usize].as_mut().expect("live session")
+        match &mut self.slab.get_mut(i).body {
+            Body::Ram(b) => b,
+            Body::Free => panic!("session slot {i} is free"),
+        }
+    }
+
+    #[inline]
+    fn live(&self, i: u32) -> bool {
+        !matches!(self.slab.get(i).body, Body::Free)
     }
 
     // ---- intrusive lists -------------------------------------------------------------
 
     fn links(&mut self, i: u32, k: QKind) -> (&mut u32, &mut u32) {
-        let s = self.slab[i as usize].as_mut().unwrap();
+        let s = self.slab.get_mut(i);
         match k {
             QKind::Q => (&mut s.q_prev, &mut s.q_next),
             QKind::Tcp => (&mut s.tcp_prev, &mut s.tcp_next),
@@ -167,10 +273,10 @@ impl Shard {
             lst.head = i;
         }
         lst.count += 1;
-        let s = self.s(i);
+        let s = self.slab.get_mut(i);
         match k {
-            QKind::Q => s.in_q = true,
-            QKind::Tcp => s.in_tcp_q = true,
+            QKind::Q => s.set(F_IN_Q, true),
+            QKind::Tcp => s.set(F_IN_TCPQ, true),
         }
     }
 
@@ -194,10 +300,10 @@ impl Shard {
             self.list_mut(l).tail = prev;
         }
         self.list_mut(l).count -= 1;
-        let s = self.s(i);
+        let s = self.slab.get_mut(i);
         match k {
-            QKind::Q => s.in_q = false,
-            QKind::Tcp => s.in_tcp_q = false,
+            QKind::Q => s.set(F_IN_Q, false),
+            QKind::Tcp => s.set(F_IN_TCPQ, false),
         }
     }
 
@@ -206,63 +312,69 @@ impl Shard {
         self.push_tail(l, i);
     }
 
-    fn q_of(&mut self, i: u32) -> ListRef {
-        let s = self.s(i);
-        if s.closing_q { ListRef::Closing } else { ListRef::Proto(s.mprotocol) }
+    fn q_of(&self, i: u32) -> ListRef {
+        let s = self.slab.get(i);
+        if s.has(F_CLOSING) { ListRef::Closing } else { ListRef::Proto(s.mprotocol) }
     }
 
     // ---- session lifecycle -----------------------------------------------------------
 
-    fn find_or_create(&mut self, mp: MProto, id: SessionId) -> (u32, bool) {
-        let key = (mp.ses() as u8, id);
-        if let Some(&i) = self.table.get(&key) {
-            if !self.s(i).closing_q {
-                let m = self.s(i).mprotocol;
+    fn lookup(&self, fp: &[u64; 2]) -> Option<u32> {
+        let slab = &self.slab;
+        self.table.find(fp[0], |&j| slab.get(j).fp == *fp).copied()
+    }
+
+    fn find_or_create(&mut self, mp: MProto, id: SessionId, created: u64) -> (u32, bool) {
+        let fp = session_fp(mp.ses(), &id);
+        if let Some(i) = self.lookup(&fp) {
+            if !self.slab.get(i).has(F_CLOSING) {
+                let m = self.slab.get(i).mprotocol;
                 self.move_tail(ListRef::Proto(m), i);
             }
             return (i, false);
         }
-        self.created += 1;
-        let s = Session::new(id, mp, self.cfg.max_packets as u16, self.created);
-        let i = match self.free.pop() {
-            Some(i) => {
-                self.slab[i as usize] = Some(s);
-                i
-            }
-            None => {
-                self.slab.push(Some(s));
-                (self.slab.len() - 1) as u32
-            }
-        };
-        self.table.insert(key, i);
+        let s = Session::new(id, mp, self.cfg.max_packets as u16, created);
+        let mut slot = Slot::free();
+        slot.fp = fp;
+        slot.created = created;
+        slot.mprotocol = mp;
+        slot.body = Body::Ram(Box::new(s));
+        let i = self.slab.alloc(slot);
+        let slab = &self.slab;
+        self.table.insert_unique(fp[0], i, |&j| slab.get(j).fp[0]);
+        self.ses_counts[mp.ses() as usize] += 1;
         self.push_tail(ListRef::Proto(mp), i);
         (i, true)
     }
 
     fn mark_for_close(&mut self, i: u32) {
         let cto = self.cfg.tcp_closing_timeout as i64;
-        let s = self.s(i);
-        if s.closing_q || !s.in_q {
+        let st = self.slab.get(i);
+        if st.has(F_CLOSING) || !st.has(F_IN_Q) {
             return;
         }
-        let m = s.mprotocol;
+        let m = st.mprotocol;
+        let s = self.s(i);
         s.closing_q = true;
-        s.save_time = (s.last_packet.sec + cto) as u64;
+        let save_time = s.last_packet.sec + cto;
+        let st = self.slab.get_mut(i);
+        st.set(F_CLOSING, true);
+        st.save_time = save_time;
         self.remove(ListRef::Proto(m), i);
         self.push_tail(ListRef::Closing, i);
-        if self.s(i).in_tcp_q {
+        if self.slab.get(i).has(F_IN_TCPQ) {
             self.remove(ListRef::Tcp, i);
         }
     }
 
     fn apply_deferred(&mut self, i: u32) {
-        if self.slab[i as usize].is_none() {
+        if !self.live(i) {
             return;
         }
         if !self.s(i).pq_ops.is_empty() {
             let ops = std::mem::take(&mut self.s(i).pq_ops);
             let lps = self.last_packet_secs;
-            for (q, op) in ops {
+            for &(q, op) in ops.iter() {
                 let Some(map) = self.pqs.get_mut(q) else { continue };
                 match op {
                     Some(uw) => {
@@ -271,7 +383,7 @@ impl Shard {
                             self.pq_entries += 1;
                         }
                         map.insert(i, (expire, uw));
-                        self.s(i).in_pq = true;
+                        self.slab.get_mut(i).set(F_IN_PQ, true);
                     }
                     None => {
                         if map.shift_remove(&i).is_some() {
@@ -283,7 +395,7 @@ impl Shard {
         }
         if self.s(i).want_tcpq {
             self.s(i).want_tcpq = false;
-            if !self.s(i).in_tcp_q {
+            if !self.slab.get(i).has(F_IN_TCPQ) {
                 self.push_tail(ListRef::Tcp, i);
             }
         }
@@ -291,31 +403,37 @@ impl Shard {
             self.s(i).pending_close = false;
             self.mark_for_close(i);
         }
+        let s = self.s(i);
+        s.tcp.segs.shrink();
+        let last = s.last_packet.sec;
+        self.slab.get_mut(i).last_sec = last;
     }
 
     /// `arkime_session_save`
     pub fn save(&mut self, i: u32) {
-        let key = {
-            let s = self.s(i);
-            (s.ses as u8, s.session_id)
-        };
-        self.table.remove(&key);
-        if self.s(i).in_q {
+        let fp = self.slab.get(i).fp;
+        if let Ok(e) = self.table.find_entry(fp[0], |&j| j == i) {
+            e.remove();
+        }
+        if self.slab.get(i).has(F_IN_Q) {
             let l = self.q_of(i);
             self.remove(l, i);
         }
-        if self.s(i).in_tcp_q {
+        if self.slab.get(i).has(F_IN_TCPQ) {
             self.remove(ListRef::Tcp, i);
         }
-        if self.s(i).in_pq {
+        if self.slab.get(i).has(F_IN_PQ) {
             for map in self.pqs.iter_mut() {
                 if map.shift_remove(&i).is_some() {
                     self.pq_entries -= 1;
                 }
             }
         }
-        let mut s = self.slab[i as usize].take().unwrap();
-        self.free.push(i);
+        let body = std::mem::replace(&mut self.slab.get_mut(i).body, Body::Free);
+        let mp = self.slab.get(i).mprotocol;
+        self.ses_counts[mp.ses() as usize] -= 1;
+        self.slab.release(i);
+        let Body::Ram(mut s) = body else { panic!("saving a free slot") };
         match s.mprotocol {
             MProto::Tcp => tcp::session_free(&mut s),
             MProto::Sctp => s.sctp.chunks.clear(),
@@ -332,7 +450,7 @@ impl Shard {
     fn mid_save(&mut self, i: u32, tv_sec: i64) {
         let cfg = self.cfg.clone();
         {
-            let s = self.slab[i as usize].as_mut().expect("live session");
+            let Body::Ram(s) = &mut self.slab.get_mut(i).body else { panic!("mid-save of a free slot") };
             s.parsers_save(false);
             if s.root_id == RootId::None {
                 s.root_id = RootId::Pending;
@@ -340,19 +458,17 @@ impl Shard {
             if let Some(d) = db::save_session(&cfg, &mut self.doc_ctx, s, false) {
                 self.docs.push(d);
             }
-            let s = self.s(i);
-            s.file_pos.clear();
-            s.file_len.clear();
-            s.file_num.clear();
+            s.pos.clear();
             s.last_file_num = 0;
         }
-        if self.s(i).in_tcp_q {
+        if self.slab.get(i).has(F_IN_TCPQ) {
             self.move_tail(ListRef::Tcp, i);
         }
-        let s = self.s(i);
-        if !s.closing_q {
-            s.save_time = (tv_sec + cfg.tcp_save_timeout as i64) as u64;
+        let closing = self.slab.get(i).has(F_CLOSING);
+        if !closing {
+            self.slab.get_mut(i).save_time = tv_sec + cfg.tcp_save_timeout as i64;
         }
+        let s = self.s(i);
         s.bytes = [0; 2];
         s.databytes = [0; 2];
         s.packets = [0; 2];
@@ -360,6 +476,8 @@ impl Shard {
         if s.mprotocol == MProto::Tcp {
             tcp::mid_save(s);
         }
+        let last = s.last_packet.sec;
+        self.slab.get_mut(i).last_sec = last;
     }
 
     fn timeout(&self, m: MProto) -> i64 {
@@ -381,7 +499,7 @@ impl Shard {
         let lps = self.last_packet_secs;
         for _ in 0..10 {
             let h = self.closing.head;
-            if h != NIL && (self.s(h).save_time as i64) < lps {
+            if h != NIL && self.slab.get(h).save_time < lps {
                 self.save(h);
             } else {
                 break;
@@ -395,10 +513,10 @@ impl Shard {
                     break;
                 }
                 let h = l.head;
-                let ses = self.s(h).ses as usize;
+                let ses = m.ses() as usize;
                 if l.count > self.cfg.max_streams[ses] {
                     self.save(h);
-                } else if self.s(h).last_packet.sec + to < lps {
+                } else if self.slab.get(h).last_sec + to < lps {
                     self.save(h);
                 } else {
                     break;
@@ -407,7 +525,7 @@ impl Shard {
         }
         for _ in 0..50 {
             let h = self.tcpq.head;
-            if h != NIL && (self.s(h).save_time as i64) < lps {
+            if h != NIL && self.slab.get(h).save_time < lps {
                 self.mid_save(h, lps);
             } else {
                 break;
@@ -415,13 +533,22 @@ impl Shard {
         }
     }
 
-    /// End of input: save everything still open.
+    /// End of input: save everything still open (in creation order).
     pub fn flush(&mut self) {
-        let mut idx: Vec<(u64, u32)> = self.table.values().map(|&i| (self.slab[i as usize].as_ref().unwrap().created, i)).collect();
-        idx.sort();
-        for (_, i) in idx {
+        self.flush_with(|_| {});
+    }
+
+    /// `flush`, handing the documents to `emit` every few hundred sessions (bounded memory).
+    pub fn flush_with(&mut self, mut emit: impl FnMut(&mut Vec<Doc>)) {
+        let mut idx: Vec<(u64, u32)> = self.table.iter().map(|&i| (self.slab.get(i).created, i)).collect();
+        idx.sort_unstable();
+        for (k, (_, i)) in idx.into_iter().enumerate() {
             self.save(i);
+            if k % 256 == 255 {
+                emit(&mut self.docs);
+            }
         }
+        emit(&mut self.docs);
     }
 
     /// `arkime_pq_run`
@@ -460,13 +587,14 @@ impl Shard {
         let ipo = p.m.ip_offset as usize;
         let mut i = 0;
         let mut is_new = false;
-        for _ in 0..2 {
-            let (si, n) = self.find_or_create(p.m.mprotocol, id);
+        for attempt in 0..2 {
+            let (si, n) = self.find_or_create(p.m.mprotocol, id, p.seq * 2 + attempt);
             i = si;
             is_new = n;
             if is_new {
+                let save_time = p.ts_sec + cfg.tcp_save_timeout as i64;
+                self.slab.get_mut(i).save_time = save_time;
                 let s = self.s(i);
-                s.save_time = (p.ts_sec + cfg.tcp_save_timeout as i64) as u64;
                 s.first_packet = TimeVal { sec: p.ts_sec, usec: p.ts_usec };
                 s.first_file_idx = p.file_idx;
                 s.first_file_pos = p.file_pos;
@@ -499,7 +627,7 @@ impl Shard {
             }
             break;
         }
-        if self.slab[i as usize].is_none() {
+        if !self.live(i) {
             return;
         }
         if self.s(i).stop_spi {
@@ -516,8 +644,9 @@ impl Shard {
         s.packets[dir] += 1;
         s.bytes[dir] += p.m.pktlen as u64;
         self.stats.packets_in_sessions += 1;
-        let s = self.slab[i as usize].as_mut().expect("live session");
+        let Body::Ram(s) = &mut self.slab.get_mut(i).body else { unreachable!() };
         let packets = s.packets[0] + s.packets[1];
+        let plen = |l: u16| if cfg.enable_packet_len { Some(l) } else { None };
         if packets <= s.stop_saving as u32 {
             self.stats.written_bytes += p.m.pktlen as u64;
             if let Some(w) = self.writer.as_mut() {
@@ -531,18 +660,11 @@ impl Shard {
                 }
                 if s.last_file_num != num {
                     s.last_file_num = num;
-                    s.file_num.push(num);
-                    s.file_pos.push(-(num as i64));
-                    if cfg.enable_packet_len {
-                        s.file_len.push(0);
-                    }
+                    s.pos.push(-(num as i64), plen(0));
                 }
             }
             // without a writer (--tests): writerFileNum is always 0, so no fileId/negative markers
-            s.file_pos.push(p.file_pos as i64);
-            if cfg.enable_packet_len {
-                s.file_len.push(16u16.wrapping_add(p.m.pktlen));
-            }
+            s.pos.push(p.file_pos as i64, plen(16u16.wrapping_add(p.m.pktlen)));
             if packets >= s.max_packets as u32 || s.mid_save {
                 self.mid_save(i, p.ts_sec);
             }
