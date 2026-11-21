@@ -91,6 +91,7 @@ fn parse_frame(s: &mut Session, frame: &[u8]) {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Dnp3Tcp {
     pb: ParserBuf,
 }
@@ -133,6 +134,7 @@ impl Parser for Dnp3Tcp {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Dnp3Udp;
 
 impl Parser for Dnp3Udp {
@@ -170,6 +172,8 @@ fn udp_classify(s: &mut Session, d: &[u8], _w: usize, _uw: &'static str) {
 }
 
 pub fn init(c: &mut ParserInit) {
+    crate::spill::register_parser::<Dnp3Tcp>();
+    crate::spill::register_parser::<Dnp3Udp>();
     c.tcp("dnp3", "", 0, b"\x05\x64", tcp_classify);
     c.udp("dnp3", "", 0, b"\x05\x64", udp_classify);
     let r = &mut *c.fields;

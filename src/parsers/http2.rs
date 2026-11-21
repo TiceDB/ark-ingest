@@ -41,17 +41,22 @@ struct F {
 static ST: OnceLock<F> = OnceLock::new();
 
 #[derive(Clone, Default)]
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Stream {
     id: u32,
     ended: u8,
     md5_started: u8,
+    #[serde(with = "crate::spill::with::opt_static_str2")]
     magic: [Option<&'static str>; 2],
+    #[serde(with = "crate::spill::with::hash2")]
     md5: [Md5; 2],
+    #[serde(with = "crate::spill::with::opt_hash2")]
     sha256: [Option<Sha256>; 2],
     authority: Vec<u8>,
 }
 
 #[derive(Clone)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Http2 {
     inflater: [Option<Inflater>; 2],
     data: [Vec<u8>; 2],
@@ -385,6 +390,7 @@ fn upgrade_sub(s: &mut Session, _uw: &'static str, data: &[u8], which: usize) {
 }
 
 pub fn init(c: &mut ParserInit) {
+    crate::spill::register_parser::<Http2>();
     magic::init(c.cfg);
     c.tcp("http2", "", 0, PREFACE, classify);
     c.register_sub("http", b"http2", upgrade_sub, "");

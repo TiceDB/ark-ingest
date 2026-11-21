@@ -106,6 +106,7 @@ fn peek_total_len(d: &[u8]) -> Option<usize> {
     Some(total as usize)
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct C1222 {
     pb: ParserBuf,
 }
@@ -153,6 +154,7 @@ fn classify(s: &mut Session, d: &[u8], _w: usize, _uw: &'static str) {
 }
 
 pub fn init(c: &mut ParserInit) {
+    crate::spill::register_parser::<C1222>();
     let r = &mut *c.fields;
     let (t, fl) = (FieldType::StrGHash, flags::CNT);
     let g = "c1222";

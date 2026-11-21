@@ -147,7 +147,7 @@ fn f() -> &'static Fields {
     F.get().expect("dns fields")
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 enum SvcbVal {
     /// a parameter with an unhandled key (or a bad port length): counted, never printed
     Other,
@@ -157,7 +157,7 @@ enum SvcbVal {
     V6(Vec<[u8; 16]>),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 enum Rdata {
     None,
     A([u8; 4]),
@@ -176,22 +176,29 @@ enum Rdata {
 }
 
 #[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Answer {
     rdata: Rdata,
-    class: Option<&'static str>,
-    typ: Option<&'static str>,
+    #[serde(with = "crate::spill::with::opt_static_str")]
+    class: Option<crate::spill::with::StaticStr>,
+    #[serde(with = "crate::spill::with::opt_static_str")]
+    typ: Option<crate::spill::with::StaticStr>,
     /// None = `<root>`
     name: Option<Vec<u8>>,
     ttl: u32,
 }
 
 #[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Query {
     /// None = synthesized/empty name (`root`)
     hostname: Option<Vec<u8>>,
-    class: Option<&'static str>,
-    typ: Option<&'static str>,
-    opcode: &'static str,
+    #[serde(with = "crate::spill::with::opt_static_str")]
+    class: Option<crate::spill::with::StaticStr>,
+    #[serde(with = "crate::spill::with::opt_static_str")]
+    typ: Option<crate::spill::with::StaticStr>,
+    #[serde(with = "crate::spill::with::static_str")]
+    opcode: crate::spill::with::StaticStr,
     type_id: u16,
     class_id: u16,
     packet_uid: u16,
@@ -206,6 +213,7 @@ impl Query {
 
 /// `DNS_t`
 #[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Dns {
     query: Query,
     hosts: IndexSet<Vec<u8>>,
@@ -217,7 +225,8 @@ pub struct Dns {
     ns_ips: IndexSet<[u8; 16]>,
     mx_ips: IndexSet<[u8; 16]>,
     answers: Vec<Answer>,
-    rcode: Option<&'static str>,
+    #[serde(with = "crate::spill::with::opt_static_str")]
+    rcode: Option<crate::spill::with::StaticStr>,
     header_flags: u8,
 }
 
@@ -1176,6 +1185,7 @@ impl Dns {
 }
 
 /// `dns_tcp_parser`
+#[derive(serde::Serialize, serde::Deserialize)]
 struct DnsTcp {
     pb: ParserBuf,
 }
@@ -1217,6 +1227,7 @@ fn tcp_classify(s: &mut Session, _d: &[u8], _w: usize, _uw: &'static str) {
 }
 
 /// `dns_udp_parser` (uw = kind)
+#[derive(serde::Serialize, serde::Deserialize)]
 struct DnsUdp {
     kind: u8,
 }
@@ -1240,6 +1251,9 @@ fn udp_classify(s: &mut Session, _d: &[u8], _w: usize, uw: &'static str) {
 }
 
 pub fn init(c: &mut ParserInit) {
+    crate::spill::register_object::<Dns>();
+    crate::spill::register_parser::<DnsTcp>();
+    crate::spill::register_parser::<DnsUdp>();
     use FieldType::*;
     use flags::*;
     let parse_all = c.cfg.raw.boolean("parseDNSRecordAll", false);

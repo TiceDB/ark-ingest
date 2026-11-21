@@ -213,6 +213,7 @@ fn parse(s: &mut Session, d: &[u8]) -> ParserRc {
     ParserRc::Continue
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Snmp;
 
 impl Parser for Snmp {
@@ -246,6 +247,7 @@ fn classify(s: &mut Session, d: &[u8], _w: usize, _uw: &'static str) {
 }
 
 pub fn init(c: &mut ParserInit) {
+    crate::spill::register_parser::<Snmp>();
     c.udp("snmp", "", 0, b"\x30", classify);
     let mut d = |kind: &str, exp: &str, fr: &str, db: &str, help: &str, t: FieldType| c.fields.define("snmp", kind, exp, fr, db, help, t, flags::CNT);
     let version = d("integer", "snmp.version", "Version", "snmp.version", "SNMP Version", FieldType::IntHash);

@@ -74,6 +74,7 @@ fn parse_keyinit(s: &mut Session, data: &[u8], is_dst: bool) {
 }
 
 #[derive(Clone)]
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Ssh {
     buf: [Vec<u8>; 2],
     packets: [u16; 2],
@@ -164,6 +165,7 @@ fn classify(s: &mut Session, _d: &[u8], _w: usize, _uw: &'static str) {
 }
 
 pub fn init(c: &mut ParserInit) {
+    crate::spill::register_parser::<Ssh>();
     let r = &mut *c.fields;
     let h = FieldType::StrHash;
     let cnt = flags::CNT;
