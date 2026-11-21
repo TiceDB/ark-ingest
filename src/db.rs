@@ -245,6 +245,8 @@ pub struct DocCtx {
     pub node: String,
     /// Per stream file index: 32-byte provenance (content fingerprint of the input file), shared by shards.
     pub provenance: Provenance,
+    /// Per stream file index: `filenameOps` of that input, shared by shards.
+    pub file_ops: crate::ipconf::FileOps,
     /// Skip sessions without recorded packet positions (Arkime's non-dryrun rule).
     pub require_pos: bool,
     rand_seed: [u8; 32],
@@ -279,6 +281,7 @@ impl DocCtx {
             id_mode: self.id_mode,
             node: self.node.clone(),
             provenance: self.provenance.clone(),
+            file_ops: self.file_ops.clone(),
             require_pos: self.require_pos,
             rand_seed: seed,
             rand_ctr: 0,

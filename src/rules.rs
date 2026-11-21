@@ -5,11 +5,16 @@
 //!
 //! Deviation: Arkime parses `everyPacket` rules but never runs them; here they run for every packet of a
 //! session (BPF on the raw packet, ops on the packet's session).
+//!
+//! Reload (config.c `arkime_config_monitor_files`): the rules files are polled every `rulesReloadSeconds`
+//! (default 10 like Arkime, 0 = off); a file whose mtime advanced and whose size stayed the same for one
+//! more poll triggers a reload of all of them. The new rule set replaces the old one atomically for later
+//! lookups (old sets are kept alive, like Arkime's free-later). A reload that fails to parse keeps the old
+//! rules with an error (Arkime exits).
 
 use std::collections::{HashMap, HashSet};
 use std::mem::MaybeUninit;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
 use crate::bpf;
 use crate::config::Config;
@@ -555,14 +560,24 @@ fn bpf_rules(r: &mut Rules, cfg: &Config, key: &str, special: Special) -> Result
     Ok(())
 }
 
-static RULES: OnceLock<Rules> = OnceLock::new();
+/// Current rule set (null until `init`). Replaced sets are leaked on purpose: lookups hand out `&'static`
+/// references that may still be in use on other threads (reloads are rare).
+static RULES: AtomicPtr<Rules> = AtomicPtr::new(std::ptr::null_mut());
+static INIT: std::sync::Once = std::sync::Once::new();
+static GENERATION: AtomicU64 = AtomicU64::new(0);
 
-/// `arkime_rules_init`: load `rulesFiles` and the BPF options. Call once the field registry (incl. WISE
-/// fields) is installed.
-pub fn init(cfg: &Config) -> Result<(), String> {
-    if RULES.get().is_some() {
-        return Ok(());
-    }
+/// Number of rule sets installed so far (1 after `init`, +1 per reload).
+pub fn generation() -> u64 {
+    GENERATION.load(Ordering::Acquire)
+}
+
+fn install(r: Rules) {
+    RULES.store(Box::into_raw(Box::new(r)), Ordering::Release);
+    GENERATION.fetch_add(1, Ordering::AcqRel);
+}
+
+/// Parse `rulesFiles` and the BPF options into a new rule set.
+fn load(cfg: &Config) -> Result<Rules, String> {
     let mut r = Rules::default();
     if let Some(files) = cfg.raw.str_list("rulesFiles", None) {
         for f in files {
@@ -583,13 +598,86 @@ pub fn init(cfg: &Config) -> Result<(), String> {
     }
     bpf_rules(&mut r, cfg, "dontSaveBPFs", Special::StopPcap)?;
     bpf_rules(&mut r, cfg, "minPacketsSaveBPFs", Special::MinSave)?;
-    let _ = RULES.set(r);
-    Ok(())
+    Ok(r)
+}
+
+/// `arkime_rules_init`: load `rulesFiles` and the BPF options. Call once the field registry (incl. WISE
+/// fields) is installed. Starts the reload monitor when rules files are configured.
+pub fn init(cfg: &Config) -> Result<(), String> {
+    let mut res = Ok(());
+    INIT.call_once(|| match load(cfg) {
+        Ok(r) => {
+            install(r);
+            let files = cfg.raw.str_list("rulesFiles", None).unwrap_or_default();
+            let secs = cfg.raw.int("rulesReloadSeconds", 10, 0, 86400) as u64;
+            if !files.is_empty() && secs > 0 {
+                let cfg = cfg.clone();
+                let _ = std::thread::Builder::new().name("rules-reload".into()).spawn(move || monitor(cfg, files, secs));
+            }
+        }
+        Err(e) => res = Err(e),
+    });
+    res
+}
+
+/// (mtime, size seen at the previous poll while the mtime was newer)
+fn stat(f: &str) -> Option<(std::time::SystemTime, u64)> {
+    let m = std::fs::metadata(f).ok()?;
+    Some((m.modified().ok()?, m.len()))
+}
+
+/// `arkime_config_reload_files` for the rules files.
+fn monitor(cfg: Config, files: Vec<String>, secs: u64) {
+    let mut modify: Vec<Option<std::time::SystemTime>> = files.iter().map(|f| stat(f).map(|x| x.0)).collect();
+    let mut size: Vec<u64> = vec![0; files.len()];
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(secs));
+        let mut changed = false;
+        let mut now = Vec::with_capacity(files.len());
+        for (i, f) in files.iter().enumerate() {
+            let Some((mt, sz)) = stat(f) else {
+                println!("WARNING - Couldn't stat rules file {f}");
+                changed = false;
+                break;
+            };
+            if sz <= 1 {
+                // ignore tiny (truncated, being written) files
+                changed = false;
+                break;
+            }
+            now.push(mt);
+            if modify[i].is_none_or(|m| mt > m) {
+                if size[i] != sz {
+                    // wait until the size is stable for one poll
+                    size[i] = sz;
+                    changed = false;
+                    break;
+                }
+                changed = true;
+            }
+        }
+        if !changed || now.len() != files.len() {
+            continue;
+        }
+        match load(&cfg) {
+            Ok(r) => {
+                install(r);
+                println!("INFO - rules reloaded from {}", files.join(", "));
+            }
+            Err(e) => println!("ERROR - rules reload failed, keeping the previous rules: {e}"),
+        }
+        for i in 0..files.len() {
+            size[i] = 0;
+            modify[i] = Some(now[i]);
+        }
+    }
 }
 
 #[inline]
 fn rules() -> Option<&'static Rules> {
-    RULES.get()
+    let p = RULES.load(Ordering::Acquire);
+    // SAFETY: installed sets are never freed
+    if p.is_null() { None } else { Some(unsafe { &*p }) }
 }
 
 /// Any rules loaded at all (fast exit for the hooks).
@@ -600,7 +688,7 @@ pub fn active() -> bool {
 /// `config.fields[pos]->ruleEnabled` (only fields used by fieldSet rules need the hook).
 #[inline]
 pub fn field_set_enabled(pos: usize) -> bool {
-    match RULES.get() {
+    match rules() {
         Some(r) => r.set_enabled.get(pos).copied().unwrap_or(false),
         None => false,
     }

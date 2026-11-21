@@ -1179,6 +1179,7 @@ impl Shard {
             self.stats.dont_save_spi_packets += 1;
             return None;
         }
+        let fops = (is_new && crate::ipconf::has_filename_ops()).then(|| self.doc_ctx.file_ops.clone());
         let s = self.s(i);
         s.last_packet = TimeVal { sec: p.ts_sec, usec: p.ts_usec };
         let dir = p.m.direction as usize;
@@ -1191,6 +1192,9 @@ impl Shard {
                 s.add_tag(t);
             }
             crate::ipconf::run_extra_ops(s);
+            if let Some(f) = &fops {
+                crate::ipconf::run_filename_ops(s, f, p.file_idx);
+            }
             crate::rules::session_create(s);
         }
         // Check if the stop saving bpf filters match

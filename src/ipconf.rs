@@ -1,7 +1,8 @@
 //! `[override-ips]` / `overrideIpsFiles` (config.c + db.c `arkime_db_geo_lookup6`) and `[packet-drop-ips]` /
-//! `packetDropIpsFiles` (config.c + packet.c `ipTree4/6`), plus the global extraOps (`--op`).
+//! `packetDropIpsFiles` (config.c + packet.c `ipTree4/6`), plus the global extraOps (`--op`) and
+//! `filenameOps` (readers.c: field ops chosen by a regex on the input file name).
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock, RwLock};
 
 use crate::config::{Config, KeyFile};
 use crate::fieldops::{self, FieldOps};
@@ -188,4 +189,128 @@ pub fn geo_lookup(s: Option<&mut Session>, addr: &[u8; 16]) -> GeoInfo {
 
 pub fn has_overrides() -> bool {
     TABLES.get().is_some_and(|t| !t.overrides.is_empty())
+}
+
+// ------------------------------------------------------------------------------------- filenameOps
+
+/// One `filenameOps` entry: `FieldExpr=regex%value`, value expanded with the regex's groups.
+struct FilenameOp {
+    re: regex::Regex,
+    expand: String,
+    target: fieldops::Target,
+}
+
+static FILENAME_OPS: OnceLock<Vec<FilenameOp>> = OnceLock::new();
+
+/// Ops of each input file of a stream (by file index), applied to sessions created by that file's packets;
+/// shared by an engine and its shards.
+pub type FileOps = Arc<RwLock<Vec<Option<Arc<FieldOps>>>>>;
+
+/// readers.c `arkime_readers_start`: compile `filenameOps` (after the fields are installed).
+pub fn init_filename_ops(cfg: &Config) -> Result<(), String> {
+    if FILENAME_OPS.get().is_some() {
+        return Ok(());
+    }
+    let mut v = Vec::new();
+    for (i, e) in cfg.raw.str_list("filenameOps", Some("")).unwrap_or_default().iter().enumerate() {
+        if i >= 256 {
+            return Err("Too many filenameOps, max is 256".into());
+        }
+        let Some((exp, rest)) = e.split_once('=') else {
+            return Err(format!("Must be FieldExpr=regex%value, missing equal '{e}'"));
+        };
+        let Some((re, val)) = rest.split_once('%') else {
+            return Err(format!("Must be FieldExpr=regex%value, missing percent '{e}'"));
+        };
+        if re.is_empty() {
+            return Err(format!("Must be FieldExpr=regex%value, empty regex for '{e}'"));
+        }
+        if val.is_empty() {
+            return Err(format!("Must be FieldExpr=regex%value, empty value for '{e}'"));
+        }
+        let target = fieldops::resolve(exp).ok_or_else(|| format!("Must be FieldExpr=regex%value, Unknown field expression '{exp}'"))?;
+        let re = regex::Regex::new(re).map_err(|err| format!("Couldn't compile regex '{re}': {err}"))?;
+        v.push(FilenameOp { re, expand: val.to_string(), target });
+    }
+    let _ = FILENAME_OPS.set(v);
+    Ok(())
+}
+
+/// `g_match_info_expand_references`: `\0`-`\9`, `\g<n>`, `\g<name>`, `\\` and the usual character escapes.
+fn expand(caps: &regex::Captures<'_>, tmpl: &str) -> String {
+    let mut out = String::new();
+    let mut it = tmpl.chars().peekable();
+    while let Some(c) = it.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match it.next() {
+            Some(d @ '0'..='9') => out.push_str(caps.get(d as usize - '0' as usize).map_or("", |m| m.as_str())),
+            Some('g') if it.peek() == Some(&'<') => {
+                it.next();
+                let name: String = it.by_ref().take_while(|&c| c != '>').collect();
+                let m = match name.parse::<usize>() {
+                    Ok(n) => caps.get(n),
+                    Err(_) => caps.name(&name),
+                };
+                out.push_str(m.map_or("", |m| m.as_str()));
+            }
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('r') => out.push('\r'),
+            Some('f') => out.push('\x0c'),
+            Some('a') => out.push('\x07'),
+            Some('e') => out.push('\x1b'),
+            Some(o) => out.push(o),
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+/// Input file `idx` of a stream is `path` (matched as its real path, like reader-libpcap-file.c).
+pub fn set_input_file(t: &FileOps, idx: u32, path: &str) {
+    let Some(ops) = FILENAME_OPS.get().filter(|v| !v.is_empty()) else { return };
+    let name = std::fs::canonicalize(path).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| path.to_string());
+    let mut fo = FieldOps::new(true);
+    for op in ops {
+        if let Some(c) = op.re.captures(&name) {
+            fo.add(op.target, expand(&c, &op.expand).as_bytes());
+        }
+    }
+    let mut t = t.write().unwrap();
+    if t.len() <= idx as usize {
+        t.resize(idx as usize + 1, None);
+    }
+    t[idx as usize] = (!fo.is_empty()).then(|| Arc::new(fo));
+}
+
+/// Any `filenameOps` configured.
+#[inline]
+pub fn has_filename_ops() -> bool {
+    FILENAME_OPS.get().is_some_and(|v| !v.is_empty())
+}
+
+/// Run the filename ops of the file whose packet created `s` (packet.c, new session).
+#[inline]
+pub fn run_filename_ops(s: &mut Session, t: &FileOps, file_idx: u32) {
+    if FILENAME_OPS.get().is_none_or(|v| v.is_empty()) {
+        return;
+    }
+    let ops = t.read().unwrap().get(file_idx as usize).cloned().flatten();
+    if let Some(o) = ops {
+        o.run(s);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn expand_references() {
+        let re = regex::Regex::new("/gre-(.*)\\.pcap").unwrap();
+        let c = re.captures("/x/pcap/gre-sample.pcap").unwrap();
+        assert_eq!(super::expand(&c, "gretest-\\1"), "gretest-sample");
+        assert_eq!(super::expand(&c, "\\0|\\g<1>|\\\\|\\5"), "/gre-sample.pcap|sample|\\|");
+    }
 }
