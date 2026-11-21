@@ -198,6 +198,9 @@ pub struct Engine {
     pub provenance: Provenance,
     stuck_secs: u64,
     stuck_warned: bool,
+    stuck_until: Option<std::time::Instant>,
+    /// Times input was admitted over budget because nothing could be spilled.
+    pub over_budget_admits: u64,
     /// Time spent with admission blocked by memory pressure.
     pub blocked_ms: u64,
 }
@@ -292,6 +295,8 @@ impl Engine {
             provenance,
             stuck_secs: cfg.raw.int("stuckSeconds", 30, 1, 86400) as u64,
             stuck_warned: false,
+            stuck_until: None,
+            over_budget_admits: 0,
             blocked_ms: 0,
         };
         if n == 1 {
@@ -418,6 +423,10 @@ impl Engine {
     fn admit(&mut self, sink: &mut dyn DocSink) {
         let Some(b) = mem::budget() else { return };
         if b.pressure() < mem::Pressure::Block {
+            self.stuck_until = None;
+            return;
+        }
+        if self.stuck_until.is_some_and(|t| std::time::Instant::now() < t) {
             return;
         }
         let t0 = std::time::Instant::now();
@@ -427,6 +436,9 @@ impl Engine {
             if let Some(sh) = self.inline.as_mut() {
                 if sh.maybe_spill() > 0 {
                     last_progress = std::time::Instant::now();
+                } else if sh.spillable() == 0 {
+                    // nothing left to spill: waiting cannot help
+                    last_progress = t0 - std::time::Duration::from_secs(self.stuck_secs);
                 }
                 self.drain_inline(sink);
                 b.sample();
@@ -441,6 +453,9 @@ impl Engine {
                     last_progress = std::time::Instant::now();
                 }
                 last_used = last_used.min(u);
+                if self.shard_totals().resident == 0 {
+                    last_progress = t0 - std::time::Duration::from_secs(self.stuck_secs);
+                }
             }
             if last_progress.elapsed().as_secs() >= self.stuck_secs {
                 if !self.stuck_warned {
@@ -452,6 +467,9 @@ impl Engine {
                     );
                     self.stuck_warned = true;
                 }
+                // admit freely for a while; re-check afterwards
+                self.stuck_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(1));
+                self.over_budget_admits += 1;
                 break;
             }
         }
