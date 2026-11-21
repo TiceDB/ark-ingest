@@ -66,8 +66,8 @@ def parse_pcap(buf):
 
 
 def es_id(viewer_id):
-    """Viewer ids look like '3@<index suffix>:<es _id>'; strip that to the ES _id."""
-    return re.sub(r'^\d+@[^:]*:', '', viewer_id)
+    """Viewer ids look like '3@<index suffix>:<es _id>' (or 'x@<index>:<id>'); strip that to the ES _id."""
+    return re.sub(r'^(\d+|x)@[^:]*:', '', viewer_id)  # x@<index>:<id> for queryExtraIndices
 
 
 def get_path(doc, dotted):
@@ -85,6 +85,8 @@ class Checker:
         self.viewer = args.viewer.rstrip('/')
         self.es = args.es.rstrip('/')
         self.prefix = args.prefix.rstrip('_') + '_'
+        self.nodes = [n for n in args.node.split(',') if n]
+        self.sessions_index = args.sessions_index or f'{self.prefix}sessions3-*'
         self.http = requests.Session()
         self.http.auth = HTTPDigestAuth(args.user, args.password)
         self.http.headers['User-Agent'] = 'arkime-e2e-check'
@@ -123,7 +125,7 @@ class Checker:
 
     # -- ground truth from ES ----------------------------------------------
     def es_sessions(self):
-        idx = f'{self.prefix}sessions3-*'
+        idx = self.sessions_index
         requests.post(f'{self.es}/{idx}/_refresh', timeout=60)
         out = []
         body = {'size': 2000, '_source': SESSION_FIELDS + ['packetPos', 'fileId']}
@@ -209,8 +211,8 @@ class Checker:
                 res['error'] = f"recordsFiltered {j.get('recordsFiltered')} != {len(truth)}"
             elif got != sorted(want.values()):
                 res['error'] = f"ipProtocol facet {summary.get('ipProtocol')} != ES {want}"
-            elif not any(b[0] == self.args.node for b in summary.get('node', [])):
-                res['error'] = 'node facet missing our node'
+            elif not all(any(b[0] == n for b in summary.get('node', [])) for n in self.nodes):
+                res['error'] = f'node facet missing one of our nodes {self.nodes}'
             return res
         return self.record('spiview', run)
 
@@ -261,16 +263,20 @@ class Checker:
             if r.status_code != 200:
                 return {'error': f'HTTP {r.status_code} {r.text[:200]}'}
             data = r.json().get('data', [])
-            mine = [d for d in data if d.get('nodeName') == self.args.node]
-            if not mine:
-                return {'error': f'node {self.args.node} not in /api/stats ({[d.get("nodeName") for d in data]})'}
-            d = mine[0]
-            res = {'totalPackets': d.get('totalPackets'), 'totalSessions': d.get('totalSessions')}
-            r2 = self.vget('/api/dstats', {'nodeName': self.args.node, 'interval': 60, 'name': 'deltaPackets',
-                                           'start': 0, 'stop': int(time.time()) + 3600})
-            res['dstats_http'] = r2.status_code
-            if r2.status_code != 200:
-                res['error'] = f'/api/dstats HTTP {r2.status_code}'
+            res = {}
+            for node in self.nodes:
+                mine = [d for d in data if d.get('nodeName') == node]
+                if not mine:
+                    return {'error': f'node {node} not in /api/stats ({[d.get("nodeName") for d in data]})'}
+                d = mine[0]
+                key = '' if len(self.nodes) == 1 else f'{node}.'
+                res[key + 'totalPackets'] = d.get('totalPackets')
+                res[key + 'totalSessions'] = d.get('totalSessions')
+                r2 = self.vget('/api/dstats', {'nodeName': node, 'interval': 60, 'name': 'deltaPackets',
+                                               'start': 0, 'stop': int(time.time()) + 3600})
+                res[key + 'dstats_http'] = r2.status_code
+                if r2.status_code != 200:
+                    res['error'] = f'/api/dstats {node} HTTP {r2.status_code}'
             return res
         return self.record('stats', run)
 
@@ -279,21 +285,48 @@ class Checker:
             r = self.vget('/api/files', {'length': 10000, 'sortField': 'num', 'desc': 'false'})
             if r.status_code != 200:
                 return {'error': f'HTTP {r.status_code} {r.text[:200]}'}
-            data = [d for d in r.json().get('data', []) if d.get('node') == self.args.node]
+            data = [d for d in r.json().get('data', []) if d.get('node') in self.nodes]
             files = sorted([{'name': d['name'].rsplit('/', 1)[-1], 'packets': d.get('packets'),
                              'sessionsStarted': d.get('sessionsStarted'),
                              'sessionsPresent': d.get('sessionsPresent'),
                              'filesize': d.get('filesize'), 'locked': d.get('locked')} for d in data],
                            key=lambda x: x['name'])
             res = {'count': len(data), 'files': files}
-            want_nums = {fid for s in truth for fid in (s.get('fileId') or [])}
-            got_nums = {d.get('num') for d in data}
-            if len(data) != len([f for f in es_files if f.get('node') == self.args.node]):
+            want_nums = {(s['node'], fid) for s in truth for fid in (s.get('fileId') or [])}
+            got_nums = {(d.get('node'), d.get('num')) for d in data}
+            if len(data) != len([f for f in es_files if f.get('node') in self.nodes]):
                 res['error'] = f'/api/files lists {len(data)} files, ES files index has {len(es_files)}'
             elif not want_nums <= got_nums:
                 res['error'] = f'session fileIds not listed: {sorted(want_nums - got_nums)[:10]}'
             return res
         return self.record('files', run)
+
+    def check_absent_nodes(self, absent, time_range):
+        """After a per-interface delete: the viewer shows nothing of these nodes, ES holds nothing."""
+        def run():
+            res = {}
+            for node in absent:
+                r = self.vget('/api/sessions', {'startTime': time_range[0], 'stopTime': time_range[1],
+                                                'bounding': 'either', 'expression': f'node == {node}', 'length': 10})
+                j = r.json()
+                stats = [d for d in self.vget('/api/stats', {'length': 1000}).json().get('data', [])
+                         if d.get('nodeName') == node]
+                files = [d for d in self.vget('/api/files', {'length': 10000}).json().get('data', [])
+                         if d.get('node') == node]
+                q = {'query': {'term': {'node': node}}}
+                es_sess = requests.post(f'{self.es}/{self.sessions_index}/_count', json=q, timeout=60).json().get('count')
+                es_files = requests.post(f'{self.es}/{self.prefix}files/_count', json=q, timeout=60).json().get('count')
+                es_seq = requests.get(f'{self.es}/{self.prefix}sequence/_doc/fn-{node}', timeout=60).json().get('found')
+                es_stats = requests.get(f'{self.es}/{self.prefix}stats/_doc/{node}', timeout=60).json().get('found')
+                es_dstats = requests.post(f'{self.es}/{self.prefix}dstats/_count',
+                                          json={'query': {'term': {'nodeName': node}}}, timeout=60).json().get('count')
+                res[node] = got = {'viewer_sessions': j.get('recordsFiltered'), 'viewer_stats': len(stats),
+                                   'viewer_files': len(files), 'es_sessions': es_sess, 'es_files': es_files,
+                                   'es_sequence': es_seq, 'es_stats': es_stats, 'es_dstats': es_dstats}
+                if any(got[k] for k in got):
+                    res['error'] = f'node {node} still present: {got}'
+            return res
+        return self.record('absent_nodes', run)
 
     def check_fields(self):
         def run():
@@ -339,6 +372,16 @@ class Checker:
 
         tag2 = tag + 'q'
 
+        def wait_count(expr, want):
+            # The viewer refreshes only <prefix>sessions2*/3* after tagging; indices from
+            # queryExtraIndices show the change after their refresh_interval (--tag-wait).
+            deadline = time.time() + self.args.tag_wait
+            while True:
+                n, ids, j = count(expr)
+                if n == want or time.time() >= deadline:
+                    return n, ids, j
+                time.sleep(2)
+
         def cleanup():
             r = self.vpost_json('/api/sessions/removetags', {'date': -1, 'expression': f'tags == {tag} || tags == {tag2}'},
                                 {'tags': f'{tag},{tag2}'})
@@ -357,8 +400,10 @@ class Checker:
             j = r.json() if r.headers.get('content-type', '').startswith('application/json') else {}
             if r.status_code != 200 or not j.get('success'):
                 return {'error': f'addtags by id: HTTP {r.status_code} {r.text[:200]}'}
-            n, ids, _ = count(f'tags == {tag}')
+            t_tag = time.time()
+            n, ids, _ = wait_count(f'tags == {tag}', 1)
             res['by_id'] = n
+            res['visible_after_s'] = round(time.time() - t_tag, 1)
             if n != 1 or [es_id(i) for i in ids] != [s0['id']]:
                 return {'error': f'tag by id read back {n} sessions {ids[:3]}'}
             vid = self.viewer_ids.get(s0['id'], s0['id'])
@@ -371,13 +416,13 @@ class Checker:
                                     {'tags': tag2})
                 if r.status_code != 200 or not r.json().get('success'):
                     return {'error': f'addtags by query: HTTP {r.status_code} {r.text[:200]}'}
-                n2, _, _ = count(f'tags == {tag2}')
+                n2, _, _ = wait_count(f'tags == {tag2}', udp)
                 res['by_query'] = n2
                 if n2 != udp:
                     return {'error': f'tag by query read back {n2}, expected {udp} udp sessions'}
             # 3) clean up so reruns are idempotent
             res['removetags_http'] = cleanup()
-            n3, _, _ = count(f'tags == {tag} || tags == {tag2}')
+            n3, _, _ = wait_count(f'tags == {tag} || tags == {tag2}', 0)
             if n3:
                 return {'error': f'removetags left {n3} tagged sessions'}
             return res
@@ -501,6 +546,8 @@ class Checker:
         self.check_files(truth, es_files)
         self.check_fields()
         self.check_sessions_list(truth, time_range)
+        if a.absent_nodes:
+            self.check_absent_nodes([n for n in a.absent_nodes.split(',') if n], time_range)
         self.check_spiview(truth)
         self.check_connections(truth)
         self.check_unique(truth)
@@ -542,7 +589,12 @@ def main():
     ap.add_argument('--es', default='http://localhost:9200')
     ap.add_argument('--prefix', required=True)
     ap.add_argument('--out', required=True)
-    ap.add_argument('--node', default='e2e')
+    ap.add_argument('--node', default='e2e', help='node name(s) the data was written with, comma separated')
+    ap.add_argument('--sessions-index', help="ES ground-truth index pattern (default <prefix>_sessions3-*), "
+                    "e.g. 'p_g*_sessions3-*' for ark-ingest indexMode=grouped")
+    ap.add_argument('--tag-wait', type=float, default=0,
+                    help='seconds to wait for tag changes to become searchable (queryExtraIndices indices)')
+    ap.add_argument('--absent-nodes', default='', help='comma separated nodes that must be gone (after a delete)')
     ap.add_argument('--user', default='admin')
     ap.add_argument('--password', default='admin')
     ap.add_argument('--sample', type=int, default=200)

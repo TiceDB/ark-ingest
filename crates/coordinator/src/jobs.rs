@@ -198,22 +198,52 @@ pub async fn run_jobs_once(st: &AppState) -> Result<usize> {
     Ok(finished)
 }
 
-/// Sessions indices that may hold documents of this interface.
-async fn session_indices(st: &AppState, tx: &Transaction<'_>, iface: &str) -> Result<String> {
+/// Groups an interface ever belonged to, each with "dedicated": no other interface that may still
+/// have documents there (an existing interface, or one without a completed delete) was ever a member.
+async fn group_plan(tx: &Transaction<'_>, iface: &str) -> Result<Vec<(i32, bool)>> {
+    let rows = tx
+        .query(
+            "SELECT g.group_no, NOT EXISTS (
+                 SELECT 1 FROM interface_groups o
+                 WHERE o.group_no = g.group_no AND o.interface_id <> $1
+                   AND (EXISTS (SELECT 1 FROM interfaces i WHERE i.id = o.interface_id)
+                        OR NOT EXISTS (SELECT 1 FROM interface_tombstones t WHERE t.interface_id = o.interface_id)))
+             FROM (SELECT DISTINCT group_no FROM interface_groups WHERE interface_id = $1) g ORDER BY 1",
+            &[&iface],
+        )
+        .await?;
+    Ok(rows.iter().map(|r| (r.get(0), r.get(1))).collect())
+}
+
+/// Sessions index patterns to `_delete_by_query` (comma separated, may be empty) and the index groups
+/// whose indices are dropped instead (grouped mode, dedicated groups).
+async fn session_indices(st: &AppState, tx: &Transaction<'_>, iface: &str) -> Result<(String, Vec<i32>)> {
     let p = &st.cfg.elasticsearch.prefix;
-    if st.cfg.index_mode == IndexMode::Grouped {
-        let rows = tx
-            .query("SELECT DISTINCT group_no FROM interface_groups WHERE interface_id = $1 ORDER BY 1", &[&iface])
-            .await?;
-        if !rows.is_empty() {
-            let v: Vec<String> = rows
-                .iter()
-                .map(|r| format!("{}sessions3-*", naming::group_index_prefix(p, r.get(0))))
-                .collect();
-            return Ok(v.join(","));
+    let shared = format!("{p}sessions3-*");
+    if st.cfg.index_mode != IndexMode::Grouped {
+        return Ok((shared, vec![]));
+    }
+    let plan = group_plan(tx, iface).await?;
+    if plan.is_empty() {
+        return Ok((shared, vec![]));
+    }
+    let mut dbq = vec![];
+    let mut drop = vec![];
+    for (g, dedicated) in plan {
+        if dedicated && st.cfg.jobs.drop_dedicated_groups {
+            drop.push(g);
+        } else {
+            dbq.push(group_pattern(p, g));
         }
     }
-    Ok(format!("{p}sessions3-*"))
+    if st.cfg.jobs.delete_include_shared_indices {
+        dbq.push(shared);
+    }
+    Ok((dbq.join(","), drop))
+}
+
+fn group_pattern(prefix: &str, g: i32) -> String {
+    format!("{}sessions3-*", naming::group_index_prefix(prefix, g))
 }
 
 /// Returns Ok(true) when the job is complete.
@@ -247,11 +277,46 @@ async fn delete_step(st: &AppState, tx: &Transaction<'_>, iface: &str, params: &
                 )
                 .await?;
                 progress["waiting_for"] = Value::Null;
-                progress["indices"] = json!(session_indices(st, tx, iface).await?);
+                let (indices, drop) = session_indices(st, tx, iface).await?;
+                progress["indices"] = json!(indices);
+                progress["drop_groups"] = json!(drop);
+                progress["phase"] = json!("drop");
+            }
+            "drop" => {
+                let groups: Vec<i32> = progress["drop_groups"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|g| g.as_i64().map(|g| g as i32)).collect())
+                    .unwrap_or_default();
+                if !groups.is_empty() {
+                    // Serialise with group assignment, then re-check: a group that gained a member
+                    // falls back to _delete_by_query.
+                    tx.execute("SELECT pg_advisory_xact_lock($1)", &[&crate::interfaces::GROUP_LOCK]).await?;
+                    let plan = group_plan(tx, iface).await?;
+                    let mut dropped = vec![];
+                    let mut indices = progress["indices"].as_str().unwrap_or_default().to_string();
+                    for g in groups {
+                        let gp = naming::group_index_prefix(p, g);
+                        if plan.contains(&(g, true)) {
+                            let base = format!("{gp}sessions3-");
+                            let names: Vec<String> =
+                                es.indices(&format!("{base}*")).await?.into_iter().filter(|n| n.starts_with(&base)).collect();
+                            es.delete_indices(&names).await?;
+                            dropped.extend(names);
+                        } else {
+                            indices = if indices.is_empty() { group_pattern(p, g) } else { format!("{},{indices}", group_pattern(p, g)) };
+                        }
+                    }
+                    progress["indices"] = json!(indices);
+                    progress["indices_dropped"] = json!(dropped);
+                }
                 progress["phase"] = json!("sessions");
             }
             "sessions" => {
                 let indices = progress["indices"].as_str().unwrap_or_default().to_string();
+                if indices.is_empty() {
+                    progress["phase"] = json!("aux");
+                    continue;
+                }
                 if let Some(task) = progress["task"].as_str().map(String::from) {
                     let Some(t) = es.task(&task).await? else {
                         if let Some(s) = es.task_status(&task).await? {
@@ -284,6 +349,12 @@ async fn delete_step(st: &AppState, tx: &Transaction<'_>, iface: &str, params: &
                             "{remaining} session documents remain after {runs} delete_by_query runs"
                         );
                         continue; // submit again
+                    }
+                    if st.cfg.jobs.expunge_deletes && progress["sessions_deleted"].as_i64().unwrap_or(0) > 0 {
+                        match es.expunge_deletes_async(&indices).await {
+                            Ok(t) => progress["expunge_task"] = json!(t),
+                            Err(e) => progress["expunge_error"] = json!(format!("{e:#}")),
+                        }
                     }
                     progress["phase"] = json!("aux");
                 } else {
