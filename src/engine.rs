@@ -121,18 +121,46 @@ pub fn python_finish() -> Option<String> {
     None
 }
 
+/// Per input file results (Arkime `offlineInfo` lastPackets/lastBytes/lastPacketTime).
+#[derive(Default, Debug, Clone)]
+pub struct FileResult {
+    pub records: u64,
+    pub bytes: u64,
+    pub last_ts: Option<(i64, i64)>,
+}
+
+/// Totals over the whole stream.
+#[derive(Default, Debug, Clone)]
+pub struct StreamTotals {
+    pub packets_read: u64,
+    pub bytes_read: u64,
+    pub skipped_oversize: u64,
+    pub truncated_tail_bytes: u64,
+    pub read_errors: u64,
+}
+
 pub struct Engine {
     pub cfg: Arc<Config>,
     pub decoder: Decoder,
     pub shard: Shard,
     pending: Vec<Packet>,
+    pub totals: StreamTotals,
+    /// Called every few thousand packets and at the end of each file (stats publishing).
+    pub tick: Option<Box<dyn FnMut(&Engine)>>,
 }
 
 impl Engine {
     pub fn new(cfg: Config) -> Result<Engine, String> {
         init_globals(&cfg)?;
         let cfg = Arc::new(cfg);
-        Ok(Engine { decoder: Decoder::new(cfg.clone()), shard: Shard::new(cfg.clone()), cfg, pending: Vec::new() })
+        Ok(Engine {
+            decoder: Decoder::new(cfg.clone()),
+            shard: Shard::new(cfg.clone()),
+            cfg,
+            pending: Vec::new(),
+            totals: StreamTotals::default(),
+            tick: None,
+        })
     }
 
     fn drain(&mut self, sink: &mut dyn DocSink) {
@@ -153,31 +181,53 @@ impl Engine {
     }
 
     /// Process a whole file as part of the current stream (sessions continue across files).
-    pub fn file(&mut self, path: &str, file_idx: u32, sink: &mut dyn DocSink) -> Result<(), String> {
+    pub fn file(&mut self, path: &str, file_idx: u32, sink: &mut dyn DocSink) -> Result<FileResult, String> {
         let mut r = PcapReader::open(path).map_err(|e| format!("{path}: {e}"))?;
-        self.stream(&mut r, file_idx, sink);
+        let mut res = self.stream(&mut r, file_idx, sink);
         let st = &r.stats;
         if let Some(e) = &st.error {
             eprintln!("WARNING - {path}: {e}");
+            self.totals.read_errors += 1;
         }
         if st.truncated_tail_bytes > 0 {
             eprintln!("WARNING - {path}: dropped {} bytes of truncated tail", st.truncated_tail_bytes);
         }
-        Ok(())
+        self.totals.skipped_oversize += st.skipped_oversize;
+        self.totals.truncated_tail_bytes += st.truncated_tail_bytes;
+        res.bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        self.run_tick();
+        Ok(res)
+    }
+
+    fn run_tick(&mut self) {
+        if let Some(mut t) = self.tick.take() {
+            t(self);
+            self.tick = Some(t);
+        }
     }
 
     /// Process every record of an already opened reader.
-    pub fn stream(&mut self, r: &mut PcapReader, file_idx: u32, sink: &mut dyn DocSink) {
+    pub fn stream(&mut self, r: &mut PcapReader, file_idx: u32, sink: &mut dyn DocSink) -> FileResult {
         r.read_truncated_packets = self.cfg.read_truncated_packets;
+        let mut res = FileResult::default();
         while let Some(rec) = r.next_record() {
+            res.records += 1;
+            res.last_ts = Some((rec.ts_sec, rec.ts_usec));
+            self.totals.packets_read += 1;
+            self.totals.bytes_read += rec.data.len() as u64;
             let p = Packet::new(rec.data, rec.ts_sec, rec.ts_usec, rec.pos, file_idx, rec.dlt);
             self.packet(p, sink);
+            if res.records & 0xfff == 0 {
+                self.run_tick();
+            }
         }
+        res
     }
 
     /// End of stream: save all sessions.
     pub fn finish(&mut self, sink: &mut dyn DocSink) {
         self.shard.flush();
         self.drain(sink);
+        self.run_tick();
     }
 }

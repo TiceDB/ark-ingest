@@ -22,6 +22,11 @@ The Arkime C sources at `da152a668` are the spec; every module names the C file 
 | `json.rs` | `db.c` | `js0n` string escaping (latin-1 fallback for invalid UTF-8) |
 | `parsers/` | `parsers.c` + parsers | Classifier/parser framework and protocol parsers |
 | `engine.rs` | `main.c` | Wiring: reader -> decoder -> shard -> `DocSink`; global init |
+| `esout.rs` | `db.c`, `writer-inplace.c` | ES mode: template check, fields load/register (`arkime_fields.tsv`), sequence, in-place files docs, session sink (`crates/es-sink`), stats/dstats thread; dry-run sink |
+
+Modes (`main.rs`): `--tests` (Arkime test JSON), `--dryrun` (ES documents built and discarded), default ES.
+In ES/dry-run modes `Shard::writer` (`PcapWriter`) adds `-fileNum` markers/`fileId` and creates the files doc
+at an input file's first written packet; `Shard::doc_ctx` makes ids (`idMode`) and counts saved docs.
 
 Data flow: `PcapReader::next_record` -> `Decoder::batch` (may hold fragments) -> for each ready packet
 `Shard::process_commands` (timeouts, exactly once per packet like an Arkime packet thread) then

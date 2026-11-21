@@ -9,6 +9,7 @@ pub mod corefields;
 pub mod db;
 pub mod decode;
 pub mod engine;
+pub mod esout;
 pub mod packet;
 pub mod parsers;
 #[cfg(feature = "python")]

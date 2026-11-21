@@ -13,23 +13,44 @@
   SCTP, ESP (trackESP), ARP, ES-IS, IS-IS, OSPF, IGMP, PIM, LLDP, XID, DHCP/DHCPv6.
 - Fields/documents: registry, all value types, JSON byte format, GEO/ASN/RIR, OUI, community_id, index rotation.
 - Parser framework + ports: `misc`, `gtp` (control classifier), `bgp`, `dhcp`.
+- Telecom group: `sip`, `stun`, `diameter`, `m3ua` (+ `tcap` sccp/tcap sub-parser, `camel`), `radius`, `pana`, `snmp`,
+  `isakmp`, `ntp`, `ptp`, `nfs`, `rpc`, `tftp` (all their field groups 100% on the corpus).
+- TLS group: `tls` (JA3/JA3S/JA4/JA4_r, SNI, record merging), `certs` (cert object), `dtls`, `quic` (gQUIC CHLO, fbzero,
+  IETF Initial decryption), `ssh` (HASSH), `openvpn`; named functions tls_process_client_hello/server_hello/
+  server_certificate/single_certificate. Only remaining tls/cert diff: smtp-starttls (needs the smtp parser).
 - Windows group: `smb`, `dcerpc` (+ "dcerpc" sub-parser registry of interface UUIDs), `krb5`, `ldap`, `rdp` (+ rdpudp),
   `tds`, `mysql`, `postgresql`, `oracle`; shared helpers `parsers/util/asn1.rs` (BER + `Bsb` cursor + parse_time)
   and `parsers/util/ntlm.rs` (NTLMSSP decode, base64 variant, UCS-2/UTF-16LE conversion).
+- ICS group: `modbus`, `bacnet`, `enip` (+ `cip` protocol), `dnp3`, `s7comm` (+ `s7comm-plus`), `synchrophasor`,
+  `c1222`, `opcua`, `mqtt`, `adb`; shared helper `parsers/util/bsb.rs` (BSB reader with C error semantics);
+  named-function registry `ParserInit::add_named_func` / `parsers::call_named_func` (opcua -> "tls_process_single_certificate").
+  ARP/ES-IS/IS-IS/OSPF/IGMP/PIM/LLDP/XID/ESP/AH were already complete in the core (no separate parser files).
 - CLI `--tests` output, multiple `-r` files as one stream; `scripts/parity.sh`.
 - Tests: reader, JSON escaping, session ids, decode, gmtime; fuzz-style garbled/truncated corpus test; multi-file stream test.
 
 ## Python host (Phase 4, `src/python`, cargo feature `python`, default on)
 - `arkime`, `arkime_session`, `arkime_packet` with the API 608 surface; scripts load from `parsersDir` and `plugins=`;
   `disablePython` (default true), `-o key=value` CLI overrides; `pythonMode=single` only.
-- Parity: `oracle/python/run.sh compare` -> 28/28 files / 64 sessions identical to Arkime capture with Python enabled
-  (Arkime's tests/plugins/python*.py on the python.t pcaps, plus 4 own parsers in `oracle/python/plugins`).
+- Parity: `oracle/python/run.sh compare` -> 28/28 files / 64 sessions / 4010 values identical to Arkime capture with
+  Python enabled (Arkime's tests/plugins/python*.py on the python.t pcaps, plus 4 own parsers in `oracle/python/plugins`).
+  `oracle/python/python.ini` = compare.ini + pluginsDir + `disableParsers` for the C parsers not yet ported
+  (dns, ftp, imap, irc, nbns, pop3, smtp, ssdp); shrink that list (and rerun `run.sh golden`) as they land.
 - `cargo test --test python_host`: python.t assertions + hazard script (`tests/python/pyhazard.py`).
 - Python heap accounting (`python::python_heap_bytes()`, final `python:` stats line on stdout).
 - Quick single runs on bench-data/mixed.pcap (481 MB, 2-core box shared with other jobs, wall time noisy):
   Python off: user 7.88 s, RSS 86.9 MB; trivial TCP "GET " classifier (20k calls): user 8.01 s (+1.6%), RSS 95.5 MB
   (+8.6 MB, Python heap 3.75 MB); worst case parser on every TCP/UDP session (210k calls): user 9.26 s (+17%), RSS 94.8 MB.
 - Next: `per-shard-subinterpreters` / `free-threaded` modes, getters of ported parsers (dns.host, cert.alt).
+
+## ES output (done)
+- `ark-ingest -c X -n N -r F...` writes to ES like capture: template version check (>= 83), fields load +
+  registration, `fn-<node>` sequence (seeded at 100), in-place files docs (refresh before sessions, reliable
+  close update), session bulk through `crates/es-sink` (`create`, 409 = dup), stats every 2 s + dstats.
+- `--dryrun` builds identical docs and discards them; `--stats-json <path>` + final accounting line
+  (`packets_read = packets_in_sessions + Σ discards`, docs ok/dup/dead-lettered; exit 4 on dead letters).
+- e2e (stock viewer, 10 pcaps/19 sessions): upstream vs ark-ingest 0 hard differences, also with gap0;
+  remaining soft diffs are protocol values of unported parsers. Re-ingest of the same pcaps: 19/19 dup,
+  doc count unchanged. bench scan.pcap ES mode: exactly 500000 docs.
 
 ## Parity (198 corpus pcaps, 905 golden sessions)
 - Overall: 904/905 sessions matched, 0 extra; field values 45605/54135 = 84.24%; 32/198 files identical.
@@ -40,13 +61,17 @@
 - All remaining protocol/tags/user differences come from unported parsers.
 
 ## Unported parser groups (golden field values affected)
-http 3027, tls 806, email/smtp 532, dcerpc 198, dns 178, ntlm 158, stun 151, sip 148, mqtt 138, snmp 130, adb 116,
+tls 806, email/smtp 532, dcerpc 198, dns 178, ntlm 158, stun 151, sip 148, mqtt 138, snmp 130, adb 116,
 smb 114, isakmp 104, bacnet 82, nbns 80, diameter 78, cert 76, radius 70, synchrophasor 70, modbus 66, enip 62,
 ntp 54, ssh 54, socks 52, s7comm 52, camel 40, sccp 40, c1222 36, krb5 34, dnp3 32, ldap 30, quic 28, ssdp 28,
 m3ua 28, websocket 25, irc 20, postgresql 20, ftp 20, tcap 20, opcua 16, tftp 12, pana 12, oracle 12, mysql 11,
 ptp 8, rdp 8 (+ protocol 1208, tags 164, user 70 values spread over these).
 
+## Ported groups
+- http (http, http2, websocket, socks): all http/websocket/socks values match except `http.host` values the
+  tls parser adds from SNI (tls is unported). Shared helpers: util/http_parser.rs, util/hpack.rs, util/magic.rs, util/glib.rs.
+
 ## Next
 - Port protocol parsers against `src/parsers` (see ARCHITECTURE.md), starting with http, tls/certs, dns, smtp.
 - Shared parser helpers: ASN.1 BER, NTLM decode, basic magic sniffing.
-- Multi-shard threading, ES sink, ledger/checkpoints (later phases of PLAN.md).
+- Multi-shard threading, ledger/checkpoints, rewrite mode for pcapng/compressed inputs (later phases of PLAN.md).
