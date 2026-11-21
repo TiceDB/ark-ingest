@@ -517,6 +517,8 @@ def test_finalize():
         # max-wait: no final flag; the stream waits with held sessions, then the coordinator finalizes it
         for p in parts:
             env.submit('mw', p)
+        r = requests.patch(f'{env.url}/v1/interfaces/mw', json={'max_wait_seconds': 8})
+        assert r.ok, r.text
         env.start_worker('w-mw', '--max-files', '1')
         t0 = time.time()
         held = None
