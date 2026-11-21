@@ -8,3 +8,8 @@
 - Cause: bulk requests time out (10 s) against a busy single-node ES; capture retries `esMaxRetries` (2)
   times on response code 0, then drops the bulk (capture/http.c:433, db.c:408-426).
 - Loss is silent and non-deterministic.
+
+## 2026-11-21 Ground truth (bench/ground-truth.json, upstream capture --tests)
+- scan 500,000 sessions; mixed 369,164 sessions (178,328 mid-save segments); bulk 48 docs.
+- scan5 (2.5M one-packet SYN flows): upstream capture was SIGKILLed (OOM) twice at ~927k open sessions,
+  ~11 s in, on an 11 GB machine (ES + a compile job also running). No output at all was produced.
