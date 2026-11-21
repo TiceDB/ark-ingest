@@ -1,0 +1,347 @@
+#!/usr/bin/env python3
+"""Deterministic NetFlow v5 / v9 / IPFIX / sFlow v5 export generator for ark-ingest flow tests.
+
+Writes classic pcaps (Ethernet/IPv4/UDP, exporter -> collector) whose UDP payloads are export
+datagrams, plus a JSON ground truth of the flows they describe.
+
+  flowgen.py OUTDIR [--flows N] [--seed S]
+    OUTDIR/netflow5.pcap  exporter 192.0.2.1 -> 192.0.2.100:2055
+    OUTDIR/netflow9.pcap  exporter 192.0.2.2 -> :2055 (templates, options template, IPv6, a data set
+                          sent before its template on source id 2)
+    OUTDIR/ipfix.pcap     exporter 192.0.2.3 -> :4739 (templates, options template w/ systemInitTime,
+                          sysUpTime-relative times, varlen + enterprise fields, RFC 5103 biflow)
+    OUTDIR/sflow.pcap     agent 192.0.2.4 -> :6343 (flow samples w/ raw Ethernet headers, expanded
+                          samples, sampled-IPv4 records, counter samples), sampling rate 100
+    OUTDIR/truth.json     the generated flows
+"""
+import argparse
+import ipaddress
+import json
+import random
+import struct
+
+T0 = 1700000000  # 2023-11-14T22:13:20Z
+COLLECTOR = '192.0.2.100'
+
+
+def ip4(s):
+    return ipaddress.IPv4Address(s).packed
+
+
+def ip6(s):
+    return ipaddress.IPv6Address(s).packed
+
+
+def csum(data):
+    if len(data) % 2:
+        data += b'\0'
+    s = sum(struct.unpack('!%dH' % (len(data) // 2), data))
+    s = (s >> 16) + (s & 0xffff)
+    s += s >> 16
+    return (~s) & 0xffff
+
+
+class Pcap:
+    def __init__(self, path):
+        self.f = open(path, 'wb')
+        self.f.write(struct.pack('<IHHiIII', 0xa1b2c3d4, 2, 4, 0, 0, 65535, 1))
+
+    def frame(self, ts_ms, data):
+        self.f.write(struct.pack('<IIII', ts_ms // 1000, (ts_ms % 1000) * 1000, len(data), len(data)))
+        self.f.write(data)
+
+    def udp(self, ts_ms, src, dst, sport, dport, payload, ident=[0]):
+        ident[0] += 1
+        udp = struct.pack('!HHHH', sport, dport, 8 + len(payload), 0) + payload
+        iph = struct.pack('!BBHHHBBH4s4s', 0x45, 0, 20 + len(udp), ident[0] & 0xffff, 0, 64, 17, 0, ip4(src), ip4(dst))
+        iph = iph[:10] + struct.pack('!H', csum(iph)) + iph[12:]
+        eth = bytes.fromhex('00d02bd17600') + bytes.fromhex('001122334401') + b'\x08\x00'
+        self.frame(ts_ms, eth + iph + udp)
+
+    def close(self):
+        self.f.close()
+
+
+# ---------------------------------------------------------------------------- flows
+def make_flows(n, seed):
+    """A list of unidirectional flow records (dicts). Reverse halves carry 'rev_of'."""
+    rnd = random.Random(seed)
+    fl = []
+
+    def add(src, dst, sp, dp, proto, pk, by, first, last, flags=0, v6=False, rev=None):
+        f = dict(src=src, dst=dst, sport=sp, dport=dp, proto=proto, packets=pk, bytes=by,
+                 first=T0 * 1000 + first, last=T0 * 1000 + last, flags=flags, v6=v6)
+        fl.append(f)
+        if rev:
+            pk2, by2, fl2 = rev
+            rsp, rdp = (0, 0) if proto in (1, 58) else (dp, sp)   # ICMP echo reply: type 0 code 0
+            fl.append(dict(src=dst, dst=src, sport=rsp, dport=rdp, proto=proto, packets=pk2, bytes=by2,
+                           first=f['first'] + 3, last=max(f['first'] + 3, f['last'] - 1), flags=fl2, v6=v6, rev_of=len(fl) - 1))
+
+    add('10.1.0.1', '93.184.216.34', 40000, 80, 6, 10, 1500, 0, 2500, 0x1b, rev=(8, 9000, 0x1b))
+    add('10.1.0.2', '8.8.8.8', 53000, 53, 17, 1, 74, 100, 100, rev=(1, 120, 0))
+    add('10.1.0.3', '1.1.1.1', 0, 0x0800, 1, 4, 336, 200, 3200, rev=(4, 336, 0))   # echo request/reply
+    add('10.1.0.4', '10.2.0.1', 5555, 22, 6, 1, 60, 300, 300, 0x02)                 # scan, no reverse
+    add('10.1.0.5', '10.2.0.9', 0, 0, 47, 20, 4000, 400, 9000, rev=(20, 4100, 0))   # GRE
+    add('2001:db8::1', '2001:db8::2', 443, 50000, 6, 30, 40000, 500, 7000, 0x18, v6=True, rev=(25, 2000, 0x18))
+    for i in range(n):
+        src = '10.%d.%d.%d' % (10 + i % 5, (i // 5) % 250, 1 + i % 250)
+        dst = '172.16.%d.%d' % (i % 200, 1 + (i * 7) % 250)
+        proto = rnd.choice([6, 6, 17])
+        sp, dp = 1024 + rnd.randrange(60000), rnd.choice([80, 443, 53, 25, 8080, 123])
+        pk = 1 + rnd.randrange(50)
+        first = 1000 + i * 37
+        last = first + rnd.randrange(20000)
+        rev = (1 + rnd.randrange(50), 0, 0x1a) if rnd.random() < 0.6 else None
+        if rev:
+            rev = (rev[0], rev[0] * (60 + rnd.randrange(1400)), rev[2] if proto == 6 else 0)
+        add(src, dst, sp, dp, proto, pk, pk * (60 + rnd.randrange(1400)), first, last, 0x1b if proto == 6 else 0, rev=rev)
+    return fl
+
+
+def v4_flows(flows):
+    return [f for f in flows if not f['v6']]
+
+
+# ---------------------------------------------------------------------------- NetFlow v5
+def netflow5(flows, path):
+    pc = Pcap(path)
+    up0 = 3_600_000  # router booted one hour before T0
+    recs = v4_flows(flows)
+    seq = 0
+    for i in range(0, len(recs), 30):
+        chunk = recs[i:i + 30]
+        export_ms = max(f['last'] for f in chunk) + 1000
+        uptime = up0 + export_ms - T0 * 1000
+        hdr = struct.pack('!HHIIIIBBH', 5, len(chunk), uptime, export_ms // 1000, (export_ms % 1000) * 1_000_000, seq, 0, 1, 0)
+        body = b''
+        for f in chunk:
+            first = uptime - (export_ms - f['first'])
+            last = uptime - (export_ms - f['last'])
+            body += struct.pack('!4s4s4sHHIIIIHHBBBBHHBBH', ip4(f['src']), ip4(f['dst']), ip4('192.0.2.254'), 1, 2,
+                                f['packets'], f['bytes'], first, last, f['sport'], f['dport'], 0, f['flags'],
+                                f['proto'], 0, 64512, 64513, 24, 24, 0)
+        seq += len(chunk)
+        pc.udp(export_ms, '192.0.2.1', COLLECTOR, 50001, 2055, hdr + body)
+    pc.close()
+
+
+# ---------------------------------------------------------------------------- NetFlow v9 / IPFIX helpers
+def fset(sid, body, pad4=True):
+    if pad4 and len(body) % 4:
+        body += b'\0' * (4 - len(body) % 4)
+    return struct.pack('!HH', sid, 4 + len(body)) + body
+
+
+def tpl(tid, fields):
+    b = struct.pack('!HH', tid, len(fields))
+    for fid, ln, *pen in fields:
+        if pen:
+            b += struct.pack('!HHI', fid | 0x8000, ln, pen[0])
+        else:
+            b += struct.pack('!HH', fid, ln)
+    return b
+
+
+V9_T4 = [(8, 4), (12, 4), (7, 2), (11, 2), (4, 1), (6, 1), (1, 4), (2, 4), (22, 4), (21, 4), (10, 2), (14, 2)]
+V9_T6 = [(27, 16), (28, 16), (7, 2), (11, 2), (4, 1), (6, 1), (1, 8), (2, 8), (22, 4), (21, 4)]
+
+
+def netflow9(flows, path):
+    pc = Pcap(path)
+    up0 = 3_600_000
+    seq = 0
+
+    def msg(export_ms, sid, sets):
+        nonlocal seq
+        uptime = up0 + export_ms - T0 * 1000
+        count = sum(c for _, c in sets)
+        h = struct.pack('!HHIIII', 9, count, uptime, export_ms // 1000, seq, sid)
+        seq += 1
+        return h + b''.join(s for s, _ in sets)
+
+    def rec(f, uptime, export_ms):
+        first = uptime - (export_ms - f['first'])
+        last = uptime - (export_ms - f['last'])
+        if f['v6']:
+            return struct.pack('!16s16sHHBBQQII', ip6(f['src']), ip6(f['dst']), f['sport'], f['dport'], f['proto'],
+                               f['flags'], f['bytes'], f['packets'], first, last)
+        return struct.pack('!4s4sHHBBIIIIHH', ip4(f['src']), ip4(f['dst']), f['sport'], f['dport'], f['proto'],
+                           f['flags'], f['bytes'], f['packets'], first, last, 1, 2)
+
+    # source id 2: a data set *before* its template (collector must buffer it)
+    orphan = [dict(src='10.9.0.1', dst='10.9.0.2', sport=1111, dport=2222, proto=17, packets=3, bytes=300,
+                   first=T0 * 1000 + 50, last=T0 * 1000 + 60, flags=0, v6=False)]
+    e = T0 * 1000 + 1000
+    up = up0 + 1000
+    pc.udp(e, '192.0.2.2', COLLECTOR, 50002, 2055, msg(e, 2, [(fset(256, rec(orphan[0], up, e)), 1)]))
+    templates = (fset(0, tpl(256, V9_T4) + tpl(257, V9_T6)), 2)
+    # options template 258: scope system(1) 4 bytes; options sampling interval(34) 4, algorithm(35) 1
+    opt_t = struct.pack('!HHH', 258, 4, 8) + struct.pack('!HHHHHH', 1, 4, 34, 4, 35, 1)
+    opt_tset = (fset(1, opt_t), 1)
+    opt_data = (fset(258, struct.pack('!IIB', 0, 1, 1)), 1)
+    pc.udp(e, '192.0.2.2', COLLECTOR, 50002, 2055, msg(e, 2, [templates]))
+    pc.udp(e, '192.0.2.2', COLLECTOR, 50002, 2055, msg(e, 1, [templates, opt_tset, opt_data]))
+    for i in range(0, len(flows), 20):
+        chunk = flows[i:i + 20]
+        export_ms = (max(f['last'] for f in chunk) // 1000 + 2) * 1000   # v9 header has whole seconds only
+        uptime = up0 + export_ms - T0 * 1000
+        sets = []
+        b4 = [rec(f, uptime, export_ms) for f in chunk if not f['v6']]
+        b6 = [rec(f, uptime, export_ms) for f in chunk if f['v6']]
+        if i % 100 == 0:
+            sets.append(templates)  # periodic template refresh
+        if b4:
+            sets.append((fset(256, b''.join(b4)), len(b4)))
+        if b6:
+            sets.append((fset(257, b''.join(b6)), len(b6)))
+        pc.udp(export_ms, '192.0.2.2', COLLECTOR, 50002, 2055, msg(export_ms, 1, sets))
+    pc.close()
+    return orphan
+
+
+IPFIX_T4 = [(8, 4), (12, 4), (7, 2), (11, 2), (4, 1), (6, 2), (1, 8), (2, 8), (152, 8), (153, 8),
+            (96, 65535), (5, 65535, 9)]      # applicationName (varlen), enterprise 9 element (varlen)
+IPFIX_T6 = [(27, 16), (28, 16), (7, 2), (11, 2), (4, 1), (6, 2), (1, 8), (2, 8), (150, 4), (151, 4)]
+IPFIX_BI = [(8, 4), (12, 4), (7, 2), (11, 2), (4, 1), (1, 8), (2, 8), (1, 8, 29305), (2, 8, 29305), (152, 8), (153, 8)]
+IPFIX_UP = [(8, 4), (12, 4), (7, 2), (11, 2), (4, 1), (1, 4), (2, 4), (22, 4), (21, 4)]
+
+
+def varlen(b):
+    if len(b) < 255:
+        return bytes([len(b)]) + b
+    return b'\xff' + struct.pack('!H', len(b)) + b
+
+
+def ipfix(flows, path):
+    pc = Pcap(path)
+    seq = 0
+    sys_init = T0 * 1000 - 7_200_000
+
+    def msg(export_ms, sets, dom=1):
+        nonlocal seq
+        body = b''.join(sets)
+        h = struct.pack('!HHIII', 10, 16 + len(body), export_ms // 1000, seq, dom)
+        seq += 1
+        return h + body
+
+    def rec(f, i):
+        if f['v6']:
+            return struct.pack('!16s16sHHBHQQII', ip6(f['src']), ip6(f['dst']), f['sport'], f['dport'], f['proto'],
+                               f['flags'], f['bytes'], f['packets'], f['first'] // 1000, -(-f['last'] // 1000))
+        app = (b'app-%d' % i) if i % 7 else b'L' * 300   # also the 3-byte varlen form
+        return struct.pack('!4s4sHHBHQQQQ', ip4(f['src']), ip4(f['dst']), f['sport'], f['dport'], f['proto'],
+                           f['flags'], f['bytes'], f['packets'], f['first'], f['last']) + varlen(app) + varlen(b'\x01\x02')
+
+    tset = fset(2, tpl(300, IPFIX_T4) + tpl(301, IPFIX_T6) + tpl(302, IPFIX_BI) + tpl(304, IPFIX_UP), pad4=False)
+    # options template 303: scope observationDomainId(149); option systemInitTimeMilliseconds(160)
+    otset = fset(3, struct.pack('!HHH', 303, 2, 1) + struct.pack('!HHHH', 149, 4, 160, 8), pad4=False)
+    odata = fset(303, struct.pack('!IQ', 1, sys_init), pad4=False)
+    e = T0 * 1000 + 400
+    pc.udp(e, '192.0.2.3', COLLECTOR, 50003, 4739, msg(e, [tset, otset, odata]))
+    # biflow records (already bidirectional) for the first pair, sysUpTime-relative for the scan flow
+    for i in range(0, len(flows), 20):
+        chunk = [(j, f) for j, f in enumerate(flows[i:i + 20], start=i)]
+        export_ms = max(f['last'] for _, f in chunk) + 1000
+        b4 = b''.join(rec(f, j) for j, f in chunk if not f['v6'] and j not in (0, 1, 6))
+        b6 = b''.join(rec(f, j) for j, f in chunk if f['v6'])
+        sets = [fset(300, b4, pad4=False)] if b4 else []
+        if b6:
+            sets.append(fset(301, b6, pad4=False))
+        if i == 0:
+            f, r = flows[0], flows[1]
+            sets.append(fset(302, struct.pack('!4s4sHHBQQQQQQ', ip4(f['src']), ip4(f['dst']), f['sport'], f['dport'], 6,
+                                              f['bytes'], f['packets'], r['bytes'], r['packets'], f['first'], f['last']), pad4=False))
+            s = flows[6]   # the scan flow: sysUpTime-relative times
+            sets.append(fset(304, struct.pack('!4s4sHHBIIII', ip4(s['src']), ip4(s['dst']), s['sport'], s['dport'], 6,
+                                              s['bytes'], s['packets'], s['first'] - sys_init, s['last'] - sys_init), pad4=False))
+        pc.udp(export_ms, '192.0.2.3', COLLECTOR, 50003, 4739, msg(export_ms, sets))
+    pc.close()
+
+
+# ---------------------------------------------------------------------------- sFlow v5
+def eth_frame(f):
+    """A full Ethernet frame for one packet of flow f (payload zero-filled, real lengths)."""
+    size = max(64, f['bytes'] // max(1, f['packets']))
+    l4 = b''
+    if f['proto'] == 6:
+        l4 = struct.pack('!HHIIBBHHH', f['sport'], f['dport'], 1, 1, 0x50, f['flags'] or 0x10, 65535, 0, 0)
+    elif f['proto'] == 17:
+        l4 = struct.pack('!HHHH', f['sport'], f['dport'], 8, 0)
+    elif f['proto'] in (1, 58):
+        l4 = struct.pack('!BBHHH', f['dport'] >> 8, f['dport'] & 0xff, 0, 1, 1)
+    if f['v6']:
+        plen = max(len(l4), size - 54)
+        ip = struct.pack('!IHBB16s16s', 0x60000000, plen, f['proto'], 64, ip6(f['src']), ip6(f['dst']))
+        et = 0x86dd
+    else:
+        tl = max(20 + len(l4), size - 14)
+        plen = tl - 20
+        ip = struct.pack('!BBHHHBBH4s4s', 0x45, 0, tl, 1, 0, 64, f['proto'], 0, ip4(f['src']), ip4(f['dst']))
+        et = 0x0800
+    if f['proto'] == 17:
+        l4 = struct.pack('!HHHH', f['sport'], f['dport'], plen, 0)
+    frame = bytes.fromhex('00d02bd17600001122334401') + struct.pack('!H', et) + ip + l4
+    full = 14 + len(ip) + plen
+    return frame, full
+
+
+def sflow(flows, path, rate=100):
+    pc = Pcap(path)
+    seq = 0
+    samples = []  # (ts_ms, xdr sample)
+    sseq = 0
+    for k, f in enumerate(flows):
+        n = max(1, f['packets'] // 10)
+        for j in range(n):
+            ts = f['first'] + (f['last'] - f['first']) * j // max(1, n)
+            frame, full = eth_frame(f)
+            hdr = frame[:128]
+            sseq += 1
+            if k == 4 and j == 0:
+                # sampled IPv4 record (format 3) instead of a raw header
+                rec = struct.pack('!II', 3, 32) + struct.pack('!II4s4sIIII', full - 14, f['proto'], ip4(f['src']), ip4(f['dst']),
+                                                                0x08, 0, 0, 0)
+            else:
+                pad = b'\0' * ((4 - len(hdr) % 4) % 4)
+                raw = struct.pack('!IIII', 1, full + 4, 4, len(hdr)) + hdr + pad   # FCS counted, stripped=4
+                rec = struct.pack('!II', 1, len(raw)) + raw
+            sw = struct.pack('!II', 1001, 16) + struct.pack('!IIII', 0, 0, 0, 0)
+            if k % 2:
+                body = struct.pack('!IIIIIIIIIII', sseq, 0, 3, rate, sseq * rate, 0, 0, 1, 0, 2, 2) + rec + sw
+                samples.append((ts, struct.pack('!II', 3, len(body)) + body))
+            else:
+                body = struct.pack('!IIIIIIII', sseq, 3, rate, sseq * rate, 0, 1, 2, 2) + rec + sw
+                samples.append((ts, struct.pack('!II', 1, len(body)) + body))
+    samples.sort(key=lambda x: x[0])
+    for i in range(0, len(samples), 8):
+        chunk = samples[i:i + 8]
+        ts = chunk[-1][0] + 50
+        counters = struct.pack('!II', 2, 12 + 8 + 4) + struct.pack('!III', seq, 3, 1) + struct.pack('!II', 1, 4) + b'\0\0\0\1'
+        body = b''.join(s for _, s in chunk) + counters
+        h = struct.pack('!II4sIIII', 5, 1, ip4('192.0.2.4'), 0, seq, 3_600_000 + ts - T0 * 1000, len(chunk) + 1)
+        seq += 1
+        pc.udp(ts, '192.0.2.4', COLLECTOR, 50004, 6343, h + body)
+    pc.close()
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('outdir')
+    ap.add_argument('--flows', type=int, default=200)
+    ap.add_argument('--seed', type=int, default=7)
+    a = ap.parse_args()
+    import os
+    os.makedirs(a.outdir, exist_ok=True)
+    flows = make_flows(a.flows, a.seed)
+    netflow5(flows, f'{a.outdir}/netflow5.pcap')
+    orphan = netflow9(flows, f'{a.outdir}/netflow9.pcap')
+    ipfix(flows, f'{a.outdir}/ipfix.pcap')
+    sflow(flows, f'{a.outdir}/sflow.pcap')
+    with open(f'{a.outdir}/truth.json', 'w') as f:
+        json.dump({'flows': flows, 'netflow9_orphans': orphan}, f, indent=0)
+    print(f'{len(flows)} unidirectional flows -> {a.outdir}')
+
+
+if __name__ == '__main__':
+    main()

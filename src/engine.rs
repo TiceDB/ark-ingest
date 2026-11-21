@@ -144,7 +144,18 @@ pub struct StreamTotals {
     pub read_errors: u64,
 }
 
+/// Observer of decoded packets that may emit its own documents (flow export decoding, `src/flows`).
+pub trait PacketTap {
+    fn packet(&mut self, p: &Packet, sink: &mut dyn DocSink);
+    fn finish(&mut self, sink: &mut dyn DocSink);
+    /// Documents emitted and their JSON bytes.
+    fn docs(&self) -> (u64, u64);
+    fn summary(&self) -> String;
+}
+
 pub struct Engine {
+    /// Optional packet observer (None unless configured, e.g. `flowCollectorPorts`).
+    pub tap: Option<Box<dyn PacketTap>>,
     pub cfg: Arc<Config>,
     pub decoder: Decoder,
     pub shard: Shard,
@@ -165,6 +176,7 @@ impl Engine {
             pending: Vec::new(),
             totals: StreamTotals::default(),
             tick: None,
+            tap: None,
         })
     }
 
@@ -179,6 +191,9 @@ impl Engine {
         self.decoder.batch(p, &mut self.pending);
         let pend = std::mem::take(&mut self.pending);
         for p in pend {
+            if let Some(t) = &mut self.tap {
+                t.packet(&p, sink);
+            }
             self.shard.process_commands();
             self.shard.process_packet(p);
             self.drain(sink);
@@ -233,6 +248,9 @@ impl Engine {
     pub fn finish(&mut self, sink: &mut dyn DocSink) {
         self.shard.flush();
         self.drain(sink);
+        if let Some(t) = &mut self.tap {
+            t.finish(sink);
+        }
         self.run_tick();
     }
 }

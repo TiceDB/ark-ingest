@@ -225,6 +225,10 @@ const KNOWN_KEYS: &[&str] = &[
     "elasticsearchAPIKey", "elasticsearchBasicAuth", "compressES", "esBulkQuery", "noLockPcap", "hostname",
     "idMode", "idProvenance", "dstatsIntervals", "statsInterval", "esMaxInflightBulks", "esInflightBudgetMB",
     "esRetryForever", "esMaxAttempts", "deadLetterDir", "esRequestTimeout", "freeSpaceG",
+    // flow sources (src/flows)
+    "flowCollectorPorts", "flowFormats", "flowCombine", "flowCombineTimeout", "flowDedup", "flowMaxPending",
+    "flowScaleSampling", "sflowIdleTimeout", "sflowActiveTimeout", "flowMaxOrphanBytes", "flowTags",
+    "flowExporterTag",
     // rules, field ops, WISE (src/rules.rs, src/ipconf.rs, src/wise.rs)
     "rulesFiles", "dontSaveBPFs", "minPacketsSaveBPFs", "overrideIpsFiles", "packetDropIpsFiles", "wiseURL",
     "wiseHost", "wisePort", "wiseMaxConns", "wiseMaxRequests", "wiseMaxCache", "wiseCacheSecs",
