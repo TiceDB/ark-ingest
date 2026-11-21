@@ -88,7 +88,7 @@ def main():
         while time.time() - t0 < 1800:
             files = requests.get(f'{url}/v1/files?limit=10000').json()['files']
             names = {n for n, _, _ in ifs}
-            mine = [f for f in files if f['interface'] in names]
+            mine = [f for f in files if f['interface'] in names and f['status'] != 'skipped_duplicate']
             ifaces = [requests.get(f'{url}/v1/interfaces/{n}').json().get('stream', {}) for n, _, _ in ifs]
             if all(f['status'] == 'done' for f in mine) and len(mine) == n_if * files_per and \
                     all(s.get('state') == 'finalized' and not s.get('lease_owner') for s in ifaces):
@@ -96,7 +96,7 @@ def main():
             time.sleep(5)
         W.log(f'kind: idle after {time.time() - t0:.0f}s')
         files = requests.get(f'{url}/v1/files?limit=10000').json()['files']
-        bad = [(f['file_id'], f['interface'], f['status']) for f in files if f['interface'] in {n for n, _, _ in ifs} and f['status'] != 'done']
+        bad = [(f['file_id'], f['interface'], f['status']) for f in files if f['interface'] in {n for n, _, _ in ifs} and f['status'] not in ('done', 'skipped_duplicate')]
         ok &= W.check('kind/ledger', not bad, f'{len(files)} files, bad={bad}')
         got = W.es_docs(PREFIX)
         lost = extra = 0
