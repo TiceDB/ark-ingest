@@ -417,6 +417,9 @@ pub struct CompleteRequest {
     pub state: String,
     #[serde(default)]
     pub deadletters: Vec<DeadLetter>,
+    /// documents saved with tag `wise-failed` in this batch (re-enrich backfill)
+    #[serde(default)]
+    pub wise_retry: Vec<crate::reenrich::WiseRetryItem>,
 }
 
 /// Packets invariant (PLAN §8.1): packets_read == packets_in_sessions + Σ discards.packets.
@@ -520,6 +523,8 @@ pub async fn complete(st: &AppState, stream: &str, req: &CompleteRequest) -> Res
         )
         .await?;
     }
+
+    crate::reenrich::insert_items(&*tx, stream, &req.wise_retry, false).await?;
 
     let finalized = req.state == "finalized";
     if kind == "reparse" {

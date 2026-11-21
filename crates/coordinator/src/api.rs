@@ -34,6 +34,11 @@ pub fn router(st: AppState) -> Router {
         .route("/v1/groups/rebalance", post(post_rebalance))
         .route("/v1/jobs", get(list_jobs))
         .route("/v1/jobs/{id}", get(get_job))
+        .route("/v1/wise_retry", post(post_wise_retry).get(list_wise_retry))
+        .route("/v1/reenrich", post(post_reenrich))
+        .route("/v1/reenrich/{job}/claim", post(post_reenrich_claim))
+        .route("/v1/reenrich/{job}/results", post(post_reenrich_results))
+        .route("/v1/reenrich/{job}/finish", post(post_reenrich_finish))
         .with_state(st)
 }
 
@@ -191,9 +196,11 @@ pub async fn status_snapshot(st: &AppState) -> Result<Value> {
     for r in c.query("SELECT kind || '/' || state, count(*) FROM jobs GROUP BY 1", &[]).await? {
         jobs.insert(r.get(0), json!(r.get::<_, i64>(1)));
     }
+    let wise_retry = crate::reenrich::counts(&**c).await?;
     Ok(json!({
         "backlog": backlog, "oldest_backlog_age_seconds": oldest, "files_by_status": by_status,
         "streams_by_state": streams, "active_leases": active, "finalize_pending": finalize_pending, "jobs": jobs,
+        "wise_retry": wise_retry,
     }))
 }
 
@@ -319,4 +326,32 @@ async fn list_jobs(State(st): State<AppState>, Query(q): Query<JobsQuery>) -> Re
 
 async fn get_job(State(st): State<AppState>, Path(id): Path<i64>) -> Result<Json<Value>> {
     Ok(Json(jobs::get_job(&st, id).await?))
+}
+
+async fn post_wise_retry(State(st): State<AppState>, body: axum::body::Bytes) -> Result<Json<Value>> {
+    let req: crate::reenrich::RecordRequest = parse(&body)?;
+    Ok(Json(crate::reenrich::record(&st, &req).await?))
+}
+
+async fn list_wise_retry(State(st): State<AppState>, Query(q): Query<crate::reenrich::ListQuery>) -> Result<Json<Value>> {
+    Ok(Json(crate::reenrich::list(&st, &q).await?))
+}
+
+async fn post_reenrich(State(st): State<AppState>, body: axum::body::Bytes) -> Result<impl IntoResponse> {
+    let req: crate::reenrich::CreateRequest = parse(&body)?;
+    Ok((StatusCode::CREATED, Json(crate::reenrich::create(&st, &req).await?)))
+}
+
+async fn post_reenrich_claim(State(st): State<AppState>, Path(job): Path<i64>, body: axum::body::Bytes) -> Result<Json<Value>> {
+    let req: crate::reenrich::ClaimRequest = parse(&body)?;
+    Ok(Json(crate::reenrich::claim(&st, job, &req).await?))
+}
+
+async fn post_reenrich_results(State(st): State<AppState>, Path(job): Path<i64>, body: axum::body::Bytes) -> Result<Json<Value>> {
+    let req: crate::reenrich::ResultsRequest = parse(&body)?;
+    Ok(Json(crate::reenrich::results(&st, job, &req).await?))
+}
+
+async fn post_reenrich_finish(State(st): State<AppState>, Path(job): Path<i64>) -> Result<Json<Value>> {
+    Ok(Json(crate::reenrich::finish(&st, job).await?))
 }
