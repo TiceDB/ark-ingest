@@ -64,3 +64,15 @@ Single runs, mixed.pcap ES mode, 1 thread, temporary ES 8.15 (1 GB heap) on the 
 Trade-off: level 6 matches upstream's wire size (slightly smaller) for ~5 CPU-s per 450 MB of documents
 (~11 ms per MB of raw NDJSON). Choose 1 when the client is CPU bound and the network is local; 3 gets most of the size
 gain at half the CPU. Wall times (52-71 s) were dominated by ES indexing and are not comparable between runs.
+
+## 2026-11-21 Second shard thread on scan (perf, `--dryrun`)
+- perf per thread, scan.pcap, packetThreads=2: dispatcher (read/decode/dispatch) 7.9% of samples, shards 46% each
+  (mixed: 5.5% / 47% / 47%). The dispatcher is not the bottleneck; on 2 cores 3 threads already saturate the box
+  (wall ~= CPU/2 in the definitive benchmark for both tools). The lower 2-thread speedup vs upstream comes from
+  ours being cheaper per packet single-threaded (4.4 s vs 9.9 s CPU), so fixed threading costs weigh more: cycles
+  +4% at t2 (perf stat), task-clock +17% (wake-ups, steal; this VM shows 4% steal).
+- 70% of scan's CPU is end-of-input document building (`save_session`), 39% of all cycles in `format!` temporaries.
+  `db.rs` now writes straight into the document buffer (`w!` macro, `Ip` Display): scan cycles 13.8 G -> 10.95 G
+  (-21%), output byte-identical (scan/mixed `--tests` md5, corpus parity 100%).
+- CPU s (user+sys, perf task-clock), box heavily loaded by other jobs (load 5-20, wall not comparable):
+  scan t1 5.2-5.5 -> 4.2-4.3, t2 5.6-5.9 -> 4.5-4.6; mixed t1 14.0-14.7 -> 12.9-13.9, t2 15.2-17.0 -> 14.5-15.8.
