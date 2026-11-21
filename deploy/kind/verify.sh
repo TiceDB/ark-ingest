@@ -79,14 +79,6 @@ curl -fsS "localhost:$PORT/v1/files?interface=kindtest" | grep -q "$name" && pas
   || fail "file not listed"
 curl -fsS "localhost:$PORT/metrics" | grep -E '^arkcoord_(files|backlog_files|is_leader)' | sed 's/^/    /'
 
-# The worker image parses the registered file from the shared FS (dry run: no ES writes).
-wpod=$(k get pod -l app.kubernetes.io/component=worker --field-selector=status.phase=Running -o name | head -1)
-if [[ -n "$wpod" ]]; then
-  out=$(k exec "$wpod" -- sh -c "ark-ingest --dryrun -c \"\$ARK_CONFIG\" -n if-kindtest -r /data/incoming/kindtest/$name" 2>&1 | tail -1)
-  echo "    $out"
-  [[ "$out" == *"balanced=true"* ]] && pass "ark-ingest --dryrun parsed /data/incoming/kindtest/$name in $wpod" || fail "dryrun"
-fi
-
 if k get deploy "$FULL-viewer" >/dev/null 2>&1; then
   k rollout status "deploy/$FULL-viewer" --timeout=180s >/dev/null
   code=$(k exec "deploy/$FULL-viewer" -- curl -s -o /dev/null -w '%{http_code}' localhost:8005/)
@@ -100,7 +92,12 @@ if [[ "$KEDA" == 1 ]]; then
   # and expect a 0 -> 1 scale-up driven by the Postgres backlog query.
   replicas() { k get deploy "$FULL-worker-$1" -o jsonpath='{.spec.replicas}'; }
   wait_for() { for _ in $(seq 60); do eval "$1" && return 0; sleep 3; done; return 1; }
-  wait_for '[[ "$(replicas small)" == 0 ]]' && pass "KEDA scaled idle worker-small to 0" || fail "worker-small not at 0"
+  small_backlog=$(curl -fsS "localhost:$PORT/v1/status" | python3 -c 'import json,sys;print(json.load(sys.stdin)["backlog"]["small"]["files"])')
+  if [[ "$small_backlog" == 0 ]]; then
+    wait_for '[[ "$(replicas small)" == 0 ]]' && pass "KEDA scaled idle worker-small to 0" || fail "worker-small not at 0"
+  else
+    echo "    small already has backlog ($small_backlog files, earlier run): skipping the scale-to-0 check"
+  fi
   name2="small-$(date +%s).pcap"
   $SUDO install -d -o 10001 -g 10001 "$ARK_KIND_DATA/incoming/kindsmall"
   $SUDO sh -c "sed 's/kind test/kind small/' '$dir/$name' > '$ARK_KIND_DATA/incoming/kindsmall/$name2'"
@@ -112,4 +109,12 @@ if [[ "$KEDA" == 1 ]]; then
   [[ "$(replicas standard)" -ge 1 ]] && pass "worker-standard at $(replicas standard) with backlog" || fail "standard"
   k get scaledobject
 fi
+# The worker image parses the registered file from the shared FS (dry run: no ES writes).
+wpod=$(k get pod -l app.kubernetes.io/component=worker --field-selector=status.phase=Running -o name | head -1)
+if [[ -z "$wpod" ]]; then fail "no running worker pod"; else
+  out=$(k exec "$wpod" -- sh -c "ark-ingest --dryrun -c \"\$ARK_CONFIG\" -n if-kindtest -r /data/incoming/kindtest/$name" 2>&1 | tail -1)
+  echo "    $out"
+  [[ "$out" == *"balanced=true"* ]] && pass "ark-ingest --dryrun parsed /data/incoming/kindtest/$name in $wpod" || fail "dryrun"
+fi
+
 echo "ALL CHECKS PASSED"
