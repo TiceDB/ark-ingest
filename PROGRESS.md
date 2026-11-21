@@ -28,11 +28,15 @@
 - All remaining protocol/tags/user differences come from unported parsers.
 
 ## Unported parser groups (golden field values affected)
-http 3027, tls 806, email/smtp 532, dcerpc 198, dns 178, ntlm 158, stun 151, sip 148, mqtt 138, snmp 130, adb 116,
+tls 806, email/smtp 532, dcerpc 198, dns 178, ntlm 158, stun 151, sip 148, mqtt 138, snmp 130, adb 116,
 smb 114, isakmp 104, bacnet 82, nbns 80, diameter 78, cert 76, radius 70, synchrophasor 70, modbus 66, enip 62,
 ntp 54, ssh 54, socks 52, s7comm 52, camel 40, sccp 40, c1222 36, krb5 34, dnp3 32, ldap 30, quic 28, ssdp 28,
 m3ua 28, websocket 25, irc 20, postgresql 20, ftp 20, tcap 20, opcua 16, tftp 12, pana 12, oracle 12, mysql 11,
 ptp 8, rdp 8 (+ protocol 1208, tags 164, user 70 values spread over these).
+
+## Ported groups
+- http (http, http2, websocket, socks): all http/websocket/socks values match except `http.host` values the
+  tls parser adds from SNI (tls is unported). Shared helpers: util/http_parser.rs, util/hpack.rs, util/magic.rs, util/glib.rs.
 
 ## Next
 - Port protocol parsers against `src/parsers` (see ARCHITECTURE.md), starting with http, tls/certs, dns, smtp.

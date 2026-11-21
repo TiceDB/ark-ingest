@@ -32,3 +32,12 @@ or where Arkime behaviour looks like a bug that we currently *match*.
   the UDP/TCP classifiers register a parser without checking `has_parser` (duplicate parsers, harmless because fields are GHASH).
 * ldap.c: after an ExtendedResponse (op 24) the remaining buffer is handed to the other parsers *and* still parsed as LDAP.
 * `arkime_field_define` extras (`category`, `aliases`) are viewer-only and not stored by the Rust registry.
+* http.c: `magicMode` both/libmagic/libmagicnotext fall back to the built-in basic table (libmagic is not linked); `none` disables.
+* http.c: header names are truncated to 39 bytes (`char header[40]`) before lookup/tagging; a header line without a colon is
+  appended to the next header's name (http_parser only calls on_header_field again).
+* http.c: `g_base64_decode_inplace` does not NUL terminate, so a Basic credential without ':' keeps trailing base64 text.
+* http.c: Digest auth skips only 5 bytes of "digest" (`str += 5`); harmless because it then searches for "username".
+* http.c: the final-save EOF flush runs both http_parsers with `http->which` left at the last direction parsed, so an
+  EOF-terminated body's md5 may be attributed to the wrong side.
+* http.c: X-Forwarded-For parts are passed to `inet_aton` unstripped, so "a, b" drops `b` (leading space).
+* http2.c: HPACK is a Rust reimplementation of nghttp2's inflater (same error/stickiness semantics, header-by-header processing).
