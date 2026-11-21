@@ -1,0 +1,521 @@
+//! Classifier / parser framework (capture/parsers.c).
+//!
+//! See ARCHITECTURE.md for the porting guide. In short:
+//! * every parser lives in `src/parsers/<name>.rs` and exposes `pub fn init(ctx: &mut ParserInit)`;
+//! * it is registered with ONE line in the `register_parsers!` list at the bottom of this file;
+//! * `init` defines fields (`ctx.fields.define(..)`) and classifiers (`ctx.tcp(..)`, `ctx.udp(..)`, `ctx.port(..)`);
+//! * a classifier inspects the first payload of a direction and may attach a per-session
+//!   `Box<dyn Parser>` with `session.register_parser(..)`, which then receives every following
+//!   reassembled byte run via `Parser::parse`.
+
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
+use crate::config::Config;
+use crate::field::FieldRegistry;
+use crate::session::Session;
+
+/// What a parser did with the bytes it was handed (`arkime_packet_process_data` semantics).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParserRc {
+    /// Returned 0: nothing consumed, keep calling.
+    Continue,
+    /// Returned n > 0 bytes "consumed": later parsers on the list are skipped when n >= len.
+    Consumed(usize),
+    /// ARKIME_PARSER_UNREGISTER: free and never call again for this session.
+    Unregister,
+}
+
+/// Per-session protocol parser state. `which` is the direction (0 = client/src, 1 = server/dst).
+pub trait Parser: Send {
+    fn parse(&mut self, s: &mut Session, data: &[u8], which: usize) -> ParserRc;
+    /// Called before every save (`final == false` for mid-saves).
+    fn save(&mut self, _s: &mut Session, _final: bool) {}
+    /// Called when the parser is unregistered or the session is freed.
+    fn free(&mut self, _s: &mut Session) {}
+}
+
+pub struct ParserSlot {
+    pub name: &'static str,
+    pub parser: Option<Box<dyn Parser>>,
+    pub active: bool,
+}
+
+/// Max parsers per session (Arkime refuses when parserNum > 30).
+pub const MAX_PARSERS: usize = 31;
+
+impl Session {
+    /// `arkime_parsers_register2`. Returns false when the session already has too many parsers.
+    pub fn register_parser(&mut self, name: &'static str, p: Box<dyn Parser>) -> bool {
+        if self.parsers.len() > 30 {
+            let mut p = p;
+            p.free(self);
+            return false;
+        }
+        self.parsers.push(ParserSlot { name, parser: Some(p), active: true });
+        true
+    }
+
+    /// `arkime_parsers_has_registered`
+    pub fn has_parser(&self, name: &str) -> bool {
+        self.parsers.iter().any(|s| s.active && s.name == name)
+    }
+
+    /// `arkime_parsers_unregister` (by name; first active match).
+    pub fn unregister_parser(&mut self, name: &str) {
+        if let Some(i) = self.parsers.iter().position(|s| s.active && s.name == name) {
+            self.parsers[i].active = false;
+            if let Some(mut p) = self.parsers[i].parser.take() {
+                p.free(self);
+            }
+        }
+    }
+
+    /// Mutable access to a registered parser of a concrete type (for cross-parser hooks).
+    pub fn parser_mut(&mut self, name: &str) -> Option<&mut Box<dyn Parser>> {
+        self.parsers.iter_mut().find(|s| s.active && s.name == name).and_then(|s| s.parser.as_mut())
+    }
+
+    /// `arkime_packet_process_data`: hand `data` to every active parser in registration order.
+    pub fn process_data(&mut self, data: &[u8], which: usize) {
+        let len = data.len();
+        let mut i = 0;
+        while i < self.parsers.len() {
+            if !self.parsers[i].active {
+                i += 1;
+                continue;
+            }
+            let Some(mut p) = self.parsers[i].parser.take() else {
+                i += 1;
+                continue;
+            };
+            let rc = p.parse(self, data, which);
+            let consumed = match rc {
+                ParserRc::Unregister => {
+                    p.free(self);
+                    self.parsers[i].active = false;
+                    i += 1;
+                    continue;
+                }
+                ParserRc::Continue => 0,
+                ParserRc::Consumed(n) => n,
+            };
+            if self.parsers[i].active {
+                self.parsers[i].parser = Some(p);
+            } else {
+                p.free(self);
+            }
+            if consumed > 0 {
+                self.consumed[which & 1] = self.consumed[which & 1].wrapping_add(consumed as u8);
+            }
+            if consumed >= len {
+                break;
+            }
+            i += 1;
+        }
+    }
+
+    /// Run every parser's save hook.
+    pub fn parsers_save(&mut self, final_: bool) {
+        for i in 0..self.parsers.len() {
+            if !self.parsers[i].active {
+                continue;
+            }
+            if let Some(mut p) = self.parsers[i].parser.take() {
+                p.save(self, final_);
+                if self.parsers[i].active {
+                    self.parsers[i].parser = Some(p);
+                }
+            }
+        }
+    }
+
+    /// Free every parser (session end).
+    pub fn parsers_free(&mut self) {
+        for i in 0..self.parsers.len() {
+            if self.parsers[i].active
+                && let Some(mut p) = self.parsers[i].parser.take()
+            {
+                p.free(self);
+            }
+            self.parsers[i].active = false;
+        }
+    }
+}
+
+/// Classifier callback: `(session, first payload of the direction, which, uw)`.
+pub type ClassifyFn = fn(&mut Session, &[u8], usize, &'static str);
+
+#[derive(Clone)]
+struct Classifier {
+    name: &'static str,
+    uw: &'static str,
+    offset: usize,
+    matchb: Vec<u8>,
+    minlen: usize,
+    func: ClassifyFn,
+}
+
+#[derive(Default, Clone)]
+struct ClassHead(Vec<Classifier>);
+
+impl ClassHead {
+    fn add(&mut self, c: Classifier) {
+        let dup = self.0.iter().any(|x| {
+            x.offset == c.offset && std::ptr::fn_addr_eq(x.func, c.func) && x.name == c.name && x.matchb == c.matchb
+        });
+        if !dup {
+            self.0.push(c);
+        }
+    }
+}
+
+#[derive(Default)]
+struct ProtoTables {
+    t0: ClassHead,
+    t1: HashMap<u8, ClassHead>,
+    t2: HashMap<(u8, u8), ClassHead>,
+    src: HashMap<u16, ClassHead>,
+    dst: HashMap<u16, ClassHead>,
+}
+
+impl ProtoTables {
+    fn register(&mut self, name: &'static str, uw: &'static str, offset: usize, m: &[u8], func: ClassifyFn) {
+        let mut c = Classifier { name, uw, offset, matchb: m.to_vec(), minlen: m.len() + offset, func };
+        if m.is_empty() || offset != 0 {
+            self.t0.add(c);
+        } else if m.len() == 1 {
+            self.t1.entry(m[0]).or_default().add(c);
+        } else {
+            c.matchb = m[2..].to_vec();
+            self.t2.entry((m[0], m[1])).or_default().add(c);
+        }
+    }
+
+    fn run_bytes(&self, s: &mut Session, data: &[u8], which: usize) {
+        for c in &self.t0.0 {
+            if data.len() >= c.minlen && data[c.offset..c.offset + c.matchb.len()] == c.matchb[..] {
+                (c.func)(s, data, which, c.uw);
+            }
+        }
+        if let Some(h) = self.t1.get(&data[0]) {
+            for c in &h.0 {
+                (c.func)(s, data, which, c.uw);
+            }
+        }
+        if let Some(h) = self.t2.get(&(data[0], data[1])) {
+            for c in &h.0 {
+                if data.len() >= c.minlen && data[2..2 + c.matchb.len()] == c.matchb[..] {
+                    (c.func)(s, data, which, c.uw);
+                }
+            }
+        }
+    }
+
+    fn run_ports(&self, s: &mut Session, data: &[u8], which: usize) {
+        let (p1, p2) = (s.port1, s.port2);
+        if let Some(h) = self.src.get(&p1) {
+            for c in &h.0 {
+                (c.func)(s, data, which, c.uw);
+            }
+        }
+        if let Some(h) = self.dst.get(&p2) {
+            for c in &h.0 {
+                (c.func)(s, data, which, c.uw);
+            }
+        }
+    }
+}
+
+pub const PORT_UDP_SRC: u32 = 0x01;
+pub const PORT_UDP_DST: u32 = 0x02;
+pub const PORT_UDP: u32 = 0x03;
+pub const PORT_TCP_SRC: u32 = 0x04;
+pub const PORT_TCP_DST: u32 = 0x08;
+pub const PORT_TCP: u32 = 0x0c;
+pub const PORT_SCTP_SRC: u32 = 0x10;
+pub const PORT_SCTP_DST: u32 = 0x20;
+pub const PORT_SCTP: u32 = 0x30;
+
+/// Generic sub-parser callback signature (`arkime_parsers_register_sub`).
+pub type SubParserFn = fn(&mut Session, &'static str, &[u8], usize);
+
+#[derive(Default)]
+pub struct Classifiers {
+    tcp: ProtoTables,
+    udp: ProtoTables,
+    sctp: ProtoTables,
+    sctp_proto: HashMap<u32, ClassHead>,
+    /// parser name -> key -> (callback, uw)
+    pub subs: HashMap<String, HashMap<Vec<u8>, (SubParserFn, &'static str)>>,
+}
+
+/// Registration context handed to each parser's `init`.
+pub struct ParserInit<'a> {
+    pub fields: &'a mut FieldRegistry,
+    pub cfg: &'a Config,
+    pub classifiers: &'a mut Classifiers,
+}
+
+impl ParserInit<'_> {
+    /// `arkime_parsers_classifier_register_tcp`
+    pub fn tcp(&mut self, name: &'static str, uw: &'static str, offset: usize, m: &[u8], f: ClassifyFn) {
+        self.classifiers.tcp.register(name, uw, offset, m, f);
+    }
+    /// `arkime_parsers_classifier_register_udp`
+    pub fn udp(&mut self, name: &'static str, uw: &'static str, offset: usize, m: &[u8], f: ClassifyFn) {
+        self.classifiers.udp.register(name, uw, offset, m, f);
+    }
+    /// `arkime_parsers_classifier_register_sctp`
+    pub fn sctp(&mut self, name: &'static str, uw: &'static str, offset: usize, m: &[u8], f: ClassifyFn) {
+        self.classifiers.sctp.register(name, uw, offset, m, f);
+    }
+    /// `arkime_parsers_classifier_register_sctp_protocol` (payload protocol id)
+    pub fn sctp_protocol(&mut self, name: &'static str, uw: &'static str, proto: u32, f: ClassifyFn) {
+        if proto < 256 {
+            let c = Classifier { name, uw, offset: 0, matchb: Vec::new(), minlen: 0, func: f };
+            self.classifiers.sctp_proto.entry(proto).or_default().add(c);
+        }
+    }
+    /// `arkime_parsers_classifier_register_port` with PORT_* type bits.
+    pub fn port(&mut self, name: &'static str, uw: &'static str, port: u16, typ: u32, f: ClassifyFn) {
+        let c = Classifier { name, uw, offset: 0, matchb: Vec::new(), minlen: 0, func: f };
+        let cl = &mut self.classifiers;
+        if typ & PORT_TCP_SRC != 0 {
+            cl.tcp.src.entry(port).or_default().add(c.clone());
+        }
+        if typ & PORT_TCP_DST != 0 {
+            cl.tcp.dst.entry(port).or_default().add(c.clone());
+        }
+        if typ & PORT_UDP_SRC != 0 {
+            cl.udp.src.entry(port).or_default().add(c.clone());
+        }
+        if typ & PORT_UDP_DST != 0 {
+            cl.udp.dst.entry(port).or_default().add(c.clone());
+        }
+        if typ & PORT_SCTP_SRC != 0 {
+            cl.sctp.src.entry(port).or_default().add(c.clone());
+        }
+        if typ & PORT_SCTP_DST != 0 {
+            cl.sctp.dst.entry(port).or_default().add(c);
+        }
+    }
+    /// Both TCP and UDP byte classifiers (PARSERS_CLASSIFY_BOTH).
+    pub fn both(&mut self, name: &'static str, uw: &'static str, offset: usize, m: &[u8], f: ClassifyFn) {
+        self.tcp(name, uw, offset, m, f);
+        self.udp(name, uw, offset, m, f);
+    }
+    /// `arkime_parsers_register_sub`
+    pub fn register_sub(&mut self, parser: &str, key: &[u8], f: SubParserFn, uw: &'static str) {
+        self.classifiers.subs.entry(parser.to_string()).or_default().insert(key.to_vec(), (f, uw));
+    }
+}
+
+static CLASSIFIERS: OnceLock<Classifiers> = OnceLock::new();
+
+pub fn install(c: Classifiers) {
+    let _ = CLASSIFIERS.set(c);
+}
+
+fn cls() -> &'static Classifiers {
+    CLASSIFIERS.get_or_init(Classifiers::default)
+}
+
+/// Sub-parser table registered for `parser` (e.g. "http" path prefixes).
+pub fn subs(parser: &str) -> Option<&'static HashMap<Vec<u8>, (SubParserFn, &'static str)>> {
+    cls().subs.get(parser)
+}
+
+/// `arkime_parsers_add_protocol_cb`: sub-parser that just tags the protocol named by `uw`.
+pub fn add_protocol_sub(s: &mut Session, uw: &'static str, _data: &[u8], _which: usize) {
+    s.add_protocol(uw);
+}
+
+/// `arkime_parsers_classify_tcp`
+pub fn classify_tcp(s: &mut Session, data: &[u8], which: usize) {
+    if data.len() < 2 {
+        return;
+    }
+    let c = cls();
+    c.tcp.run_ports(s, data, which);
+    c.tcp.run_bytes(s, data, which);
+}
+
+/// `arkime_parsers_classify_udp` (byte classifiers skipped on port 53)
+pub fn classify_udp(s: &mut Session, data: &[u8], which: usize) {
+    if data.len() < 2 {
+        return;
+    }
+    let c = cls();
+    c.udp.run_ports(s, data, which);
+    if s.port1 == 53 || s.port2 == 53 {
+        return;
+    }
+    c.udp.run_bytes(s, data, which);
+}
+
+/// `arkime_parsers_classify_sctp`
+pub fn classify_sctp(s: &mut Session, proto: u32, data: &[u8], which: usize) {
+    if data.len() < 2 {
+        return;
+    }
+    let c = cls();
+    if let Some(h) = c.sctp_proto.get(&proto) {
+        for x in &h.0 {
+            (x.func)(s, data, which, x.uw);
+        }
+    }
+    c.sctp.run_ports(s, data, which);
+    c.sctp.run_bytes(s, data, which);
+}
+
+/// `ArkimeParserBuf_t`: per-direction reassembly buffer for framed protocols.
+pub struct ParserBuf {
+    pub buf: [Vec<u8>; 2],
+    pub skipping: [usize; 2],
+    pub buf_size: [usize; 2],
+    pub buf_max: usize,
+    pub state: [i32; 2],
+    pub server_which: i32,
+    pub version: u8,
+    pub flags: u8,
+}
+
+impl Default for ParserBuf {
+    fn default() -> Self {
+        ParserBuf::new(1024, 8192)
+    }
+}
+
+impl ParserBuf {
+    /// `arkime_parser_buf_create2`
+    pub fn new(initial: usize, max: usize) -> ParserBuf {
+        let initial = initial.max(1);
+        let max = max.max(initial);
+        ParserBuf {
+            buf: [Vec::with_capacity(initial), Vec::with_capacity(initial)],
+            skipping: [0; 2],
+            buf_size: [initial; 2],
+            buf_max: max,
+            state: [0; 2],
+            server_which: 0,
+            version: 0,
+            flags: 0,
+        }
+    }
+
+    pub fn len(&self, which: usize) -> usize {
+        self.buf[which].len()
+    }
+
+    pub fn is_empty(&self, which: usize) -> bool {
+        self.buf[which].is_empty()
+    }
+
+    pub fn data(&self, which: usize) -> &[u8] {
+        &self.buf[which]
+    }
+
+    fn grow(&mut self, which: usize, needed: usize) {
+        if needed <= self.buf_size[which] {
+            return;
+        }
+        let mut n = self.buf_size[which];
+        while n < needed {
+            n *= 2;
+        }
+        if n > self.buf_max {
+            n = self.buf_max.max(needed);
+        }
+        if n > self.buf_size[which] {
+            self.buf_size[which] = n;
+        }
+    }
+
+    /// `arkime_parser_buf_add`: returns false (-1 in C) when the data didn't fit.
+    pub fn add(&mut self, which: usize, mut data: &[u8]) -> bool {
+        if data.is_empty() {
+            return true;
+        }
+        if self.skipping[which] > 0 {
+            if self.skipping[which] >= data.len() {
+                self.skipping[which] -= data.len();
+                return true;
+            }
+            data = &data[self.skipping[which]..];
+            self.skipping[which] = 0;
+        }
+        if self.buf[which].len() >= self.buf_max + 16 {
+            return false;
+        }
+        if self.buf[which].len() + data.len() > self.buf_size[which] {
+            self.grow(which, self.buf[which].len() + data.len());
+        }
+        let available = self.buf_size[which] - self.buf[which].len();
+        let n = data.len().min(available);
+        self.buf[which].extend_from_slice(&data[..n]);
+        available >= data.len()
+    }
+
+    /// `arkime_parser_buf_del`
+    pub fn del(&mut self, which: usize, len: usize) {
+        if len >= self.buf[which].len() {
+            self.buf[which].clear();
+        } else {
+            self.buf[which].drain(..len);
+        }
+    }
+
+    /// `arkime_parser_buf_skip`: may extend into bytes not yet received.
+    pub fn skip(&mut self, which: usize, skip: usize) {
+        if skip == 0 {
+            return;
+        }
+        if skip <= self.buf[which].len() {
+            self.del(which, skip);
+        } else {
+            self.skipping[which] += skip - self.buf[which].len();
+            self.buf[which].clear();
+        }
+    }
+}
+
+/// `arkime_memstr`
+pub fn memstr(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    memchr::memmem::find(hay, needle)
+}
+
+/// glib `g_strstr_len`: like memstr but the haystack ends at the first NUL.
+pub fn g_strstr_len(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    let end = memchr::memchr(0, hay).unwrap_or(hay.len());
+    memstr(&hay[..end], needle)
+}
+
+/// One line per parser: `name,` -> `pub mod name;` + entry in the init table. Keep alphabetical.
+macro_rules! register_parsers {
+    ($($name:ident),* $(,)?) => {
+        $(pub mod $name;)*
+        /// (name, init) for every Rust parser, in Arkime load order (alphabetical .so names).
+        pub const PARSERS: &[(&str, fn(&mut ParserInit))] = &[$((stringify!($name), $name::init)),*];
+    };
+}
+
+register_parsers! {
+    dhcp,
+    gtp,
+    misc,
+}
+
+/// Initialise every enabled parser (respecting `disableParsers`).
+pub fn init_all(ctx: &mut ParserInit) {
+    let mut list: Vec<&(&str, fn(&mut ParserInit))> = PARSERS.iter().collect();
+    list.sort_by_key(|(n, _)| *n);
+    for (name, f) in list {
+        if ctx.cfg.parser_enabled(name) {
+            f(ctx);
+        }
+    }
+}

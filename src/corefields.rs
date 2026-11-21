@@ -1,0 +1,139 @@
+//! Fields defined by the core (packet.c, session.c, parsers.c, db.c) and the core mprotocols.
+
+use std::sync::OnceLock;
+
+use crate::field::{flags::*, FieldId, FieldRegistry, FieldType::*};
+
+pub struct CoreFields {
+    pub mac1: FieldId,
+    pub mac2: FieldId,
+    pub outermac1: FieldId,
+    pub outermac2: FieldId,
+    pub dscp: [FieldId; 2],
+    pub ttl: [FieldId; 2],
+    pub oui1: FieldId,
+    pub oui2: FieldId,
+    pub outeroui1: FieldId,
+    pub outeroui2: FieldId,
+    pub vlan: FieldId,
+    pub dot1q: FieldId,
+    pub dot1ad: FieldId,
+    pub vni: FieldId,
+    pub outerip1: FieldId,
+    pub outerip2: FieldId,
+    pub icmp_type: FieldId,
+    pub icmp_code: FieldId,
+    pub sctp_proto_id: FieldId,
+    pub arp_mac: FieldId,
+    pub arp_oui: FieldId,
+    pub arp_opcode: FieldId,
+    pub arp_ip: FieldId,
+    pub esis_type: FieldId,
+    pub isis_type: FieldId,
+    pub ospf_msg_type: FieldId,
+    pub ospf_router_id: FieldId,
+    pub ospf_area_id: FieldId,
+    pub ntlm_domain: FieldId,
+    pub ntlm_host: FieldId,
+    pub ntlm_target: FieldId,
+    pub ntlm_version: FieldId,
+    pub ntlm_type: FieldId,
+    pub asset: FieldId,
+}
+
+static CORE: OnceLock<CoreFields> = OnceLock::new();
+
+pub fn core() -> &'static CoreFields {
+    CORE.get().expect("core fields")
+}
+
+/// Fields defined before parsers load (packet.c / session.c / parsers.c).
+pub fn define_pre_parsers(r: &mut FieldRegistry) -> CoreFields {
+    let d = |r: &mut FieldRegistry, g: &str, k: &str, e: &str, db: &str, t, f| r.define(g, k, e, e, db, e, t, f);
+    let mac1 = d(r, "general", "lotermfield", "mac.src", "source.mac", StrHash, ECS_CNT | LINKED_SESSIONS | NOSAVE);
+    let mac2 = d(r, "general", "lotermfield", "mac.dst", "destination.mac", StrHash, ECS_CNT | LINKED_SESSIONS | NOSAVE);
+    let outermac1 = d(r, "general", "lotermfield", "outermac.src", "srcOuterMac", StrHash, ECS_CNT | LINKED_SESSIONS);
+    let outermac2 = d(r, "general", "lotermfield", "outermac.dst", "dstOuterMac", StrHash, ECS_CNT | LINKED_SESSIONS);
+    let dscp0 = d(r, "general", "integer", "dscp.src", "srcDscp", IntGHash, CNT);
+    let dscp1 = d(r, "general", "integer", "dscp.dst", "dstDscp", IntGHash, CNT);
+    let ttl0 = d(r, "general", "integer", "ttl.src", "srcTTL", IntGHash, CNT);
+    let ttl1 = d(r, "general", "integer", "ttl.dst", "dstTTL", IntGHash, CNT);
+    let oui1 = d(r, "general", "termfield", "oui.src", "srcOui", StrHash, CNT | LINKED_SESSIONS);
+    let oui2 = d(r, "general", "termfield", "oui.dst", "dstOui", StrHash, CNT | LINKED_SESSIONS);
+    let outeroui1 = d(r, "general", "termfield", "outeroui.src", "srcOuterOui", StrHash, CNT | LINKED_SESSIONS);
+    let outeroui2 = d(r, "general", "termfield", "outeroui.dst", "dstOuterOui", StrHash, CNT | LINKED_SESSIONS);
+    let vlan = d(r, "general", "integer", "vlan", "network.vlan.id", IntArrayUnique, ECS_CNT | LINKED_SESSIONS | NOSAVE);
+    let dot1q = d(r, "general", "integer", "vlan.dot1q", "dot1q.id", IntArrayUnique, CNT | LINKED_SESSIONS);
+    let dot1ad = d(r, "general", "integer", "vlan.dot1ad", "dot1ad.id", IntArrayUnique, CNT | LINKED_SESSIONS);
+    let vni = d(r, "general", "integer", "vni", "vni", IntGHash, CNT | LINKED_SESSIONS);
+    let outerip1 = d(r, "general", "ip", "outerip.src", "srcOuterIp", IpGHash, CNT | LINKED_SESSIONS);
+    let outerip2 = d(r, "general", "ip", "outerip.dst", "dstOuterIp", IpGHash, CNT | LINKED_SESSIONS);
+    // session.c
+    r.protocol = d(r, "general", "termfield", "protocols", "protocol", StrHash, CNT | LINKED_SESSIONS);
+    // parsers.c
+    r.user = d(r, "general", "lotermfield", "user", "user", StrHash, CNT | LINKED_SESSIONS);
+    let ntlm_domain = d(r, "ntlm", "termfield", "ntlm.domain", "ntlm.domain", StrHash, CNT);
+    let ntlm_host = d(r, "ntlm", "termfield", "ntlm.host", "ntlm.host", StrHash, CNT);
+    let ntlm_target = d(r, "ntlm", "termfield", "ntlm.targetName", "ntlm.targetName", StrHash, CNT);
+    let ntlm_version = d(r, "ntlm", "termfield", "ntlm.version", "ntlm.version", StrHash, CNT);
+    let ntlm_type = d(r, "ntlm", "integer", "ntlm.type", "ntlm.type", IntGHash, CNT);
+    // core mprotocol "parsers"
+    let arp_mac = d(r, "arp", "lotermfield", "arp.mac", "arp.mac", StrHash, CNT);
+    let arp_oui = d(r, "arp", "termfield", "arp.oui", "arp.oui", StrHash, CNT);
+    let arp_opcode = d(r, "arp", "integer", "arp.opcode", "arp.opcode", IntGHash, CNT);
+    let arp_ip = d(r, "arp", "ip", "arp.ip", "arp.ip", IpGHash, CNT);
+    let esis_type = d(r, "esis", "lotermfield", "esis.type", "esis.type", StrGHash, 0);
+    let icmp_type = d(r, "general", "integer", "icmp.type", "icmp.type", IntGHash, 0);
+    let icmp_code = d(r, "general", "integer", "icmp.code", "icmp.code", IntGHash, 0);
+    let isis_type = d(r, "isis", "lotermfield", "isis.msgType", "isis.msgType", StrGHash, 0);
+    let ospf_msg_type = d(r, "ospf", "termfield", "ospf.msgType", "ospf.msgType", StrGHash, 0);
+    let ospf_router_id = d(r, "ospf", "termfield", "ospf.routerId", "ospf.routerId", StrGHash, 0);
+    let ospf_area_id = d(r, "ospf", "termfield", "ospf.areaId", "ospf.areaId", StrGHash, 0);
+    let sctp_proto_id = d(r, "sctp", "integer", "sctp.protoId", "sctp.protoId", IntGHash, 0);
+    CoreFields {
+        mac1,
+        mac2,
+        outermac1,
+        outermac2,
+        dscp: [dscp0, dscp1],
+        ttl: [ttl0, ttl1],
+        oui1,
+        oui2,
+        outeroui1,
+        outeroui2,
+        vlan,
+        dot1q,
+        dot1ad,
+        vni,
+        outerip1,
+        outerip2,
+        icmp_type,
+        icmp_code,
+        sctp_proto_id,
+        arp_mac,
+        arp_oui,
+        arp_opcode,
+        arp_ip,
+        esis_type,
+        isis_type,
+        ospf_msg_type,
+        ospf_router_id,
+        ospf_area_id,
+        ntlm_domain,
+        ntlm_host,
+        ntlm_target,
+        ntlm_version,
+        ntlm_type,
+        asset: FieldId::NONE,
+    }
+}
+
+/// Fields defined after parsers load (tags, asset, custom-fields).
+pub fn define_post_parsers(r: &mut FieldRegistry, mut c: CoreFields, custom: &[(String, String)]) {
+    r.tags = r.define("general", "termfield", "tags", "Tags", "tags", "Tags", StrHash, CNT | LINKED_SESSIONS);
+    c.asset = r.define("general", "lotermfield", "asset", "Asset", "asset", "Asset", StrHash, CNT | LINKED_SESSIONS);
+    for (k, v) in custom {
+        r.define_text(Some(k), v);
+    }
+    let _ = CORE.set(c);
+}
