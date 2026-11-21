@@ -46,6 +46,28 @@ impl BuildHasher for FixedState {
 
 type Key = (u8, SessionId);
 
+/// Pcap "writer" (Arkime `arkime_writer_write`): maps a packet to the file number its position refers to.
+/// In-place mode creates the files doc for an input file on its first written packet.
+pub trait PcapWriter: Send {
+    /// File number for `file_idx` (creates the file record on first use, `first` = this packet's time).
+    fn file_num(&mut self, file_idx: u32, ts_sec: i64, ts_usec: i64) -> u32;
+    /// A session wrote its first packet (since its last save) into `file_idx`.
+    fn session_started(&mut self, file_idx: u32);
+    /// A session already present in another file wrote a packet into `file_idx`.
+    fn session_present(&mut self, file_idx: u32);
+}
+
+/// Counters for the end-of-run accounting.
+#[derive(Default, Debug, Clone)]
+pub struct ShardStats {
+    /// Packets that reached `process_packet`.
+    pub packets_in: u64,
+    /// Packets counted into a session (`session->packets[dir]++`).
+    pub packets_in_sessions: u64,
+    /// Bytes (pktlen) of packets whose position was recorded.
+    pub written_bytes: u64,
+}
+
 pub struct Shard {
     cfg: Arc<Config>,
     slab: Vec<Option<Session>>,
@@ -57,6 +79,11 @@ pub struct Shard {
     last_packet_secs: i64,
     created: u64,
     pub docs: Vec<Doc>,
+    /// Pcap writer (ES / dry-run modes). None = `--tests` behaviour (no file markers).
+    pub writer: Option<Box<dyn PcapWriter>>,
+    /// Document id / save options.
+    pub doc_ctx: db::DocCtx,
+    pub stats: ShardStats,
     /// per priority queue: slab idx -> (expire, uw), in expiry-list order
     pqs: Vec<indexmap::IndexMap<u32, (i64, u64)>>,
     pq_entries: usize,
@@ -76,6 +103,9 @@ impl Shard {
             last_packet_secs: 0,
             created: 0,
             docs: Vec::new(),
+            writer: None,
+            doc_ctx: db::DocCtx::default(),
+            stats: ShardStats::default(),
             pqs: vec![indexmap::IndexMap::new(); crate::parsers::pqs().len()],
             pq_entries: 0,
             pq_last_run: 0,
@@ -84,6 +114,17 @@ impl Shard {
 
     pub fn session_count(&self) -> usize {
         self.table.len()
+    }
+
+    /// Open sessions per `SesType` (tcp, udp, icmp, sctp, esp, other) — `arkime_session_watch_count`.
+    pub fn ses_counts(&self) -> [u32; 6] {
+        let mut c = [0u32; 6];
+        for k in self.table.keys() {
+            if let Some(x) = c.get_mut(k.0 as usize) {
+                *x += 1;
+            }
+        }
+        c
     }
 
     #[inline]
@@ -293,7 +334,7 @@ impl Shard {
 
     /// Second half of `arkime_session_save` (also `arkime_session_decr_outstanding` reaching zero).
     fn finish_save(&mut self, mut s: Session) {
-        if let Some(d) = db::save_session(&self.cfg, &mut s, true) {
+        if let Some(d) = db::save_session(&self.cfg, &mut self.doc_ctx, &mut s, true) {
             self.docs.push(d);
         }
         s.parsers_free();
@@ -315,7 +356,7 @@ impl Shard {
     fn mid_save(&mut self, i: u32, tv_sec: i64) {
         let cfg = self.cfg.clone();
         {
-            let s = self.s(i);
+            let s = self.slab[i as usize].as_mut().expect("live session");
             s.parsers_save(false);
             if let Some(h) = crate::parsers::session_hooks() {
                 (h.pre_save)(s, false);
@@ -323,7 +364,7 @@ impl Shard {
             if s.root_id == RootId::None {
                 s.root_id = RootId::Pending;
             }
-            if let Some(d) = db::save_session(&cfg, s, false) {
+            if let Some(d) = db::save_session(&cfg, &mut self.doc_ctx, s, false) {
                 self.docs.push(d);
             }
             let s = self.s(i);
@@ -441,6 +482,7 @@ impl Shard {
     /// `arkime_packet_process`
     pub fn process_packet(&mut self, mut p: Packet) {
         let cfg = self.cfg.clone();
+        self.stats.packets_in += 1;
         self.last_packet_secs = p.ts_sec;
         self.pq_run(10);
         let id = create_session_id(&cfg, &p);
@@ -455,6 +497,8 @@ impl Shard {
                 let s = self.s(i);
                 s.save_time = (p.ts_sec + cfg.tcp_save_timeout as i64) as u64;
                 s.first_packet = TimeVal { sec: p.ts_sec, usec: p.ts_usec };
+                s.first_file_idx = p.file_idx;
+                s.first_file_pos = p.file_pos;
                 if p.m.ip_protocol != 0 {
                     s.ip_protocol = p.m.ip_protocol;
                     if p.at(ipo) >> 4 == 4 {
@@ -500,9 +544,30 @@ impl Shard {
         let dir = p.m.direction as usize;
         s.packets[dir] += 1;
         s.bytes[dir] += p.m.pktlen as u64;
+        self.stats.packets_in_sessions += 1;
+        let s = self.slab[i as usize].as_mut().expect("live session");
         let packets = s.packets[0] + s.packets[1];
         if packets <= s.stop_saving as u32 {
-            // in-place dry run: writerFileNum is always 0, so no fileId/negative markers
+            self.stats.written_bytes += p.m.pktlen as u64;
+            if let Some(w) = self.writer.as_mut() {
+                // writer-inplace.c + packet.c: file markers (-fileNum) and fileId
+                let num = w.file_num(p.file_idx, p.ts_sec, p.ts_usec);
+                if s.last_file_num == 0 {
+                    w.session_started(p.file_idx);
+                    w.session_present(p.file_idx);
+                } else if s.last_file_num != num {
+                    w.session_present(p.file_idx);
+                }
+                if s.last_file_num != num {
+                    s.last_file_num = num;
+                    s.file_num.push(num);
+                    s.file_pos.push(-(num as i64));
+                    if cfg.enable_packet_len {
+                        s.file_len.push(0);
+                    }
+                }
+            }
+            // without a writer (--tests): writerFileNum is always 0, so no fileId/negative markers
             s.file_pos.push(p.file_pos as i64);
             if cfg.enable_packet_len {
                 s.file_len.push(16u16.wrapping_add(p.m.pktlen));

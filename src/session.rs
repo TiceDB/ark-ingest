@@ -278,6 +278,10 @@ pub struct Session {
     pub databytes: [u64; 2],
     pub total_databytes: [u64; 2],
     pub last_file_num: u32,
+    /// Provenance of the session's first packet (input file index in the stream, record offset):
+    /// part of the deterministic document id.
+    pub first_file_idx: u32,
+    pub first_file_pos: u64,
     pub save_time: u64,
     pub packets: [u32; 2],
     pub port1: u16,
@@ -322,6 +326,8 @@ pub struct Session {
     pub in_pq: bool,
     /// Opaque per-session state owned by an extension (the Python host); dropped with the session.
     pub ext: Option<Box<dyn std::any::Any + Send>>,
+    /// Pending `Session::replace_current_parser` request of the parser currently running.
+    pub parser_replace: Option<crate::parsers::ParserReplace>,
 }
 
 impl Session {
@@ -348,6 +354,8 @@ impl Session {
             databytes: [0; 2],
             total_databytes: [0; 2],
             last_file_num: 0,
+            first_file_idx: 0,
+            first_file_pos: 0,
             save_time: 0,
             packets: [0; 2],
             port1: 0,
@@ -384,6 +392,7 @@ impl Session {
             pq_ops: Vec::new(),
             in_pq: false,
             ext: None,
+            parser_replace: None,
         }
     }
 

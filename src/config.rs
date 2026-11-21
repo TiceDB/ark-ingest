@@ -221,6 +221,10 @@ const KNOWN_KEYS: &[&str] = &[
     "maxPacketsInQueue", "pcapBufferSize", "pcapWriteSize", "plugins", "rootPlugins", "viewPort",
     "dropUser", "dropGroup", "spiDataMaxIndices", "passwordSecret", "httpRealm", "interface",
     "disablePython", "pythonMode", "pythonCallbackNameKeys",
+    // ES output (src/esout.rs)
+    "elasticsearchAPIKey", "elasticsearchBasicAuth", "compressES", "esBulkQuery", "noLockPcap", "hostname",
+    "idMode", "idProvenance", "dstatsIntervals", "statsInterval", "esMaxInflightBulks", "esInflightBudgetMB",
+    "esRetryForever", "esMaxAttempts", "deadLetterDir", "esRequestTimeout", "freeSpaceG",
 ];
 
 /// Settings used by the core engine. Parsers read their own keys through `raw`.
