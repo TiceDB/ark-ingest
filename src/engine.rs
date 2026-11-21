@@ -1,0 +1,141 @@
+//! Wires reader -> decoder -> shard -> document sink.
+
+use std::io::Write;
+use std::sync::Arc;
+
+use crate::config::Config;
+use crate::corefields;
+use crate::db::Doc;
+use crate::decode::Decoder;
+use crate::field::{self, FieldRegistry};
+use crate::geo::{self, GeoDb};
+use crate::packet::Packet;
+use crate::parsers::{self, Classifiers, ParserInit};
+use crate::reader::PcapReader;
+use crate::shard::Shard;
+
+/// Receives finished session documents.
+pub trait DocSink {
+    fn doc(&mut self, d: Doc);
+}
+
+/// Arkime `--tests` output on a writer (stderr in the CLI).
+pub struct TestsSink<W: Write> {
+    w: W,
+    n: usize,
+}
+
+impl<W: Write> TestsSink<W> {
+    pub fn new(mut w: W) -> Self {
+        let _ = w.write_all(b"{\"sessions3\": [\n");
+        TestsSink { w, n: 0 }
+    }
+    pub fn finish(mut self) -> W {
+        let _ = self.w.write_all(b"]}\n");
+        let _ = self.w.flush();
+        self.w
+    }
+}
+
+impl<W: Write> DocSink for TestsSink<W> {
+    fn doc(&mut self, d: Doc) {
+        self.n += 1;
+        let mut out = Vec::with_capacity(d.body.len() + 128);
+        out.extend_from_slice(if self.n == 1 { b"  " } else { b"  ," });
+        out.extend_from_slice(b"{\"header\":{\"index\":{\"_index\":\"");
+        out.extend_from_slice(d.index.as_bytes());
+        out.push(b'"');
+        if let Some(id) = &d.id {
+            out.extend_from_slice(b", \"_id\": \"");
+            out.extend_from_slice(id.as_bytes());
+            out.push(b'"');
+        }
+        out.extend_from_slice(b"}},\n  \"body\":");
+        out.extend_from_slice(&d.body);
+        out.extend_from_slice(b"}\n");
+        let _ = self.w.write_all(&out);
+    }
+}
+
+/// One-time global initialisation (field registry, classifiers, geo). Idempotent.
+pub fn init_globals(cfg: &Config) -> Result<(), String> {
+    if field::try_registry().is_some() {
+        return Ok(());
+    }
+    let mut reg = FieldRegistry::new();
+    let core = corefields::define_pre_parsers(&mut reg);
+    let mut cls = Classifiers::default();
+    {
+        let mut ctx = ParserInit { fields: &mut reg, cfg, classifiers: &mut cls };
+        parsers::init_all(&mut ctx);
+    }
+    let custom: Vec<(String, String)> = cfg
+        .raw
+        .section_keys("custom-fields")
+        .into_iter()
+        .filter_map(|k| cfg.raw.section_str("custom-fields", &k).map(|v| (k, v)))
+        .collect();
+    corefields::define_post_parsers(&mut reg, core, &custom);
+    reg.finalize();
+    field::install(reg);
+    parsers::install(cls);
+    let g = GeoDb::load(&cfg.geo_country, &cfg.geo_asn, cfg.rir_file.as_deref(), cfg.oui_file.as_deref())?;
+    geo::install(g);
+    Ok(())
+}
+
+pub struct Engine {
+    pub cfg: Arc<Config>,
+    pub decoder: Decoder,
+    pub shard: Shard,
+    pending: Vec<Packet>,
+}
+
+impl Engine {
+    pub fn new(cfg: Config) -> Result<Engine, String> {
+        init_globals(&cfg)?;
+        let cfg = Arc::new(cfg);
+        Ok(Engine { decoder: Decoder::new(cfg.clone()), shard: Shard::new(cfg.clone()), cfg, pending: Vec::new() })
+    }
+
+    fn drain(&mut self, sink: &mut dyn DocSink) {
+        for d in self.shard.docs.drain(..) {
+            sink.doc(d);
+        }
+    }
+
+    /// Feed one raw record.
+    pub fn packet(&mut self, p: Packet, sink: &mut dyn DocSink) {
+        self.decoder.batch(p, &mut self.pending);
+        let pend = std::mem::take(&mut self.pending);
+        for p in pend {
+            self.shard.process_commands();
+            self.shard.process_packet(p);
+            self.drain(sink);
+        }
+    }
+
+    /// Process a whole file as part of the current stream (sessions continue across files).
+    pub fn file(&mut self, path: &str, file_idx: u32, sink: &mut dyn DocSink) -> Result<(), String> {
+        let mut r = PcapReader::open(path).map_err(|e| format!("{path}: {e}"))?;
+        r.read_truncated_packets = self.cfg.read_truncated_packets;
+        while let Some(rec) = r.next_record() {
+            let p = Packet::new(rec.data, rec.ts_sec, rec.ts_usec, rec.pos, file_idx, rec.dlt);
+            self.packet(p, sink);
+        }
+        let st = &r.stats;
+        if let Some(e) = &st.error {
+            eprintln!("WARNING - {path}: {e}");
+        }
+        if st.truncated_tail_bytes > 0 {
+            eprintln!("WARNING - {path}: dropped {} bytes of truncated tail", st.truncated_tail_bytes);
+        }
+        Ok(())
+    }
+
+    /// End of stream: save all sessions.
+    pub fn finish(&mut self, sink: &mut dyn DocSink) {
+        self.shard.flush();
+        self.drain(sink);
+    }
+}
