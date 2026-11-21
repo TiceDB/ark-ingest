@@ -226,7 +226,7 @@ const KNOWN_KEYS: &[&str] = &[
     "idMode", "idProvenance", "dstatsIntervals", "statsInterval", "esMaxInflightBulks", "esInflightBudgetMB",
     "esRetryForever", "esMaxAttempts", "deadLetterDir", "esRequestTimeout", "freeSpaceG",
     // threading and memory model (src/engine.rs, src/spill.rs, src/mem.rs)
-    "timeoutMode", "memoryBudget", "spillDir", "spillForce", "spillCompressLevel",
+    "timeoutMode", "memoryBudget", "spillDir", "spillForce", "spillCompressLevel", "stuckSeconds",
 ];
 
 /// Settings used by the core engine. Parsers read their own keys through `raw`.

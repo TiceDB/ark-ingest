@@ -34,6 +34,7 @@ impl List {
 enum QKind {
     Q,
     Tcp,
+    Res,
 }
 
 /// Fixed-seed hasher: deterministic across runs (no time salt).
@@ -138,12 +139,17 @@ pub struct ShardTotals {
 enum Body {
     Free,
     Ram(Box<Session>),
+    Spilled(crate::spill::SpillRef),
 }
 
 const F_IN_Q: u8 = 1;
 const F_IN_TCPQ: u8 = 2;
 const F_CLOSING: u8 = 4;
 const F_IN_PQ: u8 = 8;
+/// in the resident LRU list (candidates for spilling)
+const F_RES: u8 = 16;
+/// could not be spilled (counted as unspillable until its next packet)
+const F_PINNED: u8 = 32;
 
 /// Always-resident part of a session.
 struct Slot {
@@ -152,6 +158,9 @@ struct Slot {
     q_next: u32,
     tcp_prev: u32,
     tcp_next: u32,
+    /// resident LRU links
+    r_prev: u32,
+    r_next: u32,
     /// `last_packet.sec` (idle timeout)
     last_sec: i64,
     /// closing / long-open queue deadline
@@ -171,6 +180,8 @@ impl Slot {
             q_next: NIL,
             tcp_prev: NIL,
             tcp_next: NIL,
+            r_prev: NIL,
+            r_next: NIL,
             last_sec: 0,
             save_time: 0,
             created: 0,
@@ -255,6 +266,20 @@ pub struct Shard {
     /// Open sessions per `SesType`.
     ses_counts: [u32; 6],
     pub live: Arc<ShardLive>,
+    /// Resident sessions, least recently used first.
+    resident: List,
+    /// Shard index (spill file name).
+    pub index: usize,
+    spill: Option<crate::spill::SpillFile>,
+    /// The spill file could not be created/written (disk full): treated as pressure, nothing is lost.
+    spill_failed_at: Option<std::time::Instant>,
+    spilled: u64,
+    pinned: u64,
+    pinned_bytes: u64,
+    spill_writes: u64,
+    spill_restores: u64,
+    packets_since_check: u32,
+    last_trim: Option<std::time::Instant>,
 }
 
 /// (size of the resident slot stub, size of a session body) in bytes.
@@ -281,6 +306,17 @@ impl Shard {
             pq_last_run: 0,
             ses_counts: [0; 6],
             live: Arc::new(ShardLive::default()),
+            resident: List::new(),
+            index: 0,
+            spill: None,
+            spill_failed_at: None,
+            spilled: 0,
+            pinned: 0,
+            pinned_bytes: 0,
+            spill_writes: 0,
+            spill_restores: 0,
+            packets_since_check: 0,
+            last_trim: None,
         }
     }
 
@@ -296,6 +332,144 @@ impl Shard {
         for k in 0..6 {
             l.ses[k].store(self.ses_counts[k] as u64, Relaxed);
         }
+        l.spilled.store(self.spilled, Relaxed);
+        l.spill_bytes.store(self.spill.as_ref().map_or(0, |f| f.live_bytes), Relaxed);
+        l.unspillable.store(self.pinned, Relaxed);
+        l.unspillable_bytes.store(self.pinned_bytes, Relaxed);
+        l.spill_writes.store(self.spill_writes, Relaxed);
+        l.spill_restores.store(self.spill_restores, Relaxed);
+    }
+
+    // ---- spilling (PLAN §4.6.3) ---------------------------------------------------------
+
+    /// Bring a spilled session body back into RAM.
+    fn ensure(&mut self, i: u32) {
+        let Body::Spilled(r) = self.slab.get(i).body else { return };
+        let f = self.spill.as_mut().expect("spill file");
+        let b = f.take(r).unwrap_or_else(|e| panic!("FATAL - spill file read failed: {e}"));
+        let sess = crate::spill::decode(&b).expect("FATAL - corrupt spill record");
+        self.slab.get_mut(i).body = Body::Ram(Box::new(sess));
+        self.spilled -= 1;
+        self.spill_restores += 1;
+        self.push_tail(ListRef::Res, i);
+    }
+
+    /// Rough RAM size of a session body (for the unspillable estimate).
+    fn body_estimate(s: &Session) -> u64 {
+        (std::mem::size_of::<Session>() + 64 * s.fields.len() + 256 * s.parsers.len()) as u64
+    }
+
+    fn unpin(&mut self, i: u32) {
+        let st = self.slab.get(i);
+        if !st.has(F_PINNED) {
+            return;
+        }
+        let est = match &st.body {
+            Body::Ram(b) => Self::body_estimate(b),
+            _ => 0,
+        };
+        self.slab.get_mut(i).set(F_PINNED, false);
+        self.pinned -= 1;
+        self.pinned_bytes = self.pinned_bytes.saturating_sub(est);
+        if matches!(self.slab.get(i).body, Body::Ram(_)) && !self.slab.get(i).has(F_RES) {
+            self.push_tail(ListRef::Res, i);
+        }
+    }
+
+    /// Spill one resident session. Returns false when it stays in RAM.
+    fn spill_one(&mut self, i: u32) -> bool {
+        if self.spill_failed_at.is_some_and(|t| t.elapsed().as_secs() < 5) {
+            return false;
+        }
+        let st = self.slab.get(i);
+        if st.has(F_PINNED) {
+            return false;
+        }
+        let Body::Ram(sess) = &st.body else { return false };
+        let data = match crate::spill::encode(sess) {
+            Ok(d) => d,
+            Err(_) => {
+                let est = Self::body_estimate(sess);
+                self.pinned += 1;
+                self.pinned_bytes += est;
+                if self.slab.get(i).has(F_RES) {
+                    self.remove(ListRef::Res, i);
+                }
+                self.slab.get_mut(i).set(F_PINNED, true);
+                return false;
+            }
+        };
+        if self.spill.is_none() {
+            match crate::spill::SpillFile::create(&self.cfg.spill_dir, self.index, self.cfg.raw.int("spillCompressLevel", 1, 0, 19) as i32) {
+                Ok(f) => self.spill = Some(f),
+                Err(e) => {
+                    eprintln!("WARNING - can't create spill file in {}: {e}", self.cfg.spill_dir);
+                    self.spill_failed_at = Some(std::time::Instant::now());
+                    return false;
+                }
+            }
+        }
+        let old = crate::mem::set_tag(crate::mem::Tag::Spill);
+        let r = self.spill.as_mut().unwrap().write(&data);
+        crate::mem::set_tag(old);
+        match r {
+            Ok(r) => {
+                if self.slab.get(i).has(F_RES) {
+                    self.remove(ListRef::Res, i);
+                }
+                self.slab.get_mut(i).body = Body::Spilled(r);
+                self.spilled += 1;
+                self.spill_writes += 1;
+                self.spill_failed_at = None;
+                true
+            }
+            Err(e) => {
+                // disk full etc.: keep the session in RAM; memory pressure then blocks admission
+                eprintln!("WARNING - spill write failed ({e}); sessions stay in memory");
+                self.spill_failed_at = Some(std::time::Instant::now());
+                false
+            }
+        }
+    }
+
+    /// Spill least recently used sessions according to the memory pressure. Returns sessions spilled.
+    pub fn maybe_spill(&mut self) -> usize {
+        let Some(b) = crate::mem::budget() else { return 0 };
+        let n = self.resident.count as usize;
+        let want = match b.pressure() {
+            crate::mem::Pressure::Normal => return 0,
+            crate::mem::Pressure::Spill => (n / 64).max(64),
+            crate::mem::Pressure::Block => (n / 8).max(256),
+            crate::mem::Pressure::Hard => (n / 4).max(1024),
+        };
+        let mut done = 0;
+        let mut tries = 0;
+        while done < want && tries < want * 2 {
+            let h = self.resident.head;
+            if h == NIL {
+                break;
+            }
+            tries += 1;
+            if self.spill_one(h) {
+                done += 1;
+            } else if self.slab.get(h).has(F_RES) {
+                // write failure: stop for now
+                break;
+            }
+        }
+        if done >= 1024 && self.last_trim.is_none_or(|t| t.elapsed().as_millis() > 250) {
+            crate::mem::trim();
+            self.last_trim = Some(std::time::Instant::now());
+        }
+        if done > 0 {
+            self.publish();
+        }
+        done
+    }
+
+    /// Resident sessions that could still be spilled.
+    pub fn spillable(&self) -> usize {
+        self.resident.count as usize
     }
 
     pub fn session_count(&self) -> usize {
@@ -309,9 +483,10 @@ impl Shard {
 
     #[inline]
     fn s(&mut self, i: u32) -> &mut Session {
+        self.ensure(i);
         match &mut self.slab.get_mut(i).body {
             Body::Ram(b) => b,
-            Body::Free => panic!("session slot {i} is free"),
+            _ => panic!("session slot {i} is free"),
         }
     }
 
@@ -327,6 +502,7 @@ impl Shard {
         match k {
             QKind::Q => (&mut s.q_prev, &mut s.q_next),
             QKind::Tcp => (&mut s.tcp_prev, &mut s.tcp_next),
+            QKind::Res => (&mut s.r_prev, &mut s.r_next),
         }
     }
 
@@ -335,6 +511,7 @@ impl Shard {
             ListRef::Proto(m) => &mut self.queues[m as usize],
             ListRef::Closing => &mut self.closing,
             ListRef::Tcp => &mut self.tcpq,
+            ListRef::Res => &mut self.resident,
         }
     }
 
@@ -359,6 +536,7 @@ impl Shard {
         match k {
             QKind::Q => s.set(F_IN_Q, true),
             QKind::Tcp => s.set(F_IN_TCPQ, true),
+            QKind::Res => s.set(F_RES, true),
         }
     }
 
@@ -386,6 +564,7 @@ impl Shard {
         match k {
             QKind::Q => s.set(F_IN_Q, false),
             QKind::Tcp => s.set(F_IN_TCPQ, false),
+            QKind::Res => s.set(F_RES, false),
         }
     }
 
@@ -413,6 +592,11 @@ impl Shard {
                 let m = self.slab.get(i).mprotocol;
                 self.move_tail(ListRef::Proto(m), i);
             }
+            self.ensure(i);
+            self.unpin(i);
+            if self.slab.get(i).has(F_RES) {
+                self.move_tail(ListRef::Res, i);
+            }
             return (i, false);
         }
         let s = Session::new(id, mp, self.cfg.max_packets as u16, created);
@@ -426,6 +610,7 @@ impl Shard {
         self.table.insert_unique(fp[0], i, |&j| slab.get(j).fp[0]);
         self.ses_counts[mp.ses() as usize] += 1;
         self.push_tail(ListRef::Proto(mp), i);
+        self.push_tail(ListRef::Res, i);
         (i, true)
     }
 
@@ -493,6 +678,11 @@ impl Shard {
 
     /// `arkime_session_save`
     pub fn save(&mut self, i: u32) {
+        self.ensure(i);
+        self.unpin(i);
+        if self.slab.get(i).has(F_RES) {
+            self.remove(ListRef::Res, i);
+        }
         let fp = self.slab.get(i).fp;
         if let Ok(e) = self.table.find_entry(fp[0], |&j| j == i) {
             e.remove();
@@ -555,6 +745,7 @@ impl Shard {
     /// `arkime_session_mid_save`
     fn mid_save(&mut self, i: u32, tv_sec: i64) {
         let cfg = self.cfg.clone();
+        self.ensure(i);
         {
             let Body::Ram(s) = &mut self.slab.get_mut(i).body else { panic!("mid-save of a free slot") };
             s.parsers_save(false);
@@ -614,8 +805,21 @@ impl Shard {
             self.process_commands();
             self.last_packet_secs = p.ts_sec;
         }
-        self.process_packet(p);
-        self.publish();
+        let i = self.process_packet(p);
+        if self.cfg.spill_force {
+            // test mode: every session goes through the spill file between any two of its packets
+            if let Some(i) = i
+                && self.live(i)
+            {
+                self.spill_one(i);
+            }
+        }
+        self.packets_since_check += 1;
+        if self.packets_since_check >= 64 {
+            self.packets_since_check = 0;
+            self.maybe_spill();
+            self.publish();
+        }
     }
 
     /// The stream watermark advanced to `w` (exact timeout mode; broadcast to every shard).
@@ -716,7 +920,7 @@ impl Shard {
     }
 
     /// `arkime_packet_process` (the clock was set by `on_packet`)
-    fn process_packet(&mut self, mut p: Packet) {
+    fn process_packet(&mut self, mut p: Packet) -> Option<u32> {
         let cfg = self.cfg.clone();
         self.stats.packets_in += 1;
         self.pq_run(if cfg.timeout_exact { usize::MAX } else { 10 });
@@ -765,10 +969,10 @@ impl Shard {
             break;
         }
         if !self.live(i) {
-            return;
+            return None;
         }
         if self.s(i).stop_spi {
-            return;
+            return None;
         }
         let s = self.s(i);
         s.last_packet = TimeVal { sec: p.ts_sec, usec: p.ts_usec };
@@ -819,6 +1023,7 @@ impl Shard {
         }
         self.process(i, &p);
         self.apply_deferred(i);
+        Some(i)
     }
 
     fn first_packets(&mut self, i: u32, p: &Packet) {
@@ -1139,12 +1344,14 @@ enum ListRef {
     Proto(MProto),
     Closing,
     Tcp,
+    Res,
 }
 
 impl ListRef {
     fn kind(self) -> QKind {
         match self {
             ListRef::Tcp => QKind::Tcp,
+            ListRef::Res => QKind::Res,
             _ => QKind::Q,
         }
     }

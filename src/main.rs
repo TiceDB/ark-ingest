@@ -16,9 +16,11 @@ static ALLOC: mem::Tracking = mem::Tracking;
 fn mem_report(e: &Engine) {
     let (s, f) = (e.mem_start, e.mem_eof);
     let n = f.sessions.max(1) as f64;
-    let tags: Vec<String> = mem::TAG_NAMES.iter().zip(mem::heap_by_tag()).map(|(n, v)| format!("{n}={v}")).collect();
+    let mut tags: Vec<String> = mem::TAG_NAMES.iter().zip(mem::heap_by_tag()).map(|(n, v)| format!("{n}={v}")).collect();
+    tags.push(format!("python={}", mem::external_heap()));
+    let t = e.shard_totals();
     println!(
-        "mem: slot={}B session={}B interned={} sessions_at_eof={} heap_start={} heap_eof={} heap_peak={} rss_start={} rss_eof={} rss_peak={} heap_per_session={:.1} rss_per_session={:.1} tags={{{}}}",
+        "mem: slot={}B session={}B interned={} sessions_at_eof={} heap_start={} heap_eof={} heap_peak={} rss_start={} rss_eof={} rss_peak={} heap_per_session={:.1} rss_per_session={:.1} tags={{{}}} budget={} spill_writes={} spill_restores={} spilled_at_end={} unspillable={} unspillable_bytes={} blocked_ms={} shards={}",
         ark_ingest::shard::layout_sizes().0,
         ark_ingest::shard::layout_sizes().1,
         field::interned(),
@@ -31,7 +33,15 @@ fn mem_report(e: &Engine) {
         mem::rss_peak(),
         (f.heap - s.heap) as f64 / n,
         (f.rss as f64 - s.rss as f64) / n,
-        tags.join(",")
+        tags.join(","),
+        mem::budget().map_or(0, |b| b.limit),
+        t.spill_writes,
+        t.spill_restores,
+        t.spilled,
+        t.unspillable,
+        t.unspillable_bytes,
+        e.blocked_ms,
+        e.nshards
     );
 }
 
@@ -40,7 +50,10 @@ fn usage() -> ! {
         "usage: ark-ingest [--tests | --dryrun] -c <arkime.ini> [-n <node>] [--stats-json <path>] [-o key=value ...] -r <file> [-r <file> ...]\n\
          \n  default mode writes to Elasticsearch (config `elasticsearch`, `prefix`);\n\
          \x20 --tests   Arkime --tests JSON on stderr\n\
-         \x20 --dryrun  build every document exactly like ES mode, send nothing"
+         \x20 --dryrun  build every document exactly like ES mode, send nothing\n\
+         \x20 --threads N    session shards (packetThreads)\n\
+         \x20 --spill-force  spill every session to disk after each of its packets (test)\n\
+         \x20 --mem-report   print heap/RSS per session and spill counters at the end"
     );
     exit(2);
 }
@@ -83,6 +96,8 @@ fn main() {
             "-o" | "--option" => overrides.push(val()),
             "--stats-json" => stats_json = Some(val()),
             "--mem-report" => mem_rep = true,
+            "--spill-force" => overrides.push("spillForce=true".into()),
+            "--threads" => overrides.push(format!("packetThreads={}", val())),
             // accepted for command-line compatibility with capture
             "--flush" | "--insecure" | "-q" | "--quiet" => {}
             "-h" | "--help" => usage(),
