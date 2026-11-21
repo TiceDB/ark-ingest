@@ -796,7 +796,7 @@ impl<'a> Run<'a> {
         };
         let mut merge = Merge::new(inputs, self.pol.dedup, dedup);
         let mut n = 0u64;
-        let tick_every = 4096;
+        let tick_every = 256;
         loop {
             let Some((k, rec)) = merge.next() else { break };
             let idx = merge.inputs[k].idx;
@@ -936,7 +936,7 @@ impl<'a> Run<'a> {
         let r = self.write_checkpoint(CkKind::Progress).map_err(Stop::Error)?;
         self.wait_acks()?;
         match self.ctx.coord.heartbeat(&self.lease.stream, self.lease.generation, Some(&r)) {
-            Ok(()) => {}
+            Ok(()) => eprintln!("INFO - {}: progress checkpoint {r} recorded", self.lease.stream),
             Err(CoordError::Stale(_)) => {
                 self.fenced.store(true, Relaxed);
                 return Err(Stop::Fenced);

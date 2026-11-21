@@ -117,7 +117,10 @@ def norm_full(docs, files):
     for i, s in docs.items():
         s = dict(s)
         s.pop('@timestamp', None)
-        s['fileId'] = [os.path.basename(files.get((s.get('node'), n), {}).get('name', f'?{n}')) for n in s.get('fileId', [])]
+        fname = lambda n: os.path.basename(files.get((s.get('node'), n), {}).get('name', f'?{n}'))
+        s['fileId'] = [fname(n) for n in s.get('fileId', [])]
+        if 'packetPos' in s:
+            s['packetPos'] = [p if p >= 0 else fname(-p) for p in s['packetPos']]
         out[i] = json.dumps(s, sort_keys=True)
     return out
 
@@ -338,11 +341,14 @@ def test_split():
 
 def chaos_files(env, mash, mixed):
     d = f'{DATA}/chaos'
-    if not os.path.exists(f'{d}/m03.pcap'):
+    if not os.path.exists(f'{d}/m04.pcap'):
         os.makedirs(d, exist_ok=True)
-        sh(sys.executable, MK, 'split', mixed, f'{d}/m', '4')
+        big = data('mixed60.pcap', 'slice', '/home/ubuntu/bench-data/mixed.pcap', f'{DATA}/mixed60.pcap', '60')
+        sh(sys.executable, MK, 'split', big, f'{d}/m', '5')
+        big2 = data('mixed60b.pcap', 'slice', '/home/ubuntu/bench-data/mixed.pcap', f'{DATA}/mixed60b.pcap', '60', '60')
+        sh(sys.executable, MK, 'split', big2, f'{d}/n', '4')
         sh(sys.executable, MK, 'split', mash, f'{d}/c', '3')
-    return sorted(glob.glob(f'{d}/m*.pcap')), sorted(glob.glob(f'{d}/c*.pcap'))
+    return sorted(glob.glob(f'{d}/m*.pcap')), sorted(glob.glob(f'{d}/c*.pcap')), sorted(glob.glob(f'{d}/n*.pcap'))
 
 
 def test_chaos(kills=24):
@@ -351,8 +357,8 @@ def test_chaos(kills=24):
     clean = Env('chaosclean', 'wkclean')
     env = Env('chaos', 'wkchaos', ttl=3)
     try:
-        mfiles, cfiles = chaos_files(env, mash, mixed)
-        streams = [('cm', mfiles), ('cc', cfiles)]
+        mfiles, cfiles, nfiles = chaos_files(env, mash, mixed)
+        streams = [('cm', mfiles), ('cc', cfiles), ('cn', nfiles)]
         for iface, files in streams:
             for i, p in enumerate(files):
                 clean.submit(iface, p, final=i == len(files) - 1)
@@ -366,16 +372,16 @@ def test_chaos(kills=24):
                 env.submit(iface, p, final=i == len(files) - 1)
         rnd = random.Random(42)
         n = 0
-        opts = ('--max-files', '1', '-o', 'checkpointEvery=0.7')
+        opts = ('--max-files', '1', '-o', 'checkpointEvery=0.3')
         logp = f'{env.dir}/logs/chaos.log'
-        phases = {'checkpoint': 0, 'complete': 0, 'random': 0}
+        phases = {'checkpoint': 0, 'complete': 0, 'random': 0, 'progress': 0}
         while not env.idle([s for s, _ in streams]):
             env.start_worker('chaos', *opts, streams=2)
             if n >= kills:
                 env.wait_idle([s for s, _ in streams], timeout=900)
                 break
             # kill either at a random time or right when a phase starts
-            mode = rnd.choice(['random', 'random', 'checkpoint', 'complete'])
+            mode = rnd.choice(['random', 'random', 'checkpoint', 'complete', 'progress', 'progress'])
             t0 = time.time()
             size0 = os.path.getsize(logp)
             killed = False
@@ -386,9 +392,13 @@ def test_chaos(kills=24):
                     with open(logp) as f:
                         f.seek(size0)
                         txt = f.read()
-                    key = 'checkpoint ' if mode == 'checkpoint' else 'lease completed'
-                    if key in txt or ('INFO - ' in txt and mode == 'complete' and 'batch complete' in txt):
+                    if mode == 'progress' and 'recorded' in txt:
+                        time.sleep(rnd.uniform(0.02, 0.3))  # inside a file, after a progress checkpoint
+                        killed = True
+                    elif mode == 'checkpoint' and 'checkpoint ' in txt:
                         time.sleep(rnd.uniform(0, 0.05))
+                        killed = True
+                    elif mode == 'complete' and 'batch complete' in txt:
                         killed = True
                 if killed:
                     env.kill('chaos')
@@ -405,9 +415,19 @@ def test_chaos(kills=24):
         got = norm_full(es_docs('wkchaos'), es_files('wkchaos'))
         same_ids = set(want) == set(got)
         diff_src = [i for i in want if i in got and want[i] != got[i]]
+        from collections import Counter
+        keys = Counter()
+        for i in diff_src:
+            a, b = json.loads(want[i]), json.loads(got[i])
+            for k in set(a) | set(b):
+                if a.get(k) != b.get(k):
+                    keys[k] += 1
+        log('  differing keys:', dict(keys.most_common(10)))
         for i in diff_src[:2]:
-            log('  want', want[i][:600])
-            log('  got ', got[i][:600])
+            a, b = json.loads(want[i]), json.loads(got[i])
+            for k in set(a) | set(b):
+                if a.get(k) != b.get(k):
+                    log(f'  {i} {k}: want={str(a.get(k))[:200]} got={str(b.get(k))[:200]}')
         bad = ledger_ok(env, allowed=('done',))
         ok = check('chaos/state', same_ids and not diff_src,
                    f'kills={n} {phases} docs want={len(want)} got={len(got)} missing={len(set(want) - set(got))} extra={len(set(got) - set(want))} differing={len(diff_src)}')
