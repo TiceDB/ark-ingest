@@ -28,6 +28,11 @@ render_config() {
   sed -e "s|@PREFIX@|$prefix|g" -e "s|@PORT@|$port|g" -e "s|@ES@|$ES_URL|g" \
       -e "s|@NODE@|$E2E_NODE|g" -e "s|@PCAPDIR@|$RUN_DIR/$prefix/pcap|g" \
       "$E2E_DIR/viewer.ini" > "$RUN_DIR/$prefix/viewer.ini"
+  # E2E_VIEWER_EXTRA: extra [default] lines, e.g. queryExtraIndices for ark-ingest indexMode=grouped
+  if [ -n "${E2E_VIEWER_EXTRA:-}" ]; then
+    awk -v extra="$E2E_VIEWER_EXTRA" '/^\[user-setting-defaults\]/{print extra; print ""} {print}' \
+      "$RUN_DIR/$prefix/viewer.ini" > "$RUN_DIR/$prefix/viewer.ini.tmp" && mv "$RUN_DIR/$prefix/viewer.ini.tmp" "$RUN_DIR/$prefix/viewer.ini"
+  fi
   mkdir -p "$RUN_DIR/$prefix/pcap"
   echo "$RUN_DIR/$prefix/viewer.ini"
 }
