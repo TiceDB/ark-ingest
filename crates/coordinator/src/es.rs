@@ -100,6 +100,42 @@ impl EsClient {
         Ok(())
     }
 
+    /// Concrete index names matching `pattern` (open and closed).
+    pub async fn indices(&self, pattern: &str) -> anyhow::Result<Vec<String>> {
+        let (st, v) = self
+            .req(Method::GET, &format!("_cat/indices/{pattern}?format=json&h=index&expand_wildcards=open,closed"), None)
+            .await?;
+        if st == StatusCode::NOT_FOUND {
+            return Ok(vec![]);
+        }
+        let mut out: Vec<String> =
+            v.as_array().into_iter().flatten().filter_map(|r| r["index"].as_str().map(String::from)).collect();
+        out.sort();
+        Ok(out)
+    }
+
+    /// Delete indices by exact name (works with `action.destructive_requires_name`).
+    pub async fn delete_indices(&self, names: &[String]) -> anyhow::Result<()> {
+        for chunk in names.chunks(50) {
+            self.req(Method::DELETE, &format!("{}?ignore_unavailable=true", chunk.join(",")), None).await?;
+        }
+        Ok(())
+    }
+
+    /// Start `_forcemerge?only_expunge_deletes=true` in the background; returns the task id.
+    pub async fn expunge_deletes_async(&self, indices: &str) -> anyhow::Result<Option<String>> {
+        let (_, v) = self
+            .req(
+                Method::POST,
+                &format!(
+                    "{indices}/_forcemerge?only_expunge_deletes=true&wait_for_completion=false&ignore_unavailable=true&allow_no_indices=true"
+                ),
+                None,
+            )
+            .await?;
+        Ok(v["task"].as_str().map(String::from))
+    }
+
     /// Delete one document; true if it existed.
     pub async fn delete_doc(&self, index: &str, id: &str) -> anyhow::Result<bool> {
         let (st, _) = self.req(Method::DELETE, &format!("{index}/_doc/{}?refresh=true", enc(id)), None).await?;

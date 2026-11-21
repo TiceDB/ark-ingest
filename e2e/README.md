@@ -105,3 +105,14 @@ All 9 global checks and 7 x 19 per-session checks PASS; two independent upstream
 compare with 0 hard and 0 soft differences (`--strict`). Negative test: dropping one packetPos entry and
 deleting one session doc in `e2eb` made `check.py` fail (pcap 9 vs network.packets 10, sessions.pcap
 233 vs 234) and `compare-reports.py` report 8 hard differences.
+
+## Grouped index mode + interface deletion (`grouped-e2e.sh`)
+`./grouped-e2e.sh [prefix=e2eg] [viewer-port=8941] [coordinator-port=8391]` — db.pl init, clone the
+sessions3 templates for `<prefix>_g*_sessions3-*` (`scripts/grouped-indices.py templates`), start the
+coordinator (`indexMode: grouped`, Postgres schema `e2e_<prefix>`), register 4 pcaps each for interfaces
+`ifa`/`ifb` (bin-packed into groups 1/2), `lease-worker.py` runs `ark-ingest -n <node> --index-group <g>`
+per lease, stock viewer with `queryExtraIndices`, `check.py --node if-ifa,if-ifb --sessions-index
+'<prefix>_g*_sessions3-*' --tag-wait 90`; then `POST /v1/interfaces/ifa/delete` and `check.py --node if-ifb
+--absent-nodes if-ifa` (viewer: no sessions/stats/files of if-ifa; ES: sessions, files, stats, dstats,
+sequence gone). Everything is cleaned up at the end (`KEEP=1` keeps it). ~6 min (tag visibility waits for
+the 60 s refresh interval: the viewer refreshes only `<prefix>_sessions3*` after tagging).
