@@ -12,7 +12,10 @@ use crate::geo::{self, GeoDb};
 use crate::packet::Packet;
 use crate::parsers::{self, Classifiers, ParserInit};
 use crate::reader::PcapReader;
-use crate::shard::Shard;
+use crate::db::{DocCtx, Provenance};
+use crate::mem;
+use crate::shard::{PcapWriter, Shard, ShardLive, ShardTotals};
+use crossbeam_channel::{bounded, Receiver, Sender, TrySendError};
 
 /// Receives finished session documents.
 pub trait DocSink {
@@ -139,19 +142,60 @@ pub struct StreamTotals {
     pub read_errors: u64,
 }
 
+/// Builds a pcap writer for each shard (ES / dry-run modes).
+pub type WriterFactory = Arc<dyn Fn() -> Box<dyn PcapWriter> + Send + Sync>;
+
+/// Messages from the dispatcher to a shard, in stream order.
+pub enum Msg {
+    /// A decoded packet with the stream watermark before/after it.
+    Pkt(Packet, i64, i64),
+    /// The watermark advanced (exact timeout mode).
+    Tick(i64),
+    /// End of input: save everything and stop.
+    Flush,
+}
+
+enum Out {
+    Docs(Vec<Doc>),
+    Done,
+}
+
+struct Worker {
+    tx: Sender<Vec<Msg>>,
+    batch: Vec<Msg>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+const BATCH: usize = 256;
+
 pub struct Engine {
     pub cfg: Arc<Config>,
     pub decoder: Decoder,
-    pub shard: Shard,
     pending: Vec<Packet>,
     /// Dispatch sequence number of the last packet.
     seq: u64,
+    /// Stream clock: second of the last dispatched packet.
+    wm: i64,
     pub totals: StreamTotals,
     /// Called every few thousand packets and at the end of each file (stats publishing).
     pub tick: Option<Box<dyn FnMut(&Engine)>>,
     /// Memory snapshot after init and at end of input (before the final flush).
     pub mem_start: MemSnap,
     pub mem_eof: MemSnap,
+    /// Number of session shards.
+    pub nshards: usize,
+    /// The shard when `nshards == 1` (runs on the calling thread).
+    inline: Option<Box<Shard>>,
+    workers: Vec<Worker>,
+    out_rx: Option<Receiver<Out>>,
+    lives: Vec<Arc<ShardLive>>,
+    writer_factory: Option<WriterFactory>,
+    doc_ctx: DocCtx,
+    /// Dispatcher-side writer: assigns file numbers in stream order (deterministic for any shard count).
+    main_writer: Option<Box<dyn PcapWriter>>,
+    file_seen: Vec<bool>,
+    /// Input-file provenance (shared with every shard's DocCtx).
+    pub provenance: Provenance,
 }
 
 /// Heap/RSS/open sessions at one point in time.
@@ -168,27 +212,184 @@ impl MemSnap {
     }
 }
 
+fn shard_main(k: usize, cfg: Arc<Config>, rx: Receiver<Vec<Msg>>, out: Sender<Out>, wf: Option<WriterFactory>, ctx: DocCtx, live: Arc<ShardLive>) {
+    mem::set_tag(mem::Tag::Session);
+    let mut sh = Shard::new(cfg);
+    sh.live = live;
+    sh.writer = wf.map(|f| f());
+    sh.doc_ctx = ctx.for_shard(k);
+    let send = |out: &Sender<Out>, docs: &mut Vec<Doc>| {
+        if !docs.is_empty() {
+            let _ = out.send(Out::Docs(std::mem::take(docs)));
+        }
+    };
+    while let Ok(batch) = rx.recv() {
+        for m in batch {
+            match m {
+                Msg::Pkt(p, a, b) => sh.on_packet(p, a, b),
+                Msg::Tick(w) => sh.on_tick(w),
+                Msg::Flush => {
+                    sh.flush_with(|d| send(&out, d));
+                    sh.publish();
+                    sh.writer = None;
+                    let _ = out.send(Out::Done);
+                    return;
+                }
+            }
+        }
+        send(&out, &mut sh.docs);
+    }
+}
+
 impl Engine {
     pub fn new(cfg: Config) -> Result<Engine, String> {
         init_globals(&cfg)?;
+        let mut n = cfg.packet_threads.max(1);
+        if n > 1 && !cfg.raw.boolean("disablePython", true) {
+            eprintln!("WARNING - Python parsers run with packetThreads=1 (pythonMode=single)");
+            n = 1;
+        }
         let cfg = Arc::new(cfg);
-        Ok(Engine {
+        let provenance: Provenance = Default::default();
+        let mut doc_ctx = DocCtx::default();
+        doc_ctx.provenance = provenance.clone();
+        let mut e = Engine {
             decoder: Decoder::new(cfg.clone()),
-            shard: Shard::new(cfg.clone()),
-            cfg,
+            cfg: cfg.clone(),
             pending: Vec::new(),
             seq: 0,
+            wm: 0,
             totals: StreamTotals::default(),
             tick: None,
             mem_start: MemSnap::take(0),
             mem_eof: MemSnap::default(),
-        })
+            nshards: n,
+            inline: None,
+            workers: Vec::new(),
+            out_rx: None,
+            lives: Vec::new(),
+            writer_factory: None,
+            doc_ctx,
+            main_writer: None,
+            file_seen: Vec::new(),
+            provenance,
+        };
+        if n == 1 {
+            let mut sh = Box::new(Shard::new(cfg));
+            sh.doc_ctx = e.doc_ctx.for_shard(0);
+            e.lives.push(sh.live.clone());
+            e.inline = Some(sh);
+        }
+        Ok(e)
     }
 
-    fn drain(&mut self, sink: &mut dyn DocSink) {
-        for d in self.shard.docs.drain(..) {
-            sink.doc(d);
+    /// ES / dry-run output: per-shard pcap writers and the document id context. Call before the first packet.
+    pub fn set_output(&mut self, wf: Option<WriterFactory>, mut ctx: DocCtx) {
+        ctx.provenance = self.provenance.clone();
+        self.main_writer = wf.as_ref().map(|f| f());
+        if let Some(sh) = self.inline.as_mut() {
+            sh.writer = wf.as_ref().map(|f| f());
+            sh.doc_ctx = ctx.for_shard(0);
         }
+        self.writer_factory = wf;
+        self.doc_ctx = ctx;
+    }
+
+    /// Register the provenance (content fingerprint) of the next input file.
+    pub fn add_provenance(&self, p: [u8; 32]) {
+        self.provenance.write().unwrap().push(p);
+    }
+
+    /// Drop the pcap writers (they may hold ES client references).
+    pub fn release_writers(&mut self) {
+        self.main_writer = None;
+        self.writer_factory = None;
+        if let Some(sh) = self.inline.as_mut() {
+            sh.writer = None;
+        }
+    }
+
+    /// Counters summed over all shards.
+    pub fn shard_totals(&self) -> ShardTotals {
+        if let Some(sh) = &self.inline {
+            sh.publish();
+        }
+        ShardLive::sum(self.lives.iter().map(|l| &**l))
+    }
+
+    fn start_workers(&mut self) {
+        if self.inline.is_some() || !self.workers.is_empty() {
+            return;
+        }
+        let (otx, orx) = bounded::<Out>(64);
+        for k in 0..self.nshards {
+            let (tx, rx) = bounded::<Vec<Msg>>(8);
+            let live = Arc::new(ShardLive::default());
+            self.lives.push(live.clone());
+            let (cfg, out, wf, ctx) = (self.cfg.clone(), otx.clone(), self.writer_factory.clone(), self.doc_ctx.for_shard(0));
+            let join = std::thread::Builder::new()
+                .name(format!("shard{k}"))
+                .spawn(move || shard_main(k, cfg, rx, out, wf, ctx, live))
+                .expect("spawn shard thread");
+            self.workers.push(Worker { tx, batch: Vec::with_capacity(BATCH), join: Some(join) });
+        }
+        self.out_rx = Some(orx);
+    }
+
+    fn handle_out(&mut self, o: Out, sink: &mut dyn DocSink) -> bool {
+        match o {
+            Out::Docs(v) => {
+                let old = mem::set_tag(mem::Tag::Output);
+                for d in v {
+                    sink.doc(d);
+                }
+                mem::set_tag(old);
+                false
+            }
+            Out::Done => true,
+        }
+    }
+
+    fn drain_out(&mut self, sink: &mut dyn DocSink) {
+        while let Some(o) = self.out_rx.as_ref().and_then(|r| r.try_recv().ok()) {
+            self.handle_out(o, sink);
+        }
+    }
+
+    /// Send shard `k`'s pending batch, draining documents while its queue is full.
+    fn send(&mut self, k: usize, sink: &mut dyn DocSink) {
+        let mut b = std::mem::replace(&mut self.workers[k].batch, Vec::with_capacity(BATCH));
+        if b.is_empty() {
+            return;
+        }
+        loop {
+            match self.workers[k].tx.try_send(b) {
+                Ok(()) => return,
+                Err(TrySendError::Full(x)) => {
+                    b = x;
+                    let r = self.out_rx.as_ref().unwrap().recv_timeout(std::time::Duration::from_millis(1));
+                    if let Ok(o) = r {
+                        self.handle_out(o, sink);
+                    }
+                }
+                Err(TrySendError::Disconnected(_)) => panic!("shard thread {k} died"),
+            }
+        }
+    }
+
+    fn drain_inline(&mut self, sink: &mut dyn DocSink) {
+        if let Some(sh) = self.inline.as_mut() {
+            for d in sh.docs.drain(..) {
+                sink.doc(d);
+            }
+        }
+    }
+
+    /// Shard of a decoded packet (session fingerprint hash).
+    fn shard_of(&self, p: &Packet) -> usize {
+        let id = crate::session::create_session_id(&self.cfg, p);
+        let fp = crate::session::session_fp(p.m.mprotocol.ses(), &id);
+        (fp[1] % self.nshards as u64) as usize
     }
 
     /// Feed one raw record.
@@ -198,9 +399,44 @@ impl Engine {
         for mut p in pend {
             self.seq += 1;
             p.seq = self.seq;
-            self.shard.process_commands();
-            self.shard.process_packet(p);
-            self.drain(sink);
+            if let Some(w) = self.main_writer.as_mut() {
+                let idx = p.file_idx as usize;
+                if self.file_seen.len() <= idx {
+                    self.file_seen.resize(idx + 1, false);
+                }
+                if !self.file_seen[idx] {
+                    self.file_seen[idx] = true;
+                    w.file_num(p.file_idx, p.ts_sec, p.ts_usec);
+                }
+            }
+            let wprev = self.wm;
+            // The stream clock is the last packet's second (like Arkime's lastPacketSecs, it may go back);
+            // every change is broadcast so all shards see the same clock sequence.
+            let w = p.ts_sec;
+            self.wm = w;
+            let tick = w != wprev && self.cfg.timeout_exact;
+            if let Some(sh) = self.inline.as_mut() {
+                sh.on_packet(p, wprev, w);
+                if tick {
+                    sh.on_tick(w);
+                }
+                self.drain_inline(sink);
+                continue;
+            }
+            self.start_workers();
+            let k = self.shard_of(&p);
+            self.workers[k].batch.push(Msg::Pkt(p, wprev, w));
+            if tick {
+                for x in self.workers.iter_mut() {
+                    x.batch.push(Msg::Tick(w));
+                }
+            }
+            for j in 0..self.workers.len() {
+                if self.workers[j].batch.len() >= BATCH {
+                    self.send(j, sink);
+                }
+            }
+            self.drain_out(sink);
         }
     }
 
@@ -232,6 +468,7 @@ impl Engine {
 
     /// Process every record of an already opened reader.
     pub fn stream(&mut self, r: &mut PcapReader, file_idx: u32, sink: &mut dyn DocSink) -> FileResult {
+        let old = mem::set_tag(mem::Tag::Reader);
         r.read_truncated_packets = self.cfg.read_truncated_packets;
         let mut res = FileResult::default();
         while let Some(rec) = r.next_record() {
@@ -245,18 +482,43 @@ impl Engine {
                 self.run_tick();
             }
         }
+        // hand partial batches to the shards at file boundaries
+        for k in 0..self.workers.len() {
+            self.send(k, sink);
+        }
+        mem::set_tag(old);
         res
     }
 
     /// End of stream: save all sessions.
     pub fn finish(&mut self, sink: &mut dyn DocSink) {
-        self.mem_eof = MemSnap::take(self.shard.session_count());
-        self.shard.flush_with(|docs| {
-            for d in docs.drain(..) {
-                sink.doc(d);
+        self.mem_eof = MemSnap::take(self.shard_totals().sessions as usize);
+        if let Some(sh) = self.inline.as_mut() {
+            sh.flush_with(|docs| {
+                for d in docs.drain(..) {
+                    sink.doc(d);
+                }
+            });
+            sh.publish();
+            self.drain_inline(sink);
+        } else if !self.workers.is_empty() {
+            for k in 0..self.workers.len() {
+                self.workers[k].batch.push(Msg::Flush);
+                self.send(k, sink);
             }
-        });
-        self.drain(sink);
+            let mut done = 0;
+            while done < self.workers.len() {
+                let o = self.out_rx.as_ref().unwrap().recv().expect("shard output channel");
+                if self.handle_out(o, sink) {
+                    done += 1;
+                }
+            }
+            for w in self.workers.iter_mut() {
+                if let Some(j) = w.join.take() {
+                    let _ = j.join();
+                }
+            }
+        }
         self.run_tick();
     }
 }

@@ -80,7 +80,7 @@ impl Session {
     /// Called from inside `Parser::parse`: once `parse` returns, the calling parser is freed and its slot is
     /// taken by `new` (`arkime_parsers_replace`), or deactivated when `new` is None.
     pub fn replace_current_parser(&mut self, new: ParserReplace) {
-        self.parser_replace = Some(new);
+        self.parser_replace = Some(Box::new(new));
     }
 
     /// Mutable access to a registered parser of a concrete type (for cross-parser hooks).
@@ -102,7 +102,7 @@ impl Session {
                 continue;
             };
             let rc = p.parse(self, data, which);
-            if let Some(r) = self.parser_replace.take() {
+            if let Some(r) = self.parser_replace.take().map(|b| *b) {
                 p.free(self);
                 match r {
                     Some((name, np)) => {

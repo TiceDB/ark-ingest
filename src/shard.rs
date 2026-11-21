@@ -6,6 +6,7 @@
 //! always-resident stub (fingerprint, queue links, timeout bookkeeping) plus the session body, which is
 //! either in RAM (`Box<Session>`) or spilled to the shard's spill file.
 
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 
 use crate::config::Config;
@@ -66,6 +67,71 @@ pub struct ShardStats {
     pub packets_in_sessions: u64,
     /// Bytes (pktlen) of packets whose position was recorded.
     pub written_bytes: u64,
+}
+
+/// Counters a shard publishes for other threads (stats, accounting, memory policy).
+#[derive(Default, Debug)]
+pub struct ShardLive {
+    pub packets_in: AtomicU64,
+    pub packets_in_sessions: AtomicU64,
+    pub written_bytes: AtomicU64,
+    pub saved: AtomicU64,
+    pub saved_bytes: AtomicU64,
+    pub sessions: AtomicU64,
+    pub ses: [AtomicU64; 6],
+    /// sessions whose body is on disk / bytes of live spill records
+    pub spilled: AtomicU64,
+    pub spill_bytes: AtomicU64,
+    /// sessions that could not be spilled (parser/object/ext state without snapshot support)
+    pub unspillable: AtomicU64,
+    pub unspillable_bytes: AtomicU64,
+    /// totals: spill writes / restores
+    pub spill_writes: AtomicU64,
+    pub spill_restores: AtomicU64,
+}
+
+impl ShardLive {
+    /// Sum of several shards' counters.
+    pub fn sum<'a>(it: impl IntoIterator<Item = &'a ShardLive>) -> ShardTotals {
+        let mut t = ShardTotals::default();
+        for l in it {
+            let g = |a: &AtomicU64| a.load(Relaxed);
+            t.packets_in += g(&l.packets_in);
+            t.packets_in_sessions += g(&l.packets_in_sessions);
+            t.written_bytes += g(&l.written_bytes);
+            t.saved += g(&l.saved);
+            t.saved_bytes += g(&l.saved_bytes);
+            t.sessions += g(&l.sessions);
+            for k in 0..6 {
+                t.ses[k] += g(&l.ses[k]) as u32;
+            }
+            t.spilled += g(&l.spilled);
+            t.spill_bytes += g(&l.spill_bytes);
+            t.unspillable += g(&l.unspillable);
+            t.unspillable_bytes += g(&l.unspillable_bytes);
+            t.spill_writes += g(&l.spill_writes);
+            t.spill_restores += g(&l.spill_restores);
+        }
+        t
+    }
+}
+
+/// Plain snapshot of [`ShardLive`] (summed over shards).
+#[derive(Default, Debug, Clone)]
+pub struct ShardTotals {
+    pub packets_in: u64,
+    pub packets_in_sessions: u64,
+    pub written_bytes: u64,
+    pub saved: u64,
+    pub saved_bytes: u64,
+    pub sessions: u64,
+    pub ses: [u32; 6],
+    pub spilled: u64,
+    pub spill_bytes: u64,
+    pub unspillable: u64,
+    pub unspillable_bytes: u64,
+    pub spill_writes: u64,
+    pub spill_restores: u64,
 }
 
 /// Where a session body lives.
@@ -188,6 +254,7 @@ pub struct Shard {
     pq_last_run: i64,
     /// Open sessions per `SesType`.
     ses_counts: [u32; 6],
+    pub live: Arc<ShardLive>,
 }
 
 /// (size of the resident slot stub, size of a session body) in bytes.
@@ -213,6 +280,21 @@ impl Shard {
             pq_entries: 0,
             pq_last_run: 0,
             ses_counts: [0; 6],
+            live: Arc::new(ShardLive::default()),
+        }
+    }
+
+    /// Publish counters to `live`.
+    pub fn publish(&self) {
+        let l = &*self.live;
+        l.packets_in.store(self.stats.packets_in, Relaxed);
+        l.packets_in_sessions.store(self.stats.packets_in_sessions, Relaxed);
+        l.written_bytes.store(self.stats.written_bytes, Relaxed);
+        l.saved.store(self.doc_ctx.saved, Relaxed);
+        l.saved_bytes.store(self.doc_ctx.saved_bytes, Relaxed);
+        l.sessions.store(self.table.len() as u64, Relaxed);
+        for k in 0..6 {
+            l.ses[k].store(self.ses_counts[k] as u64, Relaxed);
         }
     }
 
@@ -521,11 +603,38 @@ impl Shard {
         }) as i64
     }
 
+    /// A packet in stream order. `wprev`/`w`: the stream watermark (max packet second) before and after
+    /// this packet (only used in exact timeout mode).
+    pub fn on_packet(&mut self, p: Packet, wprev: i64, w: i64) {
+        if self.cfg.timeout_exact {
+            self.last_packet_secs = wprev;
+            self.process_commands();
+            self.last_packet_secs = w;
+        } else {
+            self.process_commands();
+            self.last_packet_secs = p.ts_sec;
+        }
+        self.process_packet(p);
+        self.publish();
+    }
+
+    /// The stream watermark advanced to `w` (exact timeout mode; broadcast to every shard).
+    pub fn on_tick(&mut self, w: i64) {
+        if !self.cfg.timeout_exact {
+            return;
+        }
+        self.last_packet_secs = w;
+        self.process_commands();
+        self.pq_run(usize::MAX);
+    }
+
     /// `arkime_session_process_commands` (timeouts driven by packet time).
     pub fn process_commands(&mut self) {
         self.save_released(false);
         let lps = self.last_packet_secs;
-        for _ in 0..10 {
+        let exact = self.cfg.timeout_exact;
+        let (cap_q, cap_tcp) = if exact { (usize::MAX, usize::MAX) } else { (10, 50) };
+        for _ in 0..cap_q {
             let h = self.closing.head;
             if h != NIL && self.slab.get(h).save_time < lps {
                 self.save(h);
@@ -535,7 +644,7 @@ impl Shard {
         }
         for m in MPROTO_ALL {
             let to = self.timeout(m);
-            for _ in 0..10 {
+            for _ in 0..cap_q {
                 let l = self.queues[m as usize];
                 if l.head == NIL {
                     break;
@@ -551,7 +660,7 @@ impl Shard {
                 }
             }
         }
-        for _ in 0..50 {
+        for _ in 0..cap_tcp {
             let h = self.tcpq.head;
             if h != NIL && self.slab.get(h).save_time < lps {
                 self.mid_save(h, lps);
@@ -606,12 +715,11 @@ impl Shard {
         }
     }
 
-    /// `arkime_packet_process`
-    pub fn process_packet(&mut self, mut p: Packet) {
+    /// `arkime_packet_process` (the clock was set by `on_packet`)
+    fn process_packet(&mut self, mut p: Packet) {
         let cfg = self.cfg.clone();
         self.stats.packets_in += 1;
-        self.last_packet_secs = p.ts_sec;
-        self.pq_run(10);
+        self.pq_run(if cfg.timeout_exact { usize::MAX } else { 10 });
         let id = create_session_id(&cfg, &p);
         let ipo = p.m.ip_offset as usize;
         let mut i = 0;
