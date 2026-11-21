@@ -1,1 +1,1 @@
-bgp,cert,ntlm,quic,rdp,ssh,tls,protocol,tags,user
+bgp,cert,ntlm,rdp,ssh,tls,protocol,tags,user

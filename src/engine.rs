@@ -75,9 +75,13 @@ pub fn init_globals(cfg: &Config) -> Result<(), String> {
     let mut reg = FieldRegistry::new();
     let core = corefields::define_pre_parsers(&mut reg);
     let mut cls = Classifiers::default();
+    #[cfg(feature = "python")]
+    crate::python::init(cfg);
     {
         let mut ctx = ParserInit { fields: &mut reg, cfg, classifiers: &mut cls };
         parsers::init_all(&mut ctx);
+        #[cfg(feature = "python")]
+        crate::python::load_parsers_dir(&mut ctx);
     }
     let custom: Vec<(String, String)> = cfg
         .raw
@@ -86,12 +90,35 @@ pub fn init_globals(cfg: &Config) -> Result<(), String> {
         .filter_map(|k| cfg.raw.section_str("custom-fields", &k).map(|v| (k, v)))
         .collect();
     corefields::define_post_parsers(&mut reg, core, &custom);
+    #[cfg(feature = "python")]
+    {
+        let mut ctx = ParserInit { fields: &mut reg, cfg, classifiers: &mut cls };
+        crate::python::load_plugins(&mut ctx);
+    }
     reg.finalize();
     field::install(reg);
     parsers::install(cls);
+    #[cfg(feature = "python")]
+    crate::python::install_hooks();
     let g = GeoDb::load(&cfg.geo_country, &cfg.geo_asn, cfg.rir_file.as_deref(), cfg.oui_file.as_deref())?;
     geo::install(g);
     Ok(())
+}
+
+/// Bytes currently held by the embedded Python heap (0 without Python).
+pub fn python_heap_bytes() -> u64 {
+    #[cfg(feature = "python")]
+    return crate::python::python_heap_bytes();
+    #[cfg(not(feature = "python"))]
+    0
+}
+
+/// One-line Python summary for the final stats (None when Python is off); flushes Python's stdio.
+pub fn python_finish() -> Option<String> {
+    #[cfg(feature = "python")]
+    return crate::python::finish();
+    #[cfg(not(feature = "python"))]
+    None
 }
 
 /// Per input file results (Arkime `offlineInfo` lastPackets/lastBytes/lastPacketTime).

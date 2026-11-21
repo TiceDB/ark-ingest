@@ -147,6 +147,10 @@ pub struct BsbOut {
 }
 
 impl BsbOut {
+    /// `BSB_SET_ERROR`
+    pub fn set_error(&mut self) {
+        self.err = true;
+    }
     pub fn new(cap: usize) -> BsbOut {
         BsbOut { buf: Vec::with_capacity(cap.min(4096)), cap, err: false }
     }

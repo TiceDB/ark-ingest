@@ -284,6 +284,9 @@ fn make_id(prefix: &str, s: &Session) -> String {
 
 /// `arkime_db_save_session`. Returns the document (if any) and releases non-linked fields.
 pub fn save_session(cfg: &Config, ctx: &mut DocCtx, s: &mut Session, final_: bool) -> Option<Doc> {
+    if let Some(h) = crate::parsers::session_hooks() {
+        (h.save)(s, final_); // `arkime_session_save` named funcs run before anything else
+    }
     if s.stop_spi {
         return None;
     }
@@ -504,6 +507,7 @@ pub fn save_session(cfg: &Config, ctx: &mut DocCtx, s: &mut Session, final_: boo
     }
     push(&mut out, "],");
 
+    let fps = s.first_packet.sec;
     let mut in_group: Option<&str> = None;
     for &pos in &reg.sorted {
         if pos >= s.fields.len() || s.fields[pos].is_none() {
@@ -684,16 +688,14 @@ pub fn save_session(cfg: &Config, ctx: &mut DocCtx, s: &mut Session, final_: boo
             FieldVal::Object(m) => {
                 push(&mut out, &format!("\"{db}Cnt\":{},", m.len()));
                 push(&mut out, &format!("\"{db}\":["));
-                let mut objs: Vec<&dyn crate::field::FieldObject> = m.values().map(|o| o.as_ref()).collect();
-                let hashes: Option<Vec<u32>> = objs.iter().map(|o| o.hash()).collect();
-                if let Some(h) = hashes {
-                    // ArkimeFieldObjectHashStd_t: 13 buckets, each kept in descending hash order.
-                    let mut idx: Vec<usize> = (0..objs.len()).collect();
-                    idx.sort_by_key(|&i| (h[i] % 13, std::cmp::Reverse(h[i])));
-                    objs = idx.into_iter().map(|i| objs[i]).collect();
-                }
+                let mut objs: Vec<&Box<dyn crate::field::FieldObject>> = m.values().collect();
+                // Arkime HASH_FORALL_POP_HEAD2 order over a 13-bucket hash (stable sort keeps insertion order).
+                objs.sort_by_key(|o| {
+                    let h = o.hash32();
+                    (h % 13, std::cmp::Reverse(h))
+                });
                 for o in objs {
-                    o.save(&mut out);
+                    o.save_session(&mut out, fps);
                     out.push(b',');
                 }
                 rewind(&mut out);
