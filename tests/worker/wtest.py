@@ -225,7 +225,7 @@ class Env:
                 while_fn()
             time.sleep(0.5)
         raise RuntimeError(f'{self.name}: not idle after {timeout}s: ' + json.dumps(
-            [(f['id'], f['status']) for f in self.files() if f['status'] not in ('done', 'skipped_duplicate')])[:2000])
+            [(f['file_id'], f['status']) for f in self.files() if f['status'] not in ('done', 'skipped_duplicate')])[:2000])
 
     def stop(self):
         for w in list(self.workers):
@@ -249,7 +249,7 @@ class Env:
 
 
 def ledger_ok(env, allowed=('done', 'skipped_duplicate')):
-    bad = [(f['id'], f['status'], f.get('error')) for f in env.files() if f['status'] not in allowed]
+    bad = [(f['file_id'], f['status'], f.get('error')) for f in env.files() if f['status'] not in allowed]
     return bad
 
 
