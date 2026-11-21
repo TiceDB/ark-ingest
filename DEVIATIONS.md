@@ -32,3 +32,10 @@ or where Arkime behaviour looks like a bug that we currently *match*.
   the UDP/TCP classifiers register a parser without checking `has_parser` (duplicate parsers, harmless because fields are GHASH).
 * ldap.c: after an ExtendedResponse (op 24) the remaining buffer is handed to the other parsers *and* still parsed as LDAP.
 * `arkime_field_define` extras (`category`, `aliases`) are viewer-only and not stored by the Rust registry.
+* adb.c: on port 5037, a client-server frame whose 4-byte length is not hex clears `isClientServer` but keeps the
+  buffered bytes, which are then parsed as transport messages (usually dropped by the magic check).
+* bacnet.c: object-name extraction scans byte-by-byte for anything that looks like a CharacterString tag, so a
+  property value byte 0x38-0x3f/0x70-0x77 can produce a bogus `bacnet.objectName`.
+* synchrophasor.c: the UDP parser unregisters on the first datagram that is shorter than 16 bytes or lacks the 0xAA sync.
+* opcua.c: SenderCertificate parsing needs the certs parser to register "tls_process_single_certificate" via
+  `add_named_func` (until then `cert` fields from OPN messages are missing).
