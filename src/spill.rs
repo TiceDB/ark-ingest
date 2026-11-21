@@ -4,8 +4,10 @@
 //! * Parser state and OBJECT field values are trait objects. A type becomes spillable by deriving
 //!   `serde::{Serialize, Deserialize}` and registering itself once at init
 //!   (`spill::register_parser::<T>()` / `spill::register_object::<T>()`). A session holding any
-//!   unregistered parser or object, or extension state (`Session::ext`, e.g. Python attributes), is
-//!   *unspillable*: it stays in RAM and is counted (`unspillable` / `unspillable_bytes`).
+//!   unregistered parser or object is *unspillable*: it stays in RAM and is counted (`unspillable` /
+//!   `unspillable_bytes`). Extension state (`Session::ext`, the Python host's attributes) is encoded by
+//!   the codec registered with [`register_ext`]; when that fails (an unpicklable value) the session is
+//!   unspillable too.
 //! * Records are only meaningful inside one process run (type ids are registry indices), so the
 //!   spill file is unlinked right after it is created.
 //! * Disk space of dead records is returned with `FALLOC_FL_PUNCH_HOLE` per 1 MiB region, and the
@@ -67,6 +69,17 @@ pub fn register_object<T: FieldObject + Serialize + DeserializeOwned + 'static>(
     let id = r.object_dec.len() as u32;
     r.object_dec.push(|b| postcard::from_bytes::<T>(b).ok().map(|x| Box::new(x) as Box<dyn FieldObject>));
     r.objects.insert(TypeId::of::<T>(), (id, enc::<T>));
+}
+
+type ExtEnc = fn(&(dyn Any + Send)) -> Option<Vec<u8>>;
+/// Rebuilds `Session::ext` from its encoding; runs after the parsers were restored.
+type ExtDec = fn(&[u8], &mut Session) -> bool;
+
+static EXT: std::sync::OnceLock<(ExtEnc, ExtDec)> = std::sync::OnceLock::new();
+
+/// Codec for `Session::ext` (one extension per process: the Python host).
+pub fn register_ext(enc: ExtEnc, dec: ExtDec) {
+    let _ = EXT.set((enc, dec));
 }
 
 /// Intern `n` as a `&'static str` (each distinct value is leaked once).
@@ -167,6 +180,8 @@ struct Snap {
     flags: u8,
     wise_token: u64,
     str_uw: Vec<(u32, Vec<u8>, String)>,
+    /// `Session::ext` encoded by the registered extension codec.
+    ext: Option<Vec<u8>>,
 }
 
 fn mproto_from(b: u8) -> MProto {
@@ -284,9 +299,13 @@ pub fn encode(s: &Session) -> Result<Vec<u8>, Unspillable> {
         wise_outstanding,
         str_uw,
     } = s;
-    if ext.is_some() {
-        return Err(Unspillable::Ext);
-    }
+    let ext = match ext {
+        None => None,
+        Some(e) => {
+            let (enc, _) = EXT.get().ok_or(Unspillable::Ext)?;
+            Some(enc(&**e).ok_or(Unspillable::Ext)?)
+        }
+    };
     if *wise_outstanding > 0 {
         // a WISE answer is in flight for this session
         return Err(Unspillable::Busy);
@@ -374,6 +393,7 @@ pub fn encode(s: &Session) -> Result<Vec<u8>, Unspillable> {
         str_uw: str_uw.iter().map(|(p, v, u)| (*p, v.clone(), u.to_string())).collect(),
         u8s: [*ip_protocol, *ip_tos, *tcp_flags, *min_saving, *out_of_order, *acked_unseen_segment, *syn_set, *close_validated],
         flags,
+        ext,
     };
     postcard::to_stdvec(&snap).map_err(|_| Unspillable::Busy)
 }
@@ -454,6 +474,12 @@ pub fn decode(b: &[u8]) -> Option<Session> {
     s.want_tcpq = f(7);
     s.wise_token = snap.wise_token;
     s.str_uw = snap.str_uw.into_iter().map(|(p, v, u)| (p, v, static_name(&u))).collect();
+    if let Some(e) = snap.ext {
+        let (_, dec) = EXT.get()?;
+        if !dec(&e, &mut s) {
+            return None;
+        }
+    }
     Some(s)
 }
 

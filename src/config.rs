@@ -225,7 +225,7 @@ const KNOWN_KEYS: &[&str] = &[
     "dropUser", "dropGroup", "spiDataMaxIndices", "passwordSecret", "httpRealm", "interface",
     "disablePython", "pythonMode", "pythonCallbackNameKeys",
     // ES output (src/esout.rs)
-    "elasticsearchAPIKey", "elasticsearchBasicAuth", "compressES", "esBulkQuery", "noLockPcap", "hostname",
+    "elasticsearchAPIKey", "elasticsearchBasicAuth", "compressES", "compressESLevel", "esBulkQuery", "noLockPcap", "hostname",
     "idMode", "idProvenance", "dstatsIntervals", "statsInterval", "esMaxInflightBulks", "esInflightBudgetMB",
     "esRetryForever", "esMaxAttempts", "deadLetterDir", "esRequestTimeout", "freeSpaceG",
     // pcap storage (src/writer.rs)
@@ -239,7 +239,7 @@ const KNOWN_KEYS: &[&str] = &[
     "flowScaleSampling", "sflowIdleTimeout", "sflowActiveTimeout", "flowMaxOrphanBytes", "flowTags",
     "flowExporterTag",
     // rules, field ops, WISE (src/rules.rs, src/ipconf.rs, src/wise.rs)
-    "rulesFiles", "dontSaveBPFs", "minPacketsSaveBPFs", "overrideIpsFiles", "packetDropIpsFiles", "wiseURL",
+    "rulesFiles", "rulesReloadSeconds", "filenameOps", "dontSaveBPFs", "minPacketsSaveBPFs", "overrideIpsFiles", "packetDropIpsFiles", "wiseURL",
     "wiseHost", "wisePort", "wiseMaxConns", "wiseMaxRequests", "wiseMaxCache", "wiseCacheSecs",
     "wiseTcpTupleLookups", "wiseUdpTupleLookups", "wiseLogEvery", "wiseRequestTimeout", "wiseExcludeDomains",
     "wiseMaxHold", "wiseMaxParked",

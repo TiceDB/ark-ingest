@@ -394,6 +394,94 @@ impl crate::parsers::Parser for PyParser {
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------
+// Spill / checkpoint codec: attribute values and parser callables are pickled. Module-level functions of the
+// scripts pickle by reference (`__main__.<name>`), so a restored parser calls the same function, also in a
+// new process that loaded the same scripts. Anything pickle refuses (lambdas, closures, open files, a
+// function whose global name was rebound) makes the session unspillable: it stays in RAM (counted) and is
+// saved at a checkpoint instead of being carried.
+// ---------------------------------------------------------------------------------------------------------
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PyParserSnap {
+    cb: Option<Vec<u8>>,
+    script: u32,
+    /// `register_parser` (deduplicated by callable identity) vs `register_parser_buf`
+    plain: bool,
+    buf: Option<ParserBuf>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PySessSnap {
+    attrs: Vec<(String, Vec<u8>)>,
+}
+
+fn pickle_dumps(py: Python<'_>, v: &Py<PyAny>) -> Option<Vec<u8>> {
+    let r = py.import("pickle").and_then(|m| m.call_method1("dumps", (v.bind(py), 4)));
+    match r {
+        Ok(b) => b.cast::<PyBytes>().ok().map(|b| b.as_bytes().to_vec()),
+        Err(_) => None,
+    }
+}
+
+fn pickle_loads(py: Python<'_>, b: &[u8]) -> Option<Py<PyAny>> {
+    py.import("pickle").and_then(|m| m.call_method1("loads", (PyBytes::new(py, b),))).ok().map(|v| v.unbind())
+}
+
+impl serde::Serialize for PyParser {
+    fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
+        let cb = match &self.cb {
+            None => None,
+            Some(cb) => Some(attach(|py| pickle_dumps(py, cb)).ok_or_else(|| serde::ser::Error::custom("unpicklable python parser"))?),
+        };
+        PyParserSnap { cb, script: self.script, plain: self.buf.is_none() && self.ident != 0, buf: self.buf.as_ref().map(|b| b.1.clone()) }.serialize(ser)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for PyParser {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        let snap = PyParserSnap::deserialize(de)?;
+        let cb = match &snap.cb {
+            None => None,
+            Some(b) => Some(attach(|py| pickle_loads(py, b)).ok_or_else(|| serde::de::Error::custom("python parser did not unpickle"))?),
+        };
+        let ident = match (&cb, snap.plain) {
+            (Some(c), true) => c.as_ptr() as usize,
+            _ => 0,
+        };
+        Ok(PyParser { cb, script: snap.script, buf: snap.buf.map(|b| (new_handle(), b)), ident })
+    }
+}
+
+fn ext_encode(e: &(dyn std::any::Any + Send)) -> Option<Vec<u8>> {
+    let st = e.downcast_ref::<PySess>()?;
+    if st.outstanding > 0 {
+        return None; // incref holds are not carried
+    }
+    let mut keys: Vec<&String> = st.attrs.keys().collect();
+    keys.sort();
+    let attrs = attach(|py| keys.into_iter().map(|k| Some((k.clone(), pickle_dumps(py, &st.attrs[k])?))).collect::<Option<Vec<_>>>())?;
+    postcard::to_stdvec(&PySessSnap { attrs }).ok()
+}
+
+fn ext_decode(b: &[u8], s: &mut Session) -> bool {
+    let Ok(snap) = postcard::from_bytes::<PySessSnap>(b) else { return false };
+    let Some(attrs) = attach(|py| snap.attrs.into_iter().map(|(k, v)| Some((k, pickle_loads(py, &v)?))).collect::<Option<HashMap<_, _>>>()) else {
+        return false;
+    };
+    // identities of the restored plain parsers (Arkime skips registering the same callable twice)
+    let parsers = s
+        .parsers
+        .iter()
+        .filter_map(|p| p.parser.as_ref())
+        .filter_map(|p| (&**p as &dyn std::any::Any).downcast_ref::<PyParser>())
+        .filter(|p| p.cb.is_some() && p.ident != 0)
+        .map(|p| p.ident)
+        .collect();
+    s.ext = Some(Box::new(PySess { handle: new_handle(), attrs, outstanding: 0, parsers }));
+    true
+}
+
 /// Parser return value -> `ParserRc` (non-int = 0 like Arkime; -1 unregisters).
 fn rc_of(r: &Bound<'_, PyAny>) -> ParserRc {
     if !r.is_instance_of::<pyo3::types::PyInt>() {
@@ -657,6 +745,9 @@ pub fn install_hooks() {
     };
     HAS_PRE_SAVE.store(pre, Ordering::Relaxed);
     HAS_SAVE.store(save, Ordering::Relaxed);
+    // Python per-session state goes into spill records and checkpoints (pickled)
+    crate::spill::register_parser::<PyParser>();
+    crate::spill::register_ext(ext_encode, ext_decode);
     crate::parsers::set_session_hooks(SessionHooks {
         pre_save: hook_pre_save,
         save: hook_save,

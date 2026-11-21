@@ -255,6 +255,7 @@ impl EsClient {
         ec.max_in_flight_bulks = raw.int("esMaxInflightBulks", 4, 1, 64) as usize;
         ec.in_flight_budget_bytes = raw.int("esInflightBudgetMB", 64, 1, 4096) as usize * 1024 * 1024;
         ec.gzip = raw.boolean("compressES", true);
+        ec.gzip_level = raw.int("compressESLevel", 6, 0, 9);
         ec.retry_forever = raw.boolean("esRetryForever", true);
         ec.max_attempts = raw.int("esMaxAttempts", 10, 1, 1000);
         ec.request_timeout = Duration::from_secs(raw.int("esRequestTimeout", 120, 5, 3600) as u64);
