@@ -113,7 +113,7 @@ pub fn fuzz_classifier_seed(seed: &[u8], mk: impl Fn() -> Session, f: ClassifyFn
         x ^= x << 17;
         x
     };
-    let mut run = |d: &[u8]| {
+    let run = |d: &[u8]| {
         let mut s = mk();
         for which in [0usize, 1, 0] {
             f(&mut s, d, which, "");

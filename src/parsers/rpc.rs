@@ -34,6 +34,14 @@ pub fn init(c: &mut ParserInit) {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn portmap() {
+        let d = crate::parsers::util::testutil::hex("12345678 00000000 00000002 000186a0 00000002 00000003");
+        let mut s = crate::parsers::util::testutil::session_with(17, 800, 111);
+        super::classify_udp(&mut s, &d, 0, "");
+        assert!(s.has_protocol("portmap"));
+    }
+
+    #[test]
     fn robustness() {
         crate::parsers::util::testutil::fuzz_classifier(super::classify_udp);
     }

@@ -13,6 +13,8 @@
   SCTP, ESP (trackESP), ARP, ES-IS, IS-IS, OSPF, IGMP, PIM, LLDP, XID, DHCP/DHCPv6.
 - Fields/documents: registry, all value types, JSON byte format, GEO/ASN/RIR, OUI, community_id, index rotation.
 - Parser framework + ports: `misc`, `gtp` (control classifier), `bgp`, `dhcp`.
+- Telecom group: `sip`, `stun`, `diameter`, `m3ua` (+ `tcap` sccp/tcap sub-parser, `camel`), `radius`, `pana`, `snmp`,
+  `isakmp`, `ntp`, `ptp`, `nfs`, `rpc`, `tftp` (all their field groups 100% on the corpus).
 - Windows group: `smb`, `dcerpc` (+ "dcerpc" sub-parser registry of interface UUIDs), `krb5`, `ldap`, `rdp` (+ rdpudp),
   `tds`, `mysql`, `postgresql`, `oracle`; shared helpers `parsers/util/asn1.rs` (BER + `Bsb` cursor + parse_time)
   and `parsers/util/ntlm.rs` (NTLMSSP decode, base64 variant, UCS-2/UTF-16LE conversion).
