@@ -77,6 +77,34 @@ pub struct FieldInfo {
     pub ftype: FieldType,
     pub flags: u32,
     pub pos: i32,
+    pub friendly: String,
+    pub help: String,
+    /// Optional `category`, `transform`, `aliases` (field-doc extras, from define_text).
+    pub extras: Vec<(String, String)>,
+}
+
+/// A field document that already exists in `<prefix>fields` (loaded at startup, db.c arkime_db_load_fields).
+#[derive(Clone, Debug, Default)]
+pub struct ExistingField {
+    pub expression: String,
+    pub kind: String,
+    pub disabled: bool,
+    pub friendly: Option<String>,
+    pub category: Option<String>,
+    pub transform: Option<String>,
+    pub aliases: Option<String>,
+}
+
+static PRELOADED: OnceLock<HashMap<String, ExistingField>> = OnceLock::new();
+
+/// Install the field docs loaded from ES, keyed by db field (fieldECS wins over dbField2), before
+/// the registry is built. Fields found here keep their `disabled` setting (field.c arkime_field_define_json).
+pub fn set_preloaded(m: HashMap<String, ExistingField>) {
+    let _ = PRELOADED.set(m);
+}
+
+pub fn preloaded() -> Option<&'static HashMap<String, ExistingField>> {
+    PRELOADED.get()
 }
 
 #[derive(Default)]
@@ -102,7 +130,31 @@ impl FieldRegistry {
 
     /// `arkime_field_define`. Returns `FieldId::NONE` for FAKE fields (they only exist in the viewer).
     #[allow(clippy::too_many_arguments)]
-    pub fn define(&mut self, group: &str, kind: &str, expression: &str, _friendly: &str, db: &str, _help: &str, ftype: FieldType, flags: u32) -> FieldId {
+    pub fn define(&mut self, group: &str, kind: &str, expression: &str, friendly: &str, db: &str, help: &str, ftype: FieldType, flags: u32) -> FieldId {
+        self.define_ex(group, kind, expression, friendly, db, help, ftype, flags, Vec::new())
+    }
+
+    /// `define` with field-doc extras (`category`, `transform`, `aliases`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn define_ex(
+        &mut self,
+        group: &str,
+        kind: &str,
+        expression: &str,
+        friendly: &str,
+        db: &str,
+        help: &str,
+        ftype: FieldType,
+        mut flags: u32,
+        extras: Vec<(String, String)>,
+    ) -> FieldId {
+        if let Some(e) = preloaded().and_then(|m| m.get(db)) {
+            if e.disabled {
+                flags |= flags::DISABLED;
+            } else {
+                flags &= !flags::DISABLED;
+            }
+        }
         if !Self::valid_name(expression) || !Self::valid_name(db) {
             eprintln!("ERROR - Ignoring field '{expression}' db '{db}'");
             return FieldId::NONE;
@@ -133,6 +185,9 @@ impl FieldRegistry {
             ftype,
             flags,
             pos: pos as i32,
+            friendly: friendly.to_string(),
+            help: help.to_string(),
+            extras,
         });
         self.by_db.insert(db.to_string(), pos);
         self.by_exp.insert(expression.to_string(), pos);
@@ -143,6 +198,8 @@ impl FieldRegistry {
     pub fn define_text(&mut self, field: Option<&str>, text: &str) -> FieldId {
         let mut field = field.map(|s| s.to_string());
         let (mut kind, mut db, mut group) = (None, None, None);
+        let (mut friendly, mut help) = (None, None);
+        let mut extras = Vec::new();
         let (mut count, mut nolinked, mut noutf8, mut fake) = (false, false, false, false);
         for e in text.split(';') {
             let Some((k, v)) = e.split_once(':') else { continue };
@@ -155,6 +212,9 @@ impl FieldRegistry {
                 "noutf8" => noutf8 = v == "true",
                 "fake" | "viewerOnly" => fake = v == "true",
                 "db" => db = Some(v.to_string()),
+                "friendly" | "friendlyName" => friendly = Some(v.to_string()),
+                "help" => help = Some(v.to_string()),
+                "category" | "transform" | "aliases" => extras.push((k.to_string(), v.to_string())),
                 _ => {}
             }
         }
@@ -184,7 +244,12 @@ impl FieldRegistry {
         if fake {
             f |= flags::FAKE;
         }
-        self.define(&group, &kind, &field, &field, &db, &field, ftype, f)
+        if kind == "ip" && !extras.iter().any(|(k, _)| k == "category") {
+            extras.insert(0, ("category".to_string(), "ip".to_string()));
+        }
+        let friendly = friendly.unwrap_or_else(|| field.clone());
+        let help = help.unwrap_or_else(|| field.clone());
+        self.define_ex(&group, &kind, &field, &friendly, &db, &help, ftype, f, extras)
     }
 
     pub fn by_exp(&self, exp: &str) -> FieldId {

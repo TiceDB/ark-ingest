@@ -190,7 +190,88 @@ fn str_hash(out: &mut Vec<u8>, s: &Session, id: field::FieldId, fl: u32, db: &st
     }
 }
 
-/// Deterministic stand-in for Arkime's random document id (used only for rootId linkage).
+/// How session document ids are made.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum IdMode {
+    /// `--tests` output: stable stand-in id (sha1 of session id + times).
+    #[default]
+    Legacy,
+    /// Upstream default: `<suffix>-` + base64url(2 bytes + 16 random bytes).
+    Arkime,
+    /// PLAN §4.8.2: `<suffix>-` + base64url(blake3(node, session key, first packet ts + provenance, segment))[..24].
+    Deterministic,
+}
+
+/// Per-shard document context: id generation and save accounting.
+#[derive(Default)]
+pub struct DocCtx {
+    pub id_mode: IdMode,
+    /// Interface/node identity mixed into deterministic ids.
+    pub node: String,
+    /// Per stream file index: 32-byte provenance (content fingerprint of the input file).
+    pub provenance: Vec<[u8; 32]>,
+    /// Skip sessions without recorded packet positions (Arkime's non-dryrun rule).
+    pub require_pos: bool,
+    rand_seed: [u8; 32],
+    rand_ctr: u64,
+    pid: [u8; 2],
+    /// Documents built and their JSON bytes (`totalSessions`, `totalSessionBytes`).
+    pub saved: u64,
+    pub saved_bytes: u64,
+}
+
+impl DocCtx {
+    pub fn new(id_mode: IdMode, node: &str, require_pos: bool) -> DocCtx {
+        let mut seed = [0u8; 32];
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+            use std::io::Read;
+            let _ = f.read_exact(&mut seed);
+        }
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        for (i, b) in t.to_le_bytes().iter().enumerate() {
+            seed[16 + i] ^= *b;
+        }
+        let pid = (std::process::id() & 0xffff) as u16;
+        DocCtx { id_mode, node: node.to_string(), require_pos, rand_seed: seed, pid: pid.to_le_bytes(), ..Default::default() }
+    }
+
+    fn make_id(&mut self, suffix: &str, s: &Session) -> String {
+        let b64 = &base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        match self.id_mode {
+            IdMode::Legacy => make_id(suffix, s),
+            IdMode::Arkime => {
+                self.rand_ctr += 1;
+                let mut h = blake3::Hasher::new_keyed(&self.rand_seed);
+                h.update(&self.rand_ctr.to_le_bytes());
+                let r = h.finalize();
+                let mut b = [0u8; 18];
+                b[..2].copy_from_slice(&self.pid);
+                b[2..].copy_from_slice(&r.as_bytes()[..16]);
+                format!("{suffix}-{}", b64.encode(b))
+            }
+            IdMode::Deterministic => {
+                let mut h = blake3::Hasher::new();
+                h.update(b"ark-ingest/v1");
+                h.update(&(self.node.len() as u32).to_le_bytes());
+                h.update(self.node.as_bytes());
+                let key = s.session_id.as_bytes();
+                h.update(&(key.len() as u32).to_le_bytes());
+                h.update(key);
+                h.update(&s.first_packet.sec.to_le_bytes());
+                h.update(&s.first_packet.usec.to_le_bytes());
+                let prov = self.provenance.get(s.first_file_idx as usize).copied().unwrap_or([0; 32]);
+                h.update(&prov);
+                h.update(&s.first_file_pos.to_le_bytes());
+                h.update(&s.segments.to_le_bytes());
+                let d = h.finalize();
+                let e = b64.encode(d.as_bytes());
+                format!("{suffix}-{}", &e[..24])
+            }
+        }
+    }
+}
+
+/// Deterministic stand-in for Arkime's random document id (used only for rootId linkage in `--tests`).
 fn make_id(prefix: &str, s: &Session) -> String {
     let mut h = Sha1::new();
     h.update(s.session_id.as_bytes());
@@ -202,8 +283,11 @@ fn make_id(prefix: &str, s: &Session) -> String {
 }
 
 /// `arkime_db_save_session`. Returns the document (if any) and releases non-linked fields.
-pub fn save_session(cfg: &Config, s: &mut Session, final_: bool) -> Option<Doc> {
+pub fn save_session(cfg: &Config, ctx: &mut DocCtx, s: &mut Session, final_: bool) -> Option<Doc> {
     if s.stop_spi {
+        return None;
+    }
+    if ctx.require_pos && s.file_pos.is_empty() {
         return None;
     }
     if s.packets[0] + s.packets[1] < s.min_saving as u32 {
@@ -213,7 +297,7 @@ pub fn save_session(cfg: &Config, s: &mut Session, final_: bool) -> Option<Doc> 
     let suffix = index_suffix(cfg, s.last_packet.sec);
     let mut id = None;
     if cfg.auto_generate_id != 1 || s.root_id == RootId::Pending {
-        let x = make_id(&suffix, s);
+        let x = ctx.make_id(&suffix, s);
         if s.root_id == RootId::Pending {
             s.root_id = RootId::Id(x.clone());
         }
@@ -620,6 +704,8 @@ pub fn save_session(cfg: &Config, s: &mut Session, final_: bool) -> Option<Doc> 
     }
     rewind(&mut out);
     out.push(b'}');
+    ctx.saved += 1;
+    ctx.saved_bytes += out.len() as u64;
     Some(Doc { index: format!("{}sessions3-{}", cfg.prefix, suffix), id, body: out })
 }
 
