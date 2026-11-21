@@ -22,11 +22,24 @@ The Arkime C sources at `da152a668` are the spec; every module names the C file 
 | `json.rs` | `db.c` | `js0n` string escaping (latin-1 fallback for invalid UTF-8) |
 | `parsers/` | `parsers.c` + parsers | Classifier/parser framework and protocol parsers |
 | `engine.rs` | `main.c` | Wiring: reader -> decoder -> shard -> `DocSink`; global init |
+| `writer.rs` | `writer-simple.c`, `writer-inplace.c` | PCAP storage: `Storage` (the shard's `PcapWriter`) decides per input file in place vs rewrite (`pcapWriteMethod` inplace/rewrite/auto) and writes Arkime writer-simple files through `crates/arkime-pcap` |
 | `esout.rs` | `db.c`, `writer-inplace.c` | ES mode: template check, fields load/register (`arkime_fields.tsv`), sequence, in-place files docs, session sink (`crates/es-sink`), stats/dstats thread; dry-run sink |
 
 Modes (`main.rs`): `--tests` (Arkime test JSON), `--dryrun` (ES documents built and discarded), default ES.
 In ES/dry-run modes `Shard::writer` (`PcapWriter`) adds `-fileNum` markers/`fileId` and creates the files doc
 at an input file's first written packet; `Shard::doc_ctx` makes ids (`idMode`) and counts saved docs.
+
+PCAP storage (`writer.rs`, PLAN §4.13): `Shard` calls `PcapWriter::write(&packet)` for every packet it records
+and pushes the returned `(fileNum, pos)` into `packetPos`/`fileId`. In place, `pos` is the input record offset and
+the files doc names the input. Rewrite (`pcapWriteMethod=rewrite`, or `auto` for pcapng, `.gz`/`.zst` inputs and
+from the first record with caplen > 65535 on) copies the packet into `<pcapDir>/<node>/<node>-YYMMDD-<num>.pcap.zst`
+(`.pcap.gz`, `.pcap`, `.arkime` when encrypted): one output per (input file, linktype), file numbers from
+`fn-<node>`, files doc (locked=0, compression, uncompressedBits, encryption fields) created with refresh before
+any session references it. `main` calls `Storage::finish_input` after each input: zstd/gzip end -> flush ->
+fsync(file, dir) -> files close `_update`; only then does the input count as done. A crash leaves a files doc
+without `finishTimestamp`/`packets` (detectable partial file; the re-ingest allocates fresh numbers).
+Records with caplen > 65535 (read only when storage may rewrite, `Engine::keep_oversize`) are stored cut to
+65535 and the session is tagged `pcap-truncated-for-viewer`.
 
 Data flow: `PcapReader::next_record` -> `Decoder::batch` (may hold fragments) -> for each ready packet
 `Shard::process_commands` (timeouts, exactly once per packet like an Arkime packet thread) then

@@ -21,6 +21,12 @@ or where Arkime behaviour looks like a bug that we currently *match*.
 | End-of-input flush order | hash bucket order | session creation order |
 | Idle-thread extra timeout sweeps | depend on thread scheduling | exactly one `process_commands` per packet (deterministic) |
 | `@timestamp` | wall clock | wall clock (unchanged) |
+| PCAP storage default | offline `-r`: in place (`--copy` = writer-simple) | `pcapWriteMethod=auto`: in place for uncompressed classic pcap, writer-simple rewrite for pcapng, `.gz`/`.zst` inputs and (from that record on) inputs with caplen > 65535; `inplace`/`rewrite` force one. Viewer can't read pcapng or compressed originals, so Arkime's in-place output for those is unreadable |
+| Records with caplen > 65535 | skipped | `auto`/`rewrite`: kept, decoded and stored cut to 65535, session tagged `pcap-truncated-for-viewer` (`inplace`/`--tests`: skipped like Arkime) |
+| Rewritten record header | writer-simple writes `pktlen` as caplen and orig_len | orig_len from the input record kept (lossless; caplen==len gives identical bytes) |
+| Rewrite file layout | one file per packet thread, rotates by `maxFileSizeG` / wall-clock `maxFileTimeM` | one file per (input file, linktype) (pcapng with several linktypes -> several files), rotation by `maxFileSizeG` and *packet-time* `maxFileTimeM`; `<pcapDir>/<node>/` (`rewriteNodeDir=false` = `<pcapDir>/`), first `pcapDir` entry only |
+| Rewrite durability | close update "droppable", no fsync | per input: finish stream -> fsync file + dir -> files close update (retried) before the input is done; partial files = files doc without `finishTimestamp` |
+| Rewrite options not supported | `simpleEncoding=xor-2048`, `simpleShortHeader`, `localPcapIndex`, `simpleMaxQ` | rejected / ignored (`aes-256-ctr` with `simpleDEKEncoding` aes-192-cbc (default) or aes-256-gcm is supported) |
 
 ## Arkime behaviours matched for parity that look like bugs
 * IPv4 session-id address ordering compares addresses as little-endian u32 (affects nothing visible except tie cases).
