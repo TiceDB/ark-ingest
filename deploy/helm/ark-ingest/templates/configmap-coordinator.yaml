@@ -1,0 +1,25 @@
+{{- $c := deepCopy .Values.coordinator.config -}}
+{{- $_ := set $c "listen" (printf "0.0.0.0:%v" .Values.coordinator.service.port) -}}
+{{- $db := dict "url" "${ARK_PG_URL}" "schema" .Values.postgres.schema "maxConnections" (int .Values.postgres.maxConnections) -}}
+{{- $_ = set $c "database" (merge (default dict $c.database) $db) -}}
+{{- $es := dict "url" .Values.elasticsearch.url "prefix" .Values.elasticsearch.prefix -}}
+{{- if .Values.elasticsearch.existingSecret -}}
+{{- $_ = set $es "username" "${ES_USERNAME}" -}}
+{{- $_ = set $es "password" "${ES_PASSWORD}" -}}
+{{- end -}}
+{{- $_ = set $c "elasticsearch" (merge (default dict $c.elasticsearch) $es) -}}
+{{- $m := default dict $c.manifest -}}
+{{- if not $m.allowedPathPrefixes -}}
+{{- $_ = set $m "allowedPathPrefixes" (list .Values.sharedFs.mountPath) -}}
+{{- end -}}
+{{- $_ = set $c "manifest" $m -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "ark.fullname" . }}-coordinator
+  labels:
+    {{- include "ark.labels" (dict "ctx" . "component" "coordinator") | nindent 4 }}
+data:
+  # ${VAR} references are expanded from Secrets at container start (docker/entrypoint.sh).
+  coordinator.yaml: |
+    {{- toYaml $c | nindent 4 }}

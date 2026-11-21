@@ -1,0 +1,23 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "ark.fullname" . }}-ingest
+  labels:
+    {{- include "ark.labels" (dict "ctx" . "component" "worker") | nindent 4 }}
+data:
+  # ark-ingest worker config (Arkime ini). ${VAR} references are expanded at container start.
+  config.ini: |
+    [default]
+    elasticsearch={{ .Values.elasticsearch.url }}
+    prefix={{ .Values.elasticsearch.prefix }}
+    {{- if .Values.elasticsearch.existingSecret }}
+    elasticsearchBasicAuth=${ES_USERNAME}:${ES_PASSWORD}
+    {{- end }}
+    pcapDir={{ .Values.sharedFs.pcapDir }}
+    deadLetterDir={{ .Values.sharedFs.deadletterDir }}
+    {{- range $k, $v := .Values.ingestConfig.default }}
+    {{ $k }}={{ if and (kindIs "float64" $v) (eq $v (float64 (int64 $v))) }}{{ int64 $v }}{{ else }}{{ $v }}{{ end }}
+    {{- end }}
+    {{- with .Values.ingestConfig.extra }}
+    {{- . | nindent 4 }}
+    {{- end }}
