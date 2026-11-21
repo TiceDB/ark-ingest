@@ -8,6 +8,7 @@ aes = "0.8"
 aes-gcm = { version = "0.10", default-features = false, features = ["aes"] }
 ahash = "0.8.12"
 base64 = "0.23.1"
+encoding_rs = "0.8"
 flate2 = "1.1.11"
 hmac = "0.13"
 indexmap = "2.14.2"

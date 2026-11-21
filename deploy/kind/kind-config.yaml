@@ -1,0 +1,11 @@
+# Single-node kind cluster for ark-ingest. The host directory ${ARK_KIND_DATA} (default
+# /var/lib/ark-kind/data) is mounted at /data inside the node and exposed to pods through a hostPath
+# PersistentVolume with ReadWriteMany (works because there is exactly one node) - a stand-in for
+# NFS/CephFS. up.sh substitutes ${ARK_KIND_DATA}.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+  - role: control-plane
+    extraMounts:
+      - hostPath: ${ARK_KIND_DATA}
+        containerPath: /data

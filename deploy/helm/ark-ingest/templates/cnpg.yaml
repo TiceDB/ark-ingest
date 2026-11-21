@@ -1,0 +1,28 @@
+{{- if .Values.postgres.cnpg.enabled }}
+{{- $p := .Values.postgres.cnpg }}
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  # The operator creates the Secret "<name>-app" (key "uri") used as ARK_PG_URL.
+  name: {{ include "ark.fullname" . }}-pg
+  labels:
+    {{- include "ark.labels" (dict "ctx" . "component" "postgres") | nindent 4 }}
+spec:
+  instances: {{ $p.instances }}
+  {{- with $p.imageName }}
+  imageName: {{ . }}
+  {{- end }}
+  bootstrap:
+    initdb:
+      database: {{ $p.database }}
+      owner: {{ $p.owner }}
+  storage:
+    size: {{ $p.storage.size }}
+    {{- with $p.storage.storageClass }}
+    storageClass: {{ . }}
+    {{- end }}
+  resources: {{ toYaml $p.resources | nindent 4 }}
+  {{- if $p.instances | int | lt 1 }}
+  primaryUpdateStrategy: unsupervised
+  {{- end }}
+{{- end }}

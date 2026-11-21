@@ -1,0 +1,24 @@
+{{- if not .Values.sharedFs.existingClaim }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "ark.fullname" . }}-shared
+  labels:
+    {{- include "ark.labels" (dict "ctx" . "component" "shared-fs") | nindent 4 }}
+  {{- if .Values.sharedFs.keep }}
+  annotations:
+    helm.sh/resource-policy: keep
+  {{- end }}
+spec:
+  accessModes:
+    {{- toYaml .Values.sharedFs.accessModes | nindent 4 }}
+  {{- if .Values.sharedFs.storageClassName }}
+  storageClassName: {{ .Values.sharedFs.storageClassName | quote }}
+  {{- end }}
+  {{- if .Values.sharedFs.volumeName }}
+  volumeName: {{ .Values.sharedFs.volumeName }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.sharedFs.size }}
+{{- end }}
