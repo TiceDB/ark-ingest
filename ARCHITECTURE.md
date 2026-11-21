@@ -112,6 +112,15 @@ pub fn init(c: &mut ParserInit) {
 3. `cargo build --release -j2 && scripts/parity.sh --show 10 --only <pcap names>`; iterate until the parser's
    group (and protocol/tags) match. Remove the group from `scripts/core-ignore.txt` when it is 100%.
 
+## Python host (`src/python/`, feature `python`)
+
+`engine::init_globals` calls `python::init` (starts CPython when `disablePython=false`), loads `.py` files from
+`parsersDir` after the Rust parsers and from `plugins=` after `[custom-fields]`, with the in-progress `ParserInit`
+so `field_define` and classifier registration go to the normal registry/tables (classifier `uw` = callback index).
+Engine hooks (all optional, absent = zero cost): `parsers::SessionHooks` (pre_save / save / hold for `incref` /
+free) called from `shard.rs`/`db.rs`, and `decode::PacketHooks` (ethertype / IP protocol overrides). Per-session
+Python state lives in `Session::ext`. `alloc.rs` counts the Python heap.
+
 ## Running parity
 
 ```
