@@ -44,8 +44,14 @@ def sh(*cmd, **kw):
 def es_prefix_init(prefix):
     """db.pl init for <prefix>_ (wipes that prefix only)."""
     es_prefix_delete(prefix)
-    subprocess.run(f'cd {ARKIME}/db && echo INIT | perl db.pl --prefix {prefix} {ES} init', shell=True, check=True,
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for attempt in range(4):
+        r = subprocess.run(f'cd {ARKIME}/db && echo INIT | perl db.pl --prefix {prefix} {ES} init', shell=True,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if r.returncode == 0:
+            return
+        log(f'db.pl init {prefix} failed (attempt {attempt}): {r.stdout[-300:]}')
+        time.sleep(3)
+    raise RuntimeError(f'db.pl init {prefix} failed')
 
 
 def es_prefix_delete(prefix):
@@ -62,22 +68,41 @@ def es_prefix_delete(prefix):
 
 
 def es_docs(prefix, node=None):
-    """All session docs: {_id: _source}."""
+    """All session docs: {_id: _source} (search_after on _id, checked against the total)."""
     requests.post(f'{ES}/{prefix}_sessions3-*/_refresh')
-    q = {'query': {'term': {'node': node}}} if node else {'query': {'match_all': {}}}
-    q['size'] = 5000
-    q['sort'] = ['_doc']
-    r = requests.post(f'{ES}/{prefix}_sessions3-*/_search?scroll=2m', json=q).json()
-    out = {}
-    while True:
-        hits = r.get('hits', {}).get('hits', [])
-        if not hits:
-            break
-        for h in hits:
-            assert h['_id'] not in out, f"duplicate _id {h['_id']} in two indices"
-            out[h['_id']] = h['_source']
-        r = requests.post(f'{ES}/_search/scroll', json={'scroll': '2m', 'scroll_id': r['_scroll_id']}).json()
-    return out
+    for attempt in range(12):
+        q = {'query': {'term': {'node': node}}} if node else {'query': {'match_all': {}}}
+        c = requests.post(f'{ES}/{prefix}_sessions3-*/_count', json=q).json()
+        if 'count' not in c:
+            log('es_docs count error', str(c)[:200])
+            time.sleep(3)
+            continue
+        total = c['count']
+        out = {}
+        dup = None
+        r = requests.post(f'{ES}/{prefix}_sessions3-*/_search?scroll=2m', json=dict(q, size=2000, sort=['_doc'])).json()
+        while True:
+            hits = r.get('hits', {}).get('hits', [])
+            if not hits:
+                if 'error' in r:
+                    log('es_docs error', str(r)[:300])
+                break
+            for h in hits:
+                if h['_id'] in out:
+                    dup = h['_id']
+                out[h['_id']] = h['_source']
+            sid = r['_scroll_id']
+            r = requests.post(f'{ES}/_search/scroll', json={'scroll': '2m', 'scroll_id': sid}).json()
+            if 'error' in r:
+                requests.delete(f'{ES}/_search/scroll', json={'scroll_id': sid})
+        if r.get('_scroll_id'):
+            requests.delete(f'{ES}/_search/scroll', json={'scroll_id': r['_scroll_id']})
+        assert dup is None, f'duplicate _id {dup} in two indices'
+        if len(out) == total:
+            return out
+        log(f'es_docs {prefix} {node}: got {len(out)} of {total}, retrying')
+        time.sleep(5)
+    raise RuntimeError('es_docs incomplete')
 
 
 def es_files(prefix):
