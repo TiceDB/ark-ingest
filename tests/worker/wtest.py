@@ -740,9 +740,146 @@ def test_grouped():
         env.cleanup()
 
 
+WISE_PCAPS = ['6-4-gre-ppp-udp-4-dns', 'adb_synthetic', 'bigendian', 'dns-mx', 'dns-wiresharkrepo', 'http-content-zip',
+              'http-content-gzip', 'https-generalizedtime', 'http-xff', 'http-simple-get', 'http-500-head',
+              'smtp-data-250', 'socks-http-example', 'arkime_synthetic']
+NODE = os.environ.get('NODE', '/home/ubuntu/node22/bin/node')
+
+
+class Wise:
+    """The stock WISE server (wiseService.js) with the oracle/wise test sources on its own port."""
+
+    def __init__(self, port, d):
+        self.port, self.dir, self.p = port, d, None
+        os.makedirs(d, exist_ok=True)
+        ini = open(f'{REPO}/oracle/wise/wise.ini').read().replace('DATA/', f'{REPO}/oracle/wise/data/')
+        ini = ini.replace('port=18081', f'port={port}').replace('http://127.0.0.1:9200', ES)
+        with open(f'{d}/wise.ini', 'w') as f:
+            f.write(ini)
+
+    def start(self):
+        logf = open(f'{self.dir}/wise.log', 'a')
+        self.p = subprocess.Popen([NODE, 'wiseService.js', '-c', f'{self.dir}/wise.ini'], cwd=f'{ARKIME}/wiseService',
+                                  stdout=logf, stderr=logf)
+        for _ in range(120):
+            try:
+                if requests.get(f'http://127.0.0.1:{self.port}/fields?ver=1', timeout=1).ok:
+                    return
+            except requests.RequestException:
+                pass
+            time.sleep(0.5)
+        raise RuntimeError('WISE did not start')
+
+    def stop(self):
+        if self.p:
+            self.p.terminate()
+            self.p.wait()
+            self.p = None
+
+
+def norm_sorted(v):
+    """JSON value with every array sorted (WISE/backfill add values in a different order)."""
+    if isinstance(v, dict):
+        return {k: norm_sorted(x) for k, x in v.items()}
+    if isinstance(v, list):
+        return sorted((norm_sorted(x) for x in v), key=lambda x: json.dumps(x, sort_keys=True))
+    return v
+
+
+def es_fields(prefix):
+    requests.post(f'{ES}/{prefix}_fields/_refresh')
+    r = requests.post(f'{ES}/{prefix}_fields/_search', json={'size': 5000}).json()
+    return {h['_id']: h['_source'] for h in r['hits']['hits']}
+
+
+def test_wise():
+    """WISE re-enrich backfill (PLAN §4.7/§8.2): WISE down during ingest -> docs tagged wise-failed and
+    recorded in wise_retry; reenrich while WISE is still down -> rows stay pending; WISE up -> reenrich
+    -> every doc identical (arrays as sets) to a run with WISE up from the start, tag removed, the
+    WISE-defined fields registered in <prefix>fields."""
+    wport = free_port()
+    wise = Wise(wport, f'{WORK}/wise-server')
+    base = open(f'{REPO}/oracle/wise/wise-capture.ini.in').read().replace('WISEPORT', str(wport))
+    pcaps = [f'{ARKIME}/tests/pcap/{p}.pcap' for p in WISE_PCAPS]
+    ifaces = [f'w{i:02d}' for i in range(len(pcaps))]
+
+    def ingest(env):
+        for i, p in zip(ifaces, pcaps):
+            env.submit(i, p, final=True)
+        env.start_worker('w1', streams=3)
+        env.wait_idle(ifaces, timeout=900)
+        env.kill('w1', signal.SIGTERM)
+
+    ref = env = None
+    try:
+        wise.start()
+        ref = Env('wiseref', 'wkwiseref', base_ini=base)
+        ingest(ref)
+        want = es_docs('wkwiseref')
+        wise.stop()
+        env = Env('wise', 'wkwise', base_ini=base, extra_cfg='wiseMaxHold=3')
+        t0 = time.time()
+        ingest(env)
+        log(f'ingest with WISE down: {time.time() - t0:.0f}s')
+        got = es_docs('wkwise')
+        failed = sum(1 for d in got.values() if 'wise-failed' in d.get('tags', []))
+        wr = requests.get(f'{env.url}/v1/wise_retry?limit=10000').json()
+        rows = wr['items']
+        nvals = sum(len(r['vals'] or []) for r in rows)
+        log(f'docs {len(got)} (ref {len(want)}), wise-failed {failed}, wise_retry rows {len(rows)} ({nvals} lookups), counts {wr["counts"]}')
+        # sessions without any lookup (no IP, ...) have nothing to fail and are not tagged
+        ok = len(got) == len(want) and failed > len(got) * 0.8 and len(rows) == failed and set(got) == set(want)
+        cmd = [BIN, 'reenrich', '-c', f'{env.dir}/worker.ini', '--coordinator', env.url, '--max-attempts', '5']
+        # lose half of the rows (as if recorded by nobody): --sweep finds the tagged docs in ES again
+        subprocess.run(['psql', PG, '-qc', f'DELETE FROM "{env.schema}".wise_retry WHERE id % 2 = 0'], check=True)
+        r1 = subprocess.run(cmd + ['--sweep'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        log('sweep:', [l for l in r1.stdout.splitlines() if 'sweep' in l])
+        log('reenrich (WISE down):', r1.returncode, r1.stdout.strip().splitlines()[-1][:300])
+        c1 = requests.get(f'{env.url}/v1/wise_retry?limit=1').json()['counts']
+        ok &= r1.returncode == 3 and c1['pending'] == failed and c1['done'] == 0
+        wise.start()
+        t0 = time.time()
+        r2 = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        log(f'reenrich (WISE up): rc {r2.returncode} in {time.time() - t0:.1f}s:', r2.stdout.strip().splitlines()[-1][:300])
+        c2 = requests.get(f'{env.url}/v1/wise_retry?limit=1').json()['counts']
+        jobs = requests.get(f'{env.url}/v1/jobs?kind=reenrich').json()['jobs']
+        ok &= r2.returncode == 0 and c2['pending'] == 0 and c2['failed'] == 0 and jobs and jobs[0]['state'] == 'done'
+        got = es_docs('wkwise')
+        same = 0
+        diffs = []
+        for i, d in want.items():
+            a = dict(d); b = dict(got.get(i, {}))
+            a.pop('@timestamp', None); b.pop('@timestamp', None)
+            if norm_sorted(a) == norm_sorted(b):
+                same += 1
+            elif len(diffs) < 3:
+                keys = sorted(k for k in set(a) | set(b) if norm_sorted(a.get(k)) != norm_sorted(b.get(k)))
+                diffs.append((i, [(k, a.get(k), b.get(k)) for k in keys]))
+        for i, dd in diffs:
+            log('  diff', i, json.dumps(dd)[:900])
+        still = sum(1 for d in got.values() if 'wise-failed' in d.get('tags', []))
+        enriched = sum(1 for d in want.values() if any('wise' in t for t in d.get('tags', [])))
+        fw, fg = es_fields('wkwiseref'), es_fields('wkwise')
+        missing = sorted(set(fw) - set(fg))
+        log(f'identical {same}/{len(want)}, still tagged {still}, ref docs with WISE tags {enriched}, '
+            f'fields ref {len(fw)} backfilled {len(fg)} missing {missing[:10]}')
+        ok &= same == len(want) and still == 0 and enriched > 0 and not missing
+        # idempotent: a second run finds nothing to do
+        r3 = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        log('reenrich (again):', r3.returncode, r3.stdout.strip().splitlines()[-1][:300])
+        ok &= r3.returncode == 0 and '"done":0,' in r3.stdout.replace(' ', '')
+        return check('wise', ok, f'docs={len(got)} tagged={failed} rows={len(rows)} identical={same}/{len(want)} '
+                                 f'still_tagged={still} enriched_in_ref={enriched} fields_missing={len(missing)}')
+    finally:
+        wise.stop()
+        for e in (ref, env):
+            if e:
+                e.cleanup()
+
+
 TESTS = {'split': test_split, 'chaos': test_chaos, 'dups': test_dups, 'overlap': test_overlap,
          'finalize': test_finalize, 'multi': test_multi, 'late': test_late, 'drafts': test_drafts,
-         'sigterm': test_sigterm, 'grouped': test_grouped}
+         'sigterm': test_sigterm, 'grouped': test_grouped, 'wise': test_wise}
 
 
 def main():

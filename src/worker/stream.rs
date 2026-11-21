@@ -260,6 +260,8 @@ struct WSink {
     /// drafts superseded by a final document in another index: delete after the final doc is acked
     deletes: Vec<(String, String)>,
     emitted: u64,
+    /// documents saved with tag `wise-failed` since the last flush to the coordinator's wise_retry
+    wise_failed: Vec<Value>,
 }
 
 fn id_hash(id: &str) -> &str {
@@ -282,6 +284,14 @@ impl DocSink for WSink {
             } else {
                 self.deletes.push((idx, did));
             }
+        }
+        if let Some(w) = crate::wise::client()
+            && d.id.is_some()
+            && memchr::memmem::find(&d.body, b"\"wise-failed\"").is_some()
+            && let Ok(v) = serde_json::from_slice::<Value>(&d.body)
+            && v["tags"].as_array().is_some_and(|t| t.iter().any(|x| x == "wise-failed"))
+        {
+            self.wise_failed.push(json!({"index": d.index, "id": d.id, "values": w.doc_lookups(&v)}));
         }
         self.es.sink.submit(Op { action, index: d.index, id: d.id, body: d.body, tag: 0 });
     }
@@ -394,11 +404,14 @@ impl<'a> Run<'a> {
             if !done.contains(&es.opt.prefix) {
                 let existing = es.load_fields()?;
                 es.register_fields(&existing)?;
+                // fields WISE replies define later go to this prefix's fields index too
+                let es2 = es.clone();
+                crate::field::on_new_field(Box::new(move |i| es2.register_runtime_field(i)));
                 done.insert(es.opt.prefix.clone());
             }
         }
         let action = if lease.kind == "reparse" { Action::Index } else { Action::Create };
-        let sink = WSink { es: es.clone(), action, fenced: fenced.clone(), drafts: HashMap::new(), deletes: vec![], emitted: 0 };
+        let sink = WSink { es: es.clone(), action, fenced: fenced.clone(), drafts: HashMap::new(), deletes: vec![], emitted: 0, wise_failed: vec![] };
         let live = Arc::new(LiveCounters::default());
         let dead0 = es.sink.stats().dead_lettered;
         let mut r = Run {
@@ -951,6 +964,7 @@ impl<'a> Run<'a> {
         self.ctx.metrics.set_lease_state(&self.lease.stream, Some("checkpointing"));
         let r = self.write_checkpoint(CkKind::Progress).map_err(Stop::Error)?;
         self.wait_acks()?;
+        self.flush_wise_retry()?;
         match self.ctx.coord.heartbeat(&self.lease.stream, self.lease.generation, Some(&r)) {
             Ok(()) => eprintln!("INFO - {}: progress checkpoint {r} recorded", self.lease.stream),
             Err(CoordError::Stale(_)) => {
@@ -961,6 +975,22 @@ impl<'a> Run<'a> {
         }
         self.ctx.metrics.set_lease_state(&self.lease.stream, Some("processing"));
         Ok(())
+    }
+
+    /// Hand the `wise-failed` documents emitted so far to the coordinator before a progress checkpoint
+    /// becomes the resume point (a resume would not emit them again). Batch ends carry them in `complete`.
+    fn flush_wise_retry(&mut self) -> Result<(), Stop> {
+        if self.sink.wise_failed.is_empty() {
+            return Ok(());
+        }
+        let items = std::mem::take(&mut self.sink.wise_failed);
+        match self.ctx.coord.wise_retry(&self.lease.interface, &items) {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                self.sink.wise_failed = items;
+                Err(Stop::Error(format!("recording wise_retry: {e}")))
+            }
+        }
     }
 
     /// Stuck at 100 % of the budget with nothing spillable (the engine admitted input over budget).
@@ -974,6 +1004,7 @@ impl<'a> Run<'a> {
         self.ctx.metrics.set_lease_state(&self.lease.stream, Some("releasing"));
         let r = self.write_checkpoint(CkKind::Progress).map_err(Stop::Error)?;
         self.wait_acks()?;
+        self.flush_wise_retry()?;
         if reason == "budget_exhausted" {
             self.ctx.budget_released.lock().unwrap().insert(self.lease.stream.clone());
         }
@@ -1107,6 +1138,7 @@ impl<'a> Run<'a> {
         let body = json!({
             "gen": self.lease.generation, "worker_id": self.ctx.coord.worker_id, "files": files,
             "checkpoint_ref": ck_ref, "watermark": self.watermark(), "state": state, "deadletters": deadletters,
+            "wise_retry": std::mem::take(&mut self.sink.wise_failed),
         });
         match self.ctx.coord.complete(&self.lease.stream, &body) {
             Ok(v) => {

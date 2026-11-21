@@ -72,6 +72,12 @@ pub async fn render(st: &AppState) -> Result<String> {
             let _ = writeln!(o, "arkcoord_oldest_backlog_age_seconds{{class=\"{c}\"}} {}", v["oldest_age_seconds"]);
         }
     }
+    let _ = writeln!(o, "# HELP arkcoord_wise_retry Documents tagged wise-failed by re-enrich state\n# TYPE arkcoord_wise_retry gauge");
+    if let Some(map) = s["wise_retry"].as_object() {
+        for (k, v) in map {
+            let _ = writeln!(o, "arkcoord_wise_retry{{state=\"{}\"}} {}", esc(k), v);
+        }
+    }
     let _ = writeln!(o, "# TYPE arkcoord_active_leases gauge\narkcoord_active_leases {}", s["active_leases"]);
     let _ = writeln!(o, "# TYPE arkcoord_streams gauge");
     if let Some(map) = s["streams_by_state"].as_object() {
