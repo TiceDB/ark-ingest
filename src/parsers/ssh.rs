@@ -48,7 +48,7 @@ fn parse_keyinit(s: &mut Session, data: &[u8], is_dst: bool) {
     h.u8(b';');
 
     len = b.u32().unwrap_or(len);
-    b.skip(len as i64);
+    b.skip(len as usize);
 
     // enc c2s, enc s2c, mac c2s, mac s2c, comp c2s, comp s2c
     for i in 0..6 {
@@ -186,7 +186,7 @@ mod tests {
 
     #[test]
     fn hassh_and_version() {
-        let mut s = testutil::session(6);
+        let mut s = testutil::session_proto(6);
         let mut p = Ssh { buf: [Vec::new(), Vec::new()], packets: [0; 2], counts: [[0; 2]; 2], done: false, done_rs: false };
         p.parse(&mut s, b"SSH-2.0-OpenSSH_7.4\r\n", 0);
         assert_eq!(testutil::strs(&s, "ssh.ver"), vec!["ssh-2.0-openssh_7.4"]);
@@ -208,7 +208,7 @@ mod tests {
     fn random_no_panic() {
         let mut seed = 77u64;
         for i in 0..500usize {
-            let mut s = testutil::session(6);
+            let mut s = testutil::session_proto(6);
             let mut p = Ssh { buf: [Vec::new(), Vec::new()], packets: [0; 2], counts: [[0; 2]; 2], done: false, done_rs: false };
             for j in 0..20 {
                 let mut d = testutil::rand_bytes(&mut seed, (i * 7 + j * 13) % 300);
@@ -221,5 +221,13 @@ mod tests {
                 parse_keyinit(&mut s, &d, j & 1 == 1);
             }
         }
+    }
+
+    #[test]
+    fn corpus_ssh() {
+        crate::parsers::util::testutil::assert_pcap(
+            "ssh2",
+            &["\"hassh\":[\"21b457a327ce7a2d4fce5ef2c42400bd\"]", "\"hasshServer\":[\"f430cd6761697a6a658ee1d45ed22e49\"]"],
+        );
     }
 }

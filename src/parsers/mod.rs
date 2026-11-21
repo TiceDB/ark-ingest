@@ -537,13 +537,22 @@ macro_rules! register_parsers {
 register_parsers! {
     bgp,
     certs,
+    dcerpc,
     dhcp,
     dtls,
     gtp,
+    krb5,
+    ldap,
     misc,
+    mysql,
     openvpn,
+    oracle,
+    postgresql,
     quic,
+    rdp,
+    smb,
     ssh,
+    tds,
     tls,
 }
 

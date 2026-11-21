@@ -50,9 +50,9 @@ fn client_hello(s: &mut Session, data: &[u8]) {
     }
     cb.skip(32);
     let mut skiplen: i64 = cb.u8().map(|v| v as i64).unwrap_or(0);
-    cb.skip(skiplen);
+    cb.skip(skiplen as usize);
     skiplen = cb.u8().map(|v| v as i64).unwrap_or(skiplen);
-    cb.skip(skiplen);
+    cb.skip(skiplen as usize);
     skiplen = cb.u16().map(|v| v as i64).unwrap_or(skiplen);
     while cb.not_error() && skiplen >= 2 {
         let c = cb.u16().unwrap_or(0);
@@ -61,9 +61,9 @@ fn client_hello(s: &mut Session, data: &[u8]) {
         }
         skiplen -= 2;
     }
-    cb.skip(skiplen);
+    cb.skip(skiplen as usize);
     skiplen = cb.u8().map(|v| v as i64).unwrap_or(skiplen);
-    cb.skip(skiplen);
+    cb.skip(skiplen as usize);
 
     if cb.remaining() >= 6 {
         let etotlen = (cb.u16().unwrap_or(0) as usize).min(cb.remaining());
@@ -72,7 +72,7 @@ fn client_hello(s: &mut Session, data: &[u8]) {
             let etype = eb.u16().unwrap_or(0);
             let elen = eb.u16().unwrap_or(0) as usize;
             if is_grease(etype as u32) {
-                eb.skip(elen as i64);
+                eb.skip(elen);
                 continue;
             }
             num_ext += 1;
@@ -137,7 +137,7 @@ fn client_hello(s: &mut Session, data: &[u8]) {
                         }
                     }
                 }
-                _ => eb.skip(elen as i64),
+                _ => eb.skip(elen),
             }
         }
     }
@@ -219,7 +219,7 @@ impl Parser for Dtls {
                     handshake(s, typ, &m[..(hlen as usize).min(m.len())]);
                     self.pb.state[which] = 0;
                 }
-                msg.skip(flen as i64);
+                msg.skip(flen as usize);
             }
         }
         ParserRc::Continue
@@ -278,5 +278,20 @@ mod tests {
             let mut b = ParserBuf::new(1024, 0xffff);
             let _ = fragment(&mut b, 1, d.first().copied().unwrap_or(0), 0, len as u32, 0, &d, len as u32 / 2);
         }
+    }
+
+    #[test]
+    fn corpus_dtls() {
+        crate::parsers::util::testutil::assert_pcap("wireshark-dtls0", &["\"ja4\":[\"d00i270000_fd1a708466c1_000000000000\"]", "\"dtls\""]);
+    }
+
+    #[test]
+    fn fuzz_dtls() {
+        crate::parsers::util::testutil::fuzz_seed(b"\x16\xfe\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\x20\x01\x00\x00\x14\x00\x00\x00\x00\x00\x00\x14", |s, d| {
+            client_hello(s, d);
+            let mut p = Dtls { pb: ParserBuf::new(1024, 0xffff) };
+            let _ = p.parse(s, d, 0);
+            let _ = p.parse(s, d, 1);
+        });
     }
 }

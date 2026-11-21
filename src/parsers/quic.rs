@@ -31,7 +31,7 @@ fn f() -> &'static F {
 /// quic_chlo_parser: returns true when a CHLO tag table was walked.
 fn chlo_parser(s: &mut Session, mut d: Bsb) -> bool {
     let tag = d.ptr(4);
-    let mut tag_len = d.lu16().unwrap_or(0) as usize;
+    let mut tag_len = d.u16le().unwrap_or(0) as usize;
     d.skip(2);
     if d.is_error() {
         return false;
@@ -46,7 +46,7 @@ fn chlo_parser(s: &mut Session, mut d: Bsb) -> bool {
     let mut start: u32 = 0;
     while d.not_error() && d.remaining() > 0 && tag_len > 0 {
         let sub = d.ptr(4);
-        let end = d.lu32().unwrap_or(0);
+        let end = d.u32le().unwrap_or(0);
         if end > dlen || start > dlen || start > end {
             return true;
         }
@@ -111,17 +111,18 @@ impl Parser for Q2445 {
             return ParserRc::Continue;
         }
         let mut b = Bsb::new(&data[offset..]);
-        while b.not_error() && b.remaining() > 0 {
+        // C loops, but every path returns on the first frame
+        if b.not_error() && b.remaining() > 0 {
             let typ = b.u8().unwrap_or(0);
             if typ & 0x80 == 0 {
                 return ParserRc::Continue;
             }
             let offset_len = if typ & 0x1c != 0 { (((typ & 0x1c) >> 2) + 1) as i64 } else { 0 };
             let stream_len = ((typ & 0x03) + 1) as i64;
-            b.skip(stream_len + offset_len);
+            b.skip((stream_len + offset_len) as usize);
             let mut data_len = b.remaining();
             if typ & 0x20 != 0 {
-                data_len = b.lu16().map(|v| v as usize).unwrap_or(data_len);
+                data_len = b.u16le().map(|v| v as usize).unwrap_or(data_len);
                 if data_len == 4 {
                     data_len = 1024;
                 }
@@ -296,7 +297,7 @@ fn decrypt_initial(info: &mut QuicIetf, data: &[u8]) -> Result<Vec<u8>, ParserRc
     }
     let dlen = b.u8().unwrap_or(0) as usize;
     let did_pos = b.position();
-    b.skip(dlen as i64);
+    b.skip(dlen);
     if dlen == 0 {
         return Err(ParserRc::Continue);
     }
@@ -308,12 +309,12 @@ fn decrypt_initial(info: &mut QuicIetf, data: &[u8]) -> Result<Vec<u8>, ParserRc
     if slen > 16 {
         return Err(ParserRc::Continue);
     }
-    b.skip(slen as i64);
+    b.skip(slen);
     let tlen = get_number(&mut b);
     if tlen > b.remaining() as u64 {
         return Err(ParserRc::Continue);
     }
-    b.skip(tlen as i64);
+    b.skip(tlen as usize);
     let packet_len = get_number(&mut b);
     if packet_len < 100 || packet_len > b.remaining() as u64 {
         return Err(ParserRc::Continue);
@@ -427,7 +428,7 @@ impl Parser for QuicIetf {
                         self.clen = (off + to_copy) as u16;
                     }
                 }
-                b.skip(length as i64);
+                b.skip(length as usize);
                 continue;
             }
             break;
@@ -545,7 +546,7 @@ mod tests {
     fn random_packets_no_panic() {
         let mut seed = 0x1234_5678_9abc_def0u64;
         for i in 0..400usize {
-            let mut s = testutil::session(17);
+            let mut s = testutil::session_proto(17);
             let len = [0usize, 5, 20, 120, 1100, 1250, 2999, 3001][i % 8];
             let mut d = testutil::rand_bytes(&mut seed, len);
             if !d.is_empty() {
@@ -565,5 +566,13 @@ mod tests {
                 chlo_parser(&mut s, Bsb::new(&d[9..]));
             }
         }
+    }
+
+    #[test]
+    fn corpus_quic() {
+        use crate::parsers::util::testutil::assert_pcap;
+        assert_pcap("quicietf", &["\"ja4\":[\"q13d0311h3_55b375c5d22e_3512bcbbc9ec\"]", "\"ja3\":[\"ddfef2ad23ab6dd55307813c2d0b7d58\"]"]);
+        assert_pcap("quic43", &["\"host\":[\"r3---sn-n4v7knl6.googlevideo.com\"]", "\"version\":[\"Q043\"]"]);
+        assert_pcap("fbzero-android", &["\"host\":[\"graph.facebook.com\"]", "\"fbzero\""]);
     }
 }
