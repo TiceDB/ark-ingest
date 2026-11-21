@@ -43,7 +43,7 @@ pub mod flags {
 }
 
 /// Index of a field in the registry. `FieldId::NONE` (e.g. returned for fake fields) is ignored by all add functions.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct FieldId(pub i32);
 
 impl Default for FieldId {

@@ -164,6 +164,7 @@ fn parse_msg(s: &mut Session, d: &[u8]) -> ParserRc {
     ParserRc::Continue
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct StunUdp;
 
 impl Parser for StunUdp {
@@ -172,6 +173,7 @@ impl Parser for StunUdp {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct StunTcp {
     pb: ParserBuf,
 }
@@ -246,6 +248,8 @@ fn rsp_classify(s: &mut Session, d: &[u8], _w: usize, _uw: &'static str) {
 }
 
 pub fn init(c: &mut ParserInit) {
+    crate::spill::register_parser::<StunUdp>();
+    crate::spill::register_parser::<StunTcp>();
     let mut d = |kind: &str, exp: &str, fr: &str, db: &str, help: &str, t: FieldType| c.fields.define("stun", kind, exp, fr, db, help, t, flags::CNT);
     let message_type = d("termfield", "stun.type", "Message Type", "stun.type", "STUN message type", FieldType::StrGHash);
     let mapped_ip = d("ip", "stun.mapped-ip", "Mapped IP", "stun.mappedIp", "STUN MAPPED-ADDRESS IP", FieldType::IpGHash);

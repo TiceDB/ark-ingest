@@ -72,6 +72,7 @@ fn kind(d: &[u8]) -> Option<bool> {
     Some(resp)
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Ssdp;
 impl super::Parser for Ssdp {
     fn parse(&mut self, s: &mut Session, d: &[u8], _which: usize) -> ParserRc {
@@ -96,6 +97,7 @@ fn classify(s: &mut Session, d: &[u8], _w: usize, _uw: &'static str) {
 }
 
 pub fn init(c: &mut ParserInit) {
+    crate::spill::register_parser::<Ssdp>();
     use FieldType::*;
     use flags::*;
     let r = &mut *c.fields;

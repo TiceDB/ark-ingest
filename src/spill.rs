@@ -69,7 +69,8 @@ pub fn register_object<T: FieldObject + Serialize + DeserializeOwned + 'static>(
     r.objects.insert(TypeId::of::<T>(), (id, enc::<T>));
 }
 
-fn static_name(n: &str) -> &'static str {
+/// Intern `n` as a `&'static str` (each distinct value is leaked once).
+pub fn static_name(n: &str) -> &'static str {
     let mut g = NAMES.lock().unwrap();
     *g.get_or_insert_with(Default::default).entry(n.to_string()).or_insert_with(|| Box::leak(n.to_string().into_boxed_str()))
 }
@@ -586,5 +587,148 @@ fn punch(f: &std::fs::File, off: u64, len: u64) {
     // SAFETY: plain fallocate on an owned fd.
     unsafe {
         libc::fallocate(f.as_raw_fd(), libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE, off as i64, len as i64);
+    }
+}
+
+// ------------------------------------------------------------------------------------- serde helpers
+
+/// `#[serde(with = "...")]` helpers for parser state that serde cannot derive directly.
+///
+/// * `static_str`, `opt_static_str`, `opt_static_str2`: `&'static str` values (always drawn from a
+///   finite set of literals/tables) are written as strings and re-interned with [`static_name`].
+/// * `hash2`, `opt_hash2`: `[H; 2]` / `[Option<H>; 2]` RustCrypto hashers (md-5, sha2) through
+///   digest's `SerializableState`, so a mid-body hash resumes exactly where it stopped.
+pub mod with {
+    /// `&'static str` behind an alias: serde derive would otherwise implicitly borrow it (`'de: 'static`).
+    pub type StaticStr = &'static str;
+
+    use md5::digest::common::hazmat::{SerializableState, SerializedState};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
+
+    pub mod static_str {
+        use super::*;
+        pub fn serialize<S: Serializer>(v: &&'static str, s: S) -> Result<S::Ok, S::Error> {
+            s.serialize_str(v)
+        }
+        pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<&'static str, D::Error> {
+            Ok(crate::spill::static_name(&String::deserialize(d)?))
+        }
+    }
+
+    pub mod opt_static_str {
+        use super::*;
+        pub fn serialize<S: Serializer>(v: &Option<&'static str>, s: S) -> Result<S::Ok, S::Error> {
+            v.serialize(s)
+        }
+        pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<&'static str>, D::Error> {
+            Ok(Option::<String>::deserialize(d)?.map(|x| crate::spill::static_name(&x)))
+        }
+    }
+
+    pub mod opt_static_str2 {
+        use super::*;
+        pub fn serialize<S: Serializer>(v: &[Option<&'static str>; 2], s: S) -> Result<S::Ok, S::Error> {
+            v.serialize(s)
+        }
+        pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<[Option<&'static str>; 2], D::Error> {
+            let [a, b] = <[Option<String>; 2]>::deserialize(d)?;
+            Ok([a.map(|x| crate::spill::static_name(&x)), b.map(|x| crate::spill::static_name(&x))])
+        }
+    }
+
+    fn ser_state<H: SerializableState>(h: &H) -> Vec<u8> {
+        h.serialize().as_slice().to_vec()
+    }
+
+    fn de_state<H: SerializableState, E: Error>(b: &[u8]) -> Result<H, E> {
+        let a = SerializedState::<H>::try_from(b).map_err(|_| E::custom("hash state length"))?;
+        H::deserialize(&a).map_err(|_| E::custom("hash state"))
+    }
+
+    pub mod hash2 {
+        use super::*;
+        pub fn serialize<H: SerializableState, S: Serializer>(v: &[H; 2], s: S) -> Result<S::Ok, S::Error> {
+            [ser_state(&v[0]), ser_state(&v[1])].serialize(s)
+        }
+        pub fn deserialize<'de, H: SerializableState, D: Deserializer<'de>>(d: D) -> Result<[H; 2], D::Error> {
+            let [a, b] = <[Vec<u8>; 2]>::deserialize(d)?;
+            Ok([de_state(&a)?, de_state(&b)?])
+        }
+    }
+
+    pub mod opt_hash2 {
+        use super::*;
+        pub fn serialize<H: SerializableState, S: Serializer>(v: &[Option<H>; 2], s: S) -> Result<S::Ok, S::Error> {
+            [v[0].as_ref().map(ser_state), v[1].as_ref().map(ser_state)].serialize(s)
+        }
+        pub fn deserialize<'de, H: SerializableState, D: Deserializer<'de>>(d: D) -> Result<[Option<H>; 2], D::Error> {
+            let [a, b] = <[Option<Vec<u8>>; 2]>::deserialize(d)?;
+            Ok([a.map(|x| de_state(&x)).transpose()?, b.map(|x| de_state(&x)).transpose()?])
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parsers::util::testutil;
+
+    /// Spill `s` and restore it; the restored session must re-encode identically.
+    fn roundtrip(s: &Session) -> Session {
+        let b = encode(s).expect("session should be spillable");
+        let r = decode(&b).expect("decode");
+        assert_eq!(encode(&r).unwrap(), b);
+        r
+    }
+
+    /// Feed `first`, spill, then feed `rest` to both the original and the restored session: both
+    /// must end in the same state.
+    fn check(mut s: Session, classify: fn(&mut Session, &[u8], usize), first: &[(&[u8], usize)], rest: &[(&[u8], usize)]) -> Session {
+        for (i, (d, w)) in first.iter().enumerate() {
+            if i == 0 {
+                classify(&mut s, d, *w);
+            }
+            s.process_data(d, *w);
+        }
+        let mut r = roundtrip(&s);
+        for (d, w) in rest {
+            s.process_data(d, *w);
+            r.process_data(d, *w);
+        }
+        assert_eq!(encode(&s).unwrap(), encode(&r).unwrap());
+        s.parsers_save(true);
+        r.parsers_save(true);
+        assert_eq!(encode(&s).unwrap(), encode(&r).unwrap());
+        r
+    }
+
+    #[test]
+    fn http_mid_body_hash() {
+        let req: &[u8] = b"POST /x HTTP/1.1\r\nHost: a.example\r\nContent-Length: 10\r\n\r\nhello";
+        let r = check(testutil::session(), crate::parsers::classify_tcp, &[(req, 0)], &[(b"world", 0), (b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", 1)]);
+        assert!(r.has_protocol("http"));
+        assert!(testutil::strs(&r, "http.md5").contains(&"fc5e038d38a57032085441e7fe7010b0".to_string()));
+    }
+
+    #[test]
+    fn smtp_mid_base64() {
+        let c1: &[u8] = b"EHLO me.example\r\nMAIL FROM:<a@b.com>\r\nRCPT TO:<c@d.com>\r\nDATA\r\nSubject: hi\r\nContent-Type: multipart/mixed; boundary=\"XX\"\r\n\r\n--XX\r\nContent-Transfer-Encoding: base64\r\n\r\nUEsDBA";
+        let c2: &[u8] = b"oAAAAAAA==\r\n--XX--\r\n.\r\nQUIT\r\n";
+        let r = check(testutil::session(), crate::parsers::classify_tcp, &[(b"220 x SMTP\r\n", 1), (c1, 0)], &[(c2, 0)]);
+        assert!(r.has_protocol("smtp"));
+    }
+
+    #[test]
+    fn dns_object() {
+        let q = testutil::hex("123401000001000000000000076578616d706c6503636f6d0000010001");
+        let a = testutil::hex("123481800001000100000000076578616d706c6503636f6d0000010001c00c000100010000003c000401020304");
+        let r = check(testutil::session_with(17, 40000, 53), crate::parsers::classify_udp, &[(&q, 0), (&a, 1)], &[]);
+        assert!(r.has_protocol("dns"));
+    }
+
+    #[test]
+    fn static_str_interned() {
+        let a = static_name("text/plain");
+        assert!(std::ptr::eq(a, static_name(&String::from("text/plain"))));
     }
 }

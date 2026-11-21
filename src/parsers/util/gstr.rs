@@ -25,6 +25,7 @@ static RANK: [u8; 256] = rank_table();
 
 /// Streaming state for `g_base64_decode_step` (`gint state`, `guint save`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct B64State {
     pub state: i32,
     pub save: u32,

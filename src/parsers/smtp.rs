@@ -75,6 +75,7 @@ const MIME_DATA: u8 = 18;
 const MIME_DATA_RETURN: u8 = 19;
 
 #[derive(Clone)]
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Smtp {
     boundaries: Vec<Vec<u8>>,
     state: [u8; 2],
@@ -82,7 +83,9 @@ struct Smtp {
     line: [Vec<u8>; 2],
     b64: [B64State; 2],
     bdat_remaining: [u32; 2],
+    #[serde(with = "crate::spill::with::hash2")]
     md5: [Md5; 2],
+    #[serde(with = "crate::spill::with::hash2")]
     sha256: [Sha256; 2],
     base64_decode: u8,
     first_in_content: u8,
@@ -979,6 +982,7 @@ fn classify(s: &mut Session, d: &[u8], _w: usize, _uw: &'static str) {
 }
 
 pub fn init(c: &mut ParserInit) {
+    crate::spill::register_parser::<Smtp>();
     magic::init(c.cfg);
     use FieldType::*;
     use flags::*;

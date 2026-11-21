@@ -494,6 +494,7 @@ fn process_client(s: &mut Session, data: &[u8]) {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Tls {
     pb: ParserBuf,
 }
@@ -629,6 +630,7 @@ fn classify(s: &mut Session, data: &[u8], which: usize, _uw: &'static str) {
 }
 
 pub fn init(c: &mut ParserInit) {
+    crate::spill::register_parser::<Tls>();
     let ja4_raw_on = c.cfg.raw.boolean("ja4Raw", false);
     let ja3_strings = c.cfg.raw.boolean("ja3Strings", false);
     let r = &mut *c.fields;
