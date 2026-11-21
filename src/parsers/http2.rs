@@ -403,3 +403,53 @@ pub fn init(c: &mut ParserInit) {
     };
     let _ = ST.set(F { statuscode, method, host, magic: magicf, md5, sha256, urls, sha });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parsers::util::testutil::{assert_pcap, fuzz, session};
+
+    fn frame(typ: u8, flags: u8, sid: u32, payload: &[u8]) -> Vec<u8> {
+        let mut v = vec![(payload.len() >> 16) as u8, (payload.len() >> 8) as u8, payload.len() as u8, typ, flags];
+        v.extend_from_slice(&sid.to_be_bytes());
+        v.extend_from_slice(payload);
+        v
+    }
+
+    #[test]
+    fn preface_headers_data() {
+        let mut s = session();
+        let mut d = PREFACE.to_vec();
+        // :method GET, :scheme http, :path /, :authority www.example.com (RFC 7541 C.3.1)
+        let blk = [0x82, 0x86, 0x84, 0x41, 0x0f, b'w', b'w', b'w', b'.', b'e', b'x', b'a', b'm', b'p', b'l', b'e', b'.', b'c', b'o', b'm'];
+        d.extend(frame(T_HEADERS, FLAG_END_HEADERS | FLAG_END_STREAM, 1, &blk));
+        classify(&mut s, &d, 0, "");
+        s.process_data(&d, 0);
+        let mut r = frame(T_HEADERS, FLAG_END_HEADERS, 1, &[0x88]);
+        r.extend(frame(T_DATA, FLAG_END_STREAM, 1, b"<html>hi"));
+        s.process_data(&r, 1);
+        let f = ST.get().unwrap();
+        assert!(s.has_string(f.urls, b"www.example.com/"));
+        assert!(s.has_string(f.method, b"GET"));
+        assert!(s.has_string(f.magic, b"text/html"));
+        assert_eq!(s.field_count(f.md5), 1);
+        assert_eq!(s.field_count(f.statuscode), 1);
+    }
+
+    #[test]
+    fn corpus() {
+        assert_pcap("http2-nghttp2", &["\"http2\""]);
+    }
+
+    #[test]
+    fn robustness() {
+        fuzz(|s, d| {
+            let mut h = Http2::new(0);
+            let _ = super::super::Parser::parse(&mut h, s, d, 0);
+            let mut p = PREFACE.to_vec();
+            p.extend_from_slice(d);
+            let _ = super::super::Parser::parse(&mut h, s, &p, 1);
+            let _ = super::super::Parser::parse(&mut h, s, d, 1);
+        });
+    }
+}

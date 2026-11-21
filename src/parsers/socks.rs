@@ -246,3 +246,53 @@ pub fn init(c: &mut ParserInit) {
     c.tcp("socks4", "", 0, b"\x04\x01", classify4);
     let _ = ST.set(F { ip, port, user, host });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parsers::util::testutil::{assert_pcap, fuzz, session};
+
+    #[test]
+    fn socks5_domain() {
+        let mut s = session();
+        let hello = [5u8, 1, 0];
+        classify5(&mut s, &hello, 0, "");
+        s.process_data(&hello, 0);
+        s.process_data(&[5, 0], 1);
+        let mut req = vec![5u8, 1, 0, 3, 7];
+        req.extend_from_slice(b"Ex.Com1");
+        req.extend_from_slice(&[0, 80]);
+        s.process_data(&req, 0);
+        let f = ST.get().unwrap();
+        assert!(s.has_protocol("socks"));
+        assert!(s.has_string(f.host, b"ex.com1"));
+    }
+
+    #[test]
+    fn socks4a() {
+        let mut s = session();
+        let req = b"\x04\x01\x00\x50\x00\x00\x00\x01bob\x00host.EXAMPLE\x00";
+        classify4(&mut s, req, 0, "");
+        s.process_data(req, 0);
+        s.process_data(b"\x00\x5a\x00\x00\x00\x00\x00\x00", 1);
+        let f = ST.get().unwrap();
+        assert!(s.has_string(f.user, b"bob"));
+        assert!(s.has_string(f.host, b"host.example"));
+    }
+
+    #[test]
+    fn corpus() {
+        assert_pcap("socks5-http-302", &["\"socks\":{\"host\":\"www.google.com\",\"port\":80}"]);
+    }
+
+    #[test]
+    fn robustness() {
+        fuzz(|s, d| {
+            classify4(s, d, 0, "");
+            classify5(s, d, 0, "");
+            s.process_data(d, 0);
+            s.process_data(d, 1);
+            s.process_data(d, 0);
+        });
+    }
+}
