@@ -111,3 +111,14 @@ Parity: `oracle/python/run.sh compare` (upstream capture with `disablePython=fal
   with encoding_rs (WHATWG tables, e.g. gb2312 as GBK); charsets unknown to encoding_rs fall back to the raw value like an
   iconv error.
 * smtp float header values (`headers-email` with `type:float`) use a Rust float prefix parse instead of glibc `atof`.
+
+## Flow sources (`src/flows`, vs contrib/netflow2arkime.pl)
+See docs/INPUTS.md §2 for the field-by-field comparison. Intentional differences: ECS/sessions3 field names
+(`source.packets`, `network.community_id`, ...) instead of the script's legacy `srcPackets`/`communityId`;
+deterministic `<suffix>-` ids (re-ingest = duplicates, viewer can tag); merge clock = datagram receive time
+(not wall clock) and key includes the exporter; ICMP type/code in `icmp.*` with ports 0 (echo request and
+reply merge); exact times (no forced end = start + 1 s); biflow/initiator-responder counters, IPFIX 2-byte
+tcpControlBits, systemInitTime-relative times and v5 First/Last decoded; NetFlow/IPFIX counters scaled by
+the sampling interval (`flowScaleSampling`); dedup (`flowDedup`, off) uses an exact key instead of the
+start minute; tags add `ipfix`/`nfcapd`/`sflow`/`sampled`; index suffix from `lastPacket` with `rotateIndex`
+(script: daily from `firstPacket`).
