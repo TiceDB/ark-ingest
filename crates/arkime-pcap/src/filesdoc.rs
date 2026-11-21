@@ -53,10 +53,12 @@ pub fn files_doc(p: &FileDocParams, meta: &FileMeta) -> Value {
         m.insert("iv".into(), json!(e.iv));
         m.insert("dek".into(), json!(e.dek));
         m.insert("kekId".into(), json!(e.kek_id));
-        m.insert("dekEncoding".into(), json!(e.dek_encoding));
-        m.insert("dekSalt".into(), json!(e.dek_salt));
-        m.insert("dekIv".into(), json!(e.dek_iv));
-        m.insert("dekTag".into(), json!(e.dek_tag));
+        if let Some(de) = e.dek_encoding {
+            m.insert("dekEncoding".into(), json!(de));
+            m.insert("dekSalt".into(), json!(e.dek_salt));
+            m.insert("dekIv".into(), json!(e.dek_iv));
+            m.insert("dekTag".into(), json!(e.dek_tag));
+        }
     }
     if let Some(enc) = p.packet_pos_encoding {
         m.insert("packetPosEncoding".into(), json!(enc));

@@ -120,6 +120,10 @@ pub struct Packet {
     /// Which input file (index into the -r list) the packet came from.
     pub file_idx: u32,
     pub dlt: u32,
+    /// Wire length from the record header (rewrite mode writes it as orig_len).
+    pub orig_len: u32,
+    /// The record's caplen was > 0xffff and `buf` holds only the first 0xffff bytes.
+    pub oversize: bool,
     /// Position of the packet in the stream's dispatch order (assigned by the engine).
     pub seq: u64,
 }
@@ -127,7 +131,8 @@ pub struct Packet {
 impl Packet {
     pub fn new(buf: Vec<u8>, ts_sec: i64, ts_usec: i64, file_pos: u64, file_idx: u32, dlt: u32) -> Packet {
         let m = Meta { pktlen: buf.len().min(0xffff) as u16, ..Default::default() };
-        Packet { buf, m, ts_sec, ts_usec, file_pos, file_idx, dlt, seq: 0 }
+        let orig_len = buf.len() as u32;
+        Packet { buf, m, ts_sec, ts_usec, file_pos, file_idx, dlt, orig_len, oversize: false, seq: 0 }
     }
 
     /// Byte at `i`, 0 when out of range (C would read uninitialised memory).

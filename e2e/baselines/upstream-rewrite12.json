@@ -1,0 +1,2480 @@
+{
+ "global": {
+  "connections": {
+   "link_list": [
+    "10.0.0.1->10.0.0.2",
+    "10.0.0.1->74.125.228.226",
+    "10.10.10.10->10.10.10.11",
+    "10.10.10.10->52.43.228.156",
+    "10.16.27.12->10.16.27.131",
+    "10.180.156.141->10.178.8.71",
+    "10.180.156.141->10.2.95.39",
+    "10.180.156.141->192.30.252.130",
+    "10.180.156.141->192.30.252.131",
+    "10.180.156.185->10.2.95.39",
+    "10.180.156.249->64.236.64.225",
+    "155.230.24.155->203.255.252.194",
+    "155.230.24.155->222.96.156.151",
+    "192.0.2.1->192.0.2.2",
+    "2001:6f8:102d:0:1033:c4c:7e57:b19e->ff02::fb",
+    "2001:6f8:102d:0:2d0:9ff:fee3:e8de->2001:6f8:900:7c0::2",
+    "::->ff02::1:ff98:6e1",
+    "fe80::211:25ff:fe82:95b5->ff02::1",
+    "fe80::211:25ff:fe82:95b5->ff02::1:ff82:95b5",
+    "fe80::2d0:9ff:fee3:e8de->ff02::16"
+   ],
+   "links": 20,
+   "ms": 88,
+   "nodes": 32,
+   "ok": true,
+   "recordsFiltered": 22
+  },
+  "fields": {
+   "count": 790,
+   "exps": [
+    "adb.authtype",
+    "adb.authtype.cnt",
+    "adb.command",
+    "adb.command.cnt",
+    "adb.forward.direction",
+    "adb.forward.direction.cnt",
+    "adb.forward.local",
+    "adb.forward.local.cnt",
+    "adb.forward.remote",
+    "adb.forward.remote.cnt",
+    "adb.maxpayload",
+    "adb.maxpayload.cnt",
+    "adb.serial",
+    "adb.serial.cnt",
+    "adb.service",
+    "adb.service.cnt",
+    "adb.shell.exitcode",
+    "adb.shell.exitcode.cnt",
+    "adb.streamid",
+    "adb.streamid.cnt",
+    "adb.sync.operation",
+    "adb.sync.operation.cnt",
+    "adb.sync.path",
+    "adb.sync.path.cnt",
+    "adb.systemtype",
+    "adb.systemtype.cnt",
+    "adb.version",
+    "adb.version.cnt",
+    "asn",
+    "asn.dns",
+    "asn.dns.mailserver",
+    "asn.dns.nameserver",
+    "asn.dst",
+    "asn.email",
+    "asn.socks",
+    "asn.src",
+    "asn.xff",
+    "asset",
+    "asset.cnt",
+    "bacnet.apdu-type",
+    "bacnet.apdu-type.cnt",
+    "bacnet.function",
+    "bacnet.function.cnt",
+    "bacnet.object-name",
+    "bacnet.object-name.cnt",
+    "bacnet.service",
+    "bacnet.service.cnt",
+    "bgp.type",
+    "bytes",
+    "bytes.dst",
+    "bytes.src",
+    "c1222.calledApInvocationId",
+    "c1222.calledApInvocationId.cnt",
+    "c1222.calledApTitle",
+    "c1222.calledApTitle.cnt",
+    "c1222.callingApInvocationId",
+    "c1222.callingApInvocationId.cnt",
+    "c1222.callingApTitle",
+    "c1222.callingApTitle.cnt",
+    "c1222.responseControl",
+    "c1222.responseControl.cnt",
+    "c1222.securityMode",
+    "c1222.securityMode.cnt",
+    "camel.called",
+    "camel.called.cnt",
+    "camel.calling",
+    "camel.calling.cnt",
+    "camel.imsi",
+    "camel.imsi.cnt",
+    "camel.op",
+    "camel.op.cnt",
+    "cert.alt",
+    "cert.alt.cnt",
+    "cert.cnt",
+    "cert.curve",
+    "cert.hash",
+    "cert.issuer.cn",
+    "cert.issuer.on",
+    "cert.issuer.ou",
+    "cert.notafter",
+    "cert.notbefore",
+    "cert.publicAlgorithm",
+    "cert.remainingDays",
+    "cert.remainingSeconds",
+    "cert.serial",
+    "cert.subject.cn",
+    "cert.subject.on",
+    "cert.subject.ou",
+    "cert.validfor",
+    "cert.validforSeconds",
+    "city.dst",
+    "city.src",
+    "communityId",
+    "country",
+    "country.dns",
+    "country.dns.mailserver",
+    "country.dns.nameserver",
+    "country.dst",
+    "country.email",
+    "country.socks",
+    "country.src",
+    "country.xff",
+    "databytes",
+    "databytes.dst",
+    "databytes.src",
+    "dbTimestamp",
+    "dcerpc.interface",
+    "dcerpc.interface.cnt",
+    "dcerpc.msgType",
+    "dcerpc.msgType.cnt",
+    "dcerpc.opnum",
+    "dcerpc.opnum.cnt",
+    "dcerpc.uuid",
+    "dcerpc.uuid.cnt",
+    "dcerpc.version",
+    "dcerpc.version.cnt",
+    "destination.as.number",
+    "destination.as.organization.name",
+    "dhcp.classId",
+    "dhcp.classId.cnt",
+    "dhcp.host",
+    "dhcp.host.cnt",
+    "dhcp.host.tokens",
+    "dhcp.id",
+    "dhcp.id.cnt",
+    "dhcp.mac",
+    "dhcp.mac.cnt",
+    "dhcp.oui",
+    "dhcp.oui.cnt",
+    "dhcp.paramReqList",
+    "dhcp.paramReqList.cnt",
+    "dhcp.requestIp",
+    "dhcp.requestIp.asn",
+    "dhcp.requestIp.cnt",
+    "dhcp.requestIp.country",
+    "dhcp.requestIp.rir",
+    "dhcp.type",
+    "dhcp.type.cnt",
+    "dhcp.yiaddr",
+    "dhcp.yiaddr.asn",
+    "dhcp.yiaddr.cnt",
+    "dhcp.yiaddr.country",
+    "dhcp.yiaddr.rir",
+    "diameter.app",
+    "diameter.app.cnt",
+    "diameter.cmd",
+    "diameter.cmd.cnt",
+    "diameter.dest-host",
+    "diameter.dest-host.cnt",
+    "diameter.dest-realm",
+    "diameter.dest-realm.cnt",
+    "diameter.origin-host",
+    "diameter.origin-host.cnt",
+    "diameter.origin-realm",
+    "diameter.origin-realm.cnt",
+    "diameter.resultCode",
+    "diameter.resultCode.cnt",
+    "diameter.session-id",
+    "diameter.session-id.cnt",
+    "diameter.user",
+    "diameter.user.cnt",
+    "dnp3.dst",
+    "dnp3.dst.cnt",
+    "dnp3.func",
+    "dnp3.func.cnt",
+    "dnp3.funcName",
+    "dnp3.funcName.cnt",
+    "dnp3.src",
+    "dnp3.src.cnt",
+    "dns.answer.caa",
+    "dns.answer.class",
+    "dns.answer.cname",
+    "dns.answer.cnt",
+    "dns.answer.ds",
+    "dns.answer.https",
+    "dns.answer.ip",
+    "dns.answer.mx",
+    "dns.answer.name",
+    "dns.answer.ns",
+    "dns.answer.nsec",
+    "dns.answer.port",
+    "dns.answer.priority",
+    "dns.answer.ptr",
+    "dns.answer.rrsig",
+    "dns.answer.srv",
+    "dns.answer.ttl",
+    "dns.answer.txt",
+    "dns.answer.type",
+    "dns.answer.weight",
+    "dns.header_flags",
+    "dns.header_flags.cnt",
+    "dns.opcode",
+    "dns.opcode.cnt",
+    "dns.puny",
+    "dns.puny.cnt",
+    "dns.query.class",
+    "dns.query.class.cnt",
+    "dns.query.host",
+    "dns.query.host.cnt",
+    "dns.query.type",
+    "dns.query.type.cnt",
+    "dns.status",
+    "dns.status.cnt",
+    "dscp.dst",
+    "dscp.dst.cnt",
+    "dscp.src",
+    "dscp.src.cnt",
+    "email.bodymagic",
+    "email.bodymagic.cnt",
+    "email.content-type",
+    "email.content-type.cnt",
+    "email.dst",
+    "email.dst.cnt",
+    "email.file-content-type",
+    "email.file-content-type.cnt",
+    "email.fn",
+    "email.fn.cnt",
+    "email.folder",
+    "email.folder.cnt",
+    "email.has-header",
+    "email.has-header.cnt",
+    "email.has-header.value",
+    "email.has-header.value.cnt",
+    "email.md5",
+    "email.md5.cnt",
+    "email.message-id",
+    "email.message-id.cnt",
+    "email.mime-version",
+    "email.mime-version.cnt",
+    "email.sha256",
+    "email.sha256.cnt",
+    "email.smtp-hello",
+    "email.smtp-hello.cnt",
+    "email.src",
+    "email.src.cnt",
+    "email.subject",
+    "email.subject.cnt",
+    "email.x-mailer",
+    "email.x-mailer.cnt",
+    "enip.class",
+    "enip.class.cnt",
+    "enip.command",
+    "enip.command.cnt",
+    "enip.device-type",
+    "enip.device-type.cnt",
+    "enip.product",
+    "enip.product.cnt",
+    "enip.service",
+    "enip.service.cnt",
+    "enip.status",
+    "enip.status.cnt",
+    "enip.vendor",
+    "enip.vendor.cnt",
+    "esis.type",
+    "ethertype",
+    "file",
+    "ftp.banner",
+    "ftp.banner.cnt",
+    "ftp.command",
+    "ftp.command.cnt",
+    "ftp.filename",
+    "ftp.filename.cnt",
+    "ftp.responseCode",
+    "ftp.responseCode.cnt",
+    "host",
+    "host.dns",
+    "host.dns.all",
+    "host.dns.cnt",
+    "host.dns.mailserver",
+    "host.dns.mailserver.cnt",
+    "host.dns.nameserver",
+    "host.dns.nameserver.cnt",
+    "host.dns.tokens",
+    "host.email",
+    "host.email.cnt",
+    "host.email.tokens",
+    "host.http",
+    "host.http.cnt",
+    "host.http.tokens",
+    "host.quic",
+    "host.quic.cnt",
+    "host.quic.tokens",
+    "host.smb",
+    "host.smb.cnt",
+    "host.smb.tokens",
+    "host.socks",
+    "host.socks.tokens",
+    "http.authtype",
+    "http.authtype.cnt",
+    "http.bodymagic",
+    "http.bodymagic.cnt",
+    "http.cookie.key",
+    "http.cookie.key.cnt",
+    "http.cookie.value",
+    "http.cookie.value.cnt",
+    "http.hasheader",
+    "http.hasheader.dst",
+    "http.hasheader.dst.cnt",
+    "http.hasheader.dst.value",
+    "http.hasheader.dst.value.cnt",
+    "http.hasheader.src",
+    "http.hasheader.src.cnt",
+    "http.hasheader.src.value",
+    "http.hasheader.src.value.cnt",
+    "http.hasheader.value",
+    "http.md5",
+    "http.md5.cnt",
+    "http.method",
+    "http.method.CONNECT",
+    "http.method.DELETE",
+    "http.method.GET",
+    "http.method.HEAD",
+    "http.method.OPTIONS",
+    "http.method.POST",
+    "http.method.PUT",
+    "http.method.cnt",
+    "http.reqbody",
+    "http.sha256",
+    "http.sha256.cnt",
+    "http.statuscode",
+    "http.statuscode.cnt",
+    "http.uri",
+    "http.uri.cnt",
+    "http.uri.key",
+    "http.uri.key.cnt",
+    "http.uri.path",
+    "http.uri.path.cnt",
+    "http.uri.tokens",
+    "http.uri.value",
+    "http.uri.value.cnt",
+    "http.user",
+    "http.user-agent",
+    "http.user-agent.cnt",
+    "http.user-agent.tokens",
+    "http.user.cnt",
+    "http.version",
+    "http.version.dst",
+    "http.version.dst.cnt",
+    "http.version.src",
+    "http.version.src.cnt",
+    "huntId",
+    "huntName",
+    "icmp.code",
+    "icmp.type",
+    "id",
+    "initRTT",
+    "ip",
+    "ip.dns",
+    "ip.dns.all",
+    "ip.dns.cnt",
+    "ip.dns.mailserver",
+    "ip.dns.mailserver.cnt",
+    "ip.dns.nameserver",
+    "ip.dns.nameserver.cnt",
+    "ip.dst",
+    "ip.email",
+    "ip.email.cnt",
+    "ip.protocol",
+    "ip.socks",
+    "ip.src",
+    "ip.xff",
+    "ip.xff.cnt",
+    "irc.channel",
+    "irc.channel.cnt",
+    "irc.nick",
+    "irc.nick.cnt",
+    "isakmp.auth-method",
+    "isakmp.auth-method.cnt",
+    "isakmp.dh-group",
+    "isakmp.dh-group.cnt",
+    "isakmp.encryption",
+    "isakmp.encryption.cnt",
+    "isakmp.exchange-type",
+    "isakmp.exchange-type.cnt",
+    "isakmp.hash",
+    "isakmp.hash.cnt",
+    "isakmp.initiator-spi",
+    "isakmp.initiator-spi.cnt",
+    "isakmp.responder-spi",
+    "isakmp.responder-spi.cnt",
+    "isakmp.vendor-id",
+    "isakmp.vendor-id.cnt",
+    "isakmp.version",
+    "isakmp.version.cnt",
+    "isis.msgType",
+    "krb5.cname",
+    "krb5.cname.cnt",
+    "krb5.error",
+    "krb5.error.cnt",
+    "krb5.etype",
+    "krb5.etype.cnt",
+    "krb5.realm",
+    "krb5.realm.cnt",
+    "krb5.sname",
+    "krb5.sname.cnt",
+    "ldap.authtype",
+    "ldap.authtype.cnt",
+    "ldap.bindname",
+    "ldap.bindname.cnt",
+    "m3ua.si",
+    "m3ua.si.cnt",
+    "mac",
+    "mac.dst",
+    "mac.dst.cnt",
+    "mac.src",
+    "mac.src.cnt",
+    "modbus.exccode",
+    "modbus.exccode.cnt",
+    "modbus.funccode",
+    "modbus.funccode.cnt",
+    "modbus.protocolid",
+    "modbus.transactionid",
+    "modbus.transactionid.cnt",
+    "modbus.unitid",
+    "mqtt.clientId",
+    "mqtt.clientId.cnt",
+    "mqtt.connackCode",
+    "mqtt.connackCode.cnt",
+    "mqtt.flags",
+    "mqtt.flags.cnt",
+    "mqtt.qos",
+    "mqtt.qos.cnt",
+    "mqtt.topic",
+    "mqtt.topic.cnt",
+    "mqtt.type",
+    "mqtt.type.cnt",
+    "mqtt.version",
+    "mqtt.version.cnt",
+    "mqtt.willTopic",
+    "mqtt.willTopic.cnt",
+    "mysql.user",
+    "mysql.ver",
+    "nbns.host",
+    "nbns.host.cnt",
+    "nbns.ip",
+    "nbns.ip.asn",
+    "nbns.ip.cnt",
+    "nbns.ip.country",
+    "nbns.ip.rir",
+    "nbns.name",
+    "nbns.name.cnt",
+    "nbns.queryHost",
+    "nbns.queryHost.cnt",
+    "nbns.queryType",
+    "nbns.queryType.cnt",
+    "node",
+    "ntlm.domain",
+    "ntlm.domain.cnt",
+    "ntlm.host",
+    "ntlm.host.cnt",
+    "ntlm.targetName",
+    "ntlm.targetName.cnt",
+    "ntlm.type",
+    "ntlm.type.cnt",
+    "ntlm.version",
+    "ntlm.version.cnt",
+    "ntp.mode",
+    "ntp.mode.cnt",
+    "ntp.ref-id",
+    "ntp.ref-id.cnt",
+    "ntp.stratum",
+    "ntp.stratum.cnt",
+    "ntp.version",
+    "ntp.version.cnt",
+    "opcua.endpointUrl",
+    "opcua.endpointUrl.cnt",
+    "opcua.securityPolicyUri",
+    "opcua.securityPolicyUri.cnt",
+    "oracle.host",
+    "oracle.host.tokens",
+    "oracle.service",
+    "oracle.user",
+    "ospf.areaId",
+    "ospf.msgType",
+    "ospf.routerId",
+    "oui.dst",
+    "oui.dst.cnt",
+    "oui.src",
+    "oui.src.cnt",
+    "outerip",
+    "outerip.dst",
+    "outerip.dst.asn",
+    "outerip.dst.cnt",
+    "outerip.dst.country",
+    "outerip.dst.rir",
+    "outerip.src",
+    "outerip.src.asn",
+    "outerip.src.cnt",
+    "outerip.src.country",
+    "outerip.src.rir",
+    "outermac",
+    "outermac.dst",
+    "outermac.dst.cnt",
+    "outermac.src",
+    "outermac.src.cnt",
+    "outeroui.dst",
+    "outeroui.dst.cnt",
+    "outeroui.src",
+    "outeroui.src.cnt",
+    "packets",
+    "packets.dst",
+    "packets.src",
+    "pana.msg-type",
+    "pana.msg-type.cnt",
+    "pana.session-id",
+    "pana.session-id.cnt",
+    "pana.user",
+    "pana.user.cnt",
+    "payload8.dst.hex",
+    "payload8.dst.utf8",
+    "payload8.hex",
+    "payload8.src.hex",
+    "payload8.src.utf8",
+    "payload8.utf8",
+    "port",
+    "port.dst",
+    "port.socks",
+    "port.src",
+    "postgresql.app",
+    "postgresql.db",
+    "postgresql.user",
+    "protocols",
+    "protocols.cnt",
+    "ptp.clockId",
+    "ptp.clockId.cnt",
+    "ptp.msgType",
+    "ptp.msgType.cnt",
+    "quic.user-agent",
+    "quic.user-agent.cnt",
+    "quic.version",
+    "quic.version.cnt",
+    "radius.endpoint-ip",
+    "radius.endpoint-ip.asn",
+    "radius.endpoint-ip.cnt",
+    "radius.endpoint-ip.country",
+    "radius.endpoint-ip.rir",
+    "radius.framed-ip",
+    "radius.framed-ip.asn",
+    "radius.framed-ip.cnt",
+    "radius.framed-ip.country",
+    "radius.framed-ip.rir",
+    "radius.mac",
+    "radius.mac.cnt",
+    "radius.msgType",
+    "radius.msgType.cnt",
+    "radius.nasIp",
+    "radius.nasIp.asn",
+    "radius.nasIp.cnt",
+    "radius.nasIp.country",
+    "radius.nasIp.rir",
+    "radius.nasPort",
+    "radius.nasPort.cnt",
+    "radius.user",
+    "rdp.client-build",
+    "rdp.client-build.cnt",
+    "rdp.client-name",
+    "rdp.client-name.cnt",
+    "rdp.keyboard-layout",
+    "rdp.keyboard-layout.cnt",
+    "rdp.requested-protocols",
+    "rdp.requested-protocols.cnt",
+    "rdp.selected-protocol",
+    "rdp.selected-protocol.cnt",
+    "region.dst",
+    "region.src",
+    "rir",
+    "rir.dns",
+    "rir.dns.mailserver",
+    "rir.dns.nameserver",
+    "rir.dst",
+    "rir.email",
+    "rir.socks",
+    "rir.src",
+    "rir.xff",
+    "rootId",
+    "s7comm.errorClass",
+    "s7comm.errorClass.cnt",
+    "s7comm.errorCode",
+    "s7comm.errorCode.cnt",
+    "s7comm.func",
+    "s7comm.func.cnt",
+    "s7comm.funcName",
+    "s7comm.funcName.cnt",
+    "s7comm.opcode",
+    "s7comm.opcode.cnt",
+    "s7comm.pduref",
+    "s7comm.pduref.cnt",
+    "s7comm.rosctr",
+    "s7comm.rosctr.cnt",
+    "sccp.dst",
+    "sccp.dst.cnt",
+    "sccp.src",
+    "sccp.src.cnt",
+    "scrubbed.by",
+    "sctp.protoId",
+    "session.length",
+    "session.segments",
+    "sip.callid",
+    "sip.callid.cnt",
+    "sip.contact",
+    "sip.contact.cnt",
+    "sip.from",
+    "sip.from.cnt",
+    "sip.method",
+    "sip.method.cnt",
+    "sip.statuscode",
+    "sip.statuscode.cnt",
+    "sip.to",
+    "sip.to.cnt",
+    "sip.user",
+    "sip.user-agent",
+    "sip.user-agent.cnt",
+    "sip.user.cnt",
+    "sip.via",
+    "sip.via.cnt",
+    "smb.dialect",
+    "smb.domain",
+    "smb.domain.cnt",
+    "smb.fn",
+    "smb.fn.cnt",
+    "smb.os",
+    "smb.os.cnt",
+    "smb.share",
+    "smb.share.cnt",
+    "smb.user",
+    "smb.user.cnt",
+    "smb.ver",
+    "smb.ver.cnt",
+    "snmp.community",
+    "snmp.community.cnt",
+    "snmp.engineId",
+    "snmp.engineId.cnt",
+    "snmp.error",
+    "snmp.error.cnt",
+    "snmp.secLevel",
+    "snmp.secLevel.cnt",
+    "snmp.trap-oid",
+    "snmp.trap-oid.cnt",
+    "snmp.type",
+    "snmp.type.cnt",
+    "snmp.variable",
+    "snmp.variable.cnt",
+    "snmp.version",
+    "snmp.version.cnt",
+    "socks.user",
+    "source.as.number",
+    "source.as.organization.name",
+    "srcNode",
+    "ssdp.location",
+    "ssdp.location.cnt",
+    "ssdp.nt",
+    "ssdp.nt.cnt",
+    "ssdp.server",
+    "ssdp.server.cnt",
+    "ssdp.st",
+    "ssdp.st.cnt",
+    "ssdp.userAgent",
+    "ssdp.userAgent.cnt",
+    "ssdp.usn",
+    "ssdp.usn.cnt",
+    "ssh.hassh",
+    "ssh.hassh.cnt",
+    "ssh.hasshServer",
+    "ssh.hasshServer.cnt",
+    "ssh.key",
+    "ssh.key.cnt",
+    "ssh.ver",
+    "ssh.ver.cnt",
+    "starttime",
+    "stoptime",
+    "stun.attributes",
+    "stun.attributes.cnt",
+    "stun.error",
+    "stun.error.cnt",
+    "stun.mapped-ip",
+    "stun.mapped-ip.asn",
+    "stun.mapped-ip.cnt",
+    "stun.mapped-ip.country",
+    "stun.mapped-ip.rir",
+    "stun.mapped-port",
+    "stun.mapped-port.cnt",
+    "stun.realm",
+    "stun.realm.cnt",
+    "stun.software",
+    "stun.software.cnt",
+    "stun.type",
+    "stun.type.cnt",
+    "stun.username",
+    "stun.username.cnt",
+    "stun.xor-mapped-ip",
+    "stun.xor-mapped-ip.asn",
+    "stun.xor-mapped-ip.cnt",
+    "stun.xor-mapped-ip.country",
+    "stun.xor-mapped-ip.rir",
+    "stun.xor-mapped-port",
+    "stun.xor-mapped-port.cnt",
+    "stun.xor-peer-ip",
+    "stun.xor-peer-ip.asn",
+    "stun.xor-peer-ip.cnt",
+    "stun.xor-peer-ip.country",
+    "stun.xor-peer-ip.rir",
+    "stun.xor-relayed-ip",
+    "stun.xor-relayed-ip.asn",
+    "stun.xor-relayed-ip.cnt",
+    "stun.xor-relayed-ip.country",
+    "stun.xor-relayed-ip.rir",
+    "stun.xor-relayed-port",
+    "stun.xor-relayed-port.cnt",
+    "stun.xorPeerPort",
+    "stun.xorPeerPort.cnt",
+    "synchrophasor.cmd",
+    "synchrophasor.cmd.cnt",
+    "synchrophasor.dataRate",
+    "synchrophasor.dataRate.cnt",
+    "synchrophasor.frameType",
+    "synchrophasor.frameType.cnt",
+    "synchrophasor.idcode",
+    "synchrophasor.idcode.cnt",
+    "synchrophasor.numPMU",
+    "synchrophasor.numPMU.cnt",
+    "synchrophasor.station",
+    "synchrophasor.station.cnt",
+    "tags",
+    "tags.cnt",
+    "tcap.opcode",
+    "tcap.opcode.cnt",
+    "tcp.srcISNCnt",
+    "tcp.synAckValidated",
+    "tcp.synValidated",
+    "tcpflags.ack",
+    "tcpflags.ae",
+    "tcpflags.cwr",
+    "tcpflags.ece",
+    "tcpflags.fin",
+    "tcpflags.psh",
+    "tcpflags.rst",
+    "tcpflags.syn",
+    "tcpflags.syn-ack",
+    "tcpflags.urg",
+    "tcpseq.dst",
+    "tcpseq.src",
+    "tftp.filename",
+    "tftp.filename.cnt",
+    "tftp.opcode",
+    "tftp.opcode.cnt",
+    "tls.cipher",
+    "tls.cipher.cnt",
+    "tls.ja3",
+    "tls.ja3.cnt",
+    "tls.ja3s",
+    "tls.ja3s.cnt",
+    "tls.ja3sstring",
+    "tls.ja3sstring.cnt",
+    "tls.ja3string",
+    "tls.ja3string.cnt",
+    "tls.ja4",
+    "tls.ja4.cnt",
+    "tls.ja4_r",
+    "tls.ja4_r.cnt",
+    "tls.sessionid",
+    "tls.sessionid.dst",
+    "tls.sessionid.src",
+    "tls.version",
+    "tls.version.cnt",
+    "ttl.dst",
+    "ttl.dst.cnt",
+    "ttl.src",
+    "ttl.src.cnt",
+    "user",
+    "user.cnt",
+    "view",
+    "vlan",
+    "vlan.cnt",
+    "vlan.dot1ad",
+    "vlan.dot1ad.cnt",
+    "vlan.dot1q",
+    "vlan.dot1q.cnt",
+    "vni",
+    "vni.cnt",
+    "websocket.closeCode",
+    "websocket.closeCode.cnt",
+    "websocket.closeReason",
+    "websocket.closeReason.cnt",
+    "websocket.frameCnt",
+    "websocket.maskedFromClient",
+    "websocket.opcode",
+    "websocket.opcode.cnt",
+    "websocket.payloadBytes",
+    "websocket.textSample",
+    "websocket.textSample.cnt"
+   ],
+   "ms": 27,
+   "ok": true
+  },
+  "files": {
+   "count": 13,
+   "files": [
+    {
+     "filesize": 1639,
+     "locked": 1,
+     "name": "adb.pcap",
+     "packets": 13,
+     "sessionsPresent": 1,
+     "sessionsStarted": 1
+    },
+    {
+     "filesize": 338,
+     "locked": 1,
+     "name": "dns-mx.pcap",
+     "packets": 2,
+     "sessionsPresent": 1,
+     "sessionsStarted": 1
+    },
+    {
+     "filesize": 856,
+     "locked": 1,
+     "name": "dns-udp.pcap",
+     "packets": 5,
+     "sessionsPresent": 3,
+     "sessionsStarted": 3
+    },
+    {
+     "filesize": 1271,
+     "locked": 1,
+     "name": "gre-erspan-vxlan.pcap",
+     "packets": 7,
+     "sessionsPresent": 1,
+     "sessionsStarted": 1
+    },
+    {
+     "filesize": 952,
+     "locked": 1,
+     "name": "http-301-get.pcap",
+     "packets": 8,
+     "sessionsPresent": 1,
+     "sessionsStarted": 1
+    },
+    {
+     "filesize": 1944,
+     "locked": 1,
+     "name": "http-no-length.pcap",
+     "packets": 10,
+     "sessionsPresent": 1,
+     "sessionsStarted": 1
+    },
+    {
+     "filesize": 6711,
+     "locked": 1,
+     "name": "https2-301-get.pcap",
+     "packets": 23,
+     "sessionsPresent": 1,
+     "sessionsStarted": 1
+    },
+    {
+     "filesize": 1224,
+     "locked": 1,
+     "name": "icmp-frame-relay.pcap",
+     "packets": 10,
+     "sessionsPresent": 1,
+     "sessionsStarted": 1
+    },
+    {
+     "filesize": 2748,
+     "locked": 1,
+     "name": "nflog.pcap",
+     "packets": 10,
+     "sessionsPresent": 1,
+     "sessionsStarted": 1
+    },
+    {
+     "filesize": 6552,
+     "locked": 1,
+     "name": "openssl-tls1_1.pcap",
+     "packets": 20,
+     "sessionsPresent": 1,
+     "sessionsStarted": 1
+    },
+    {
+     "filesize": 48992,
+     "locked": 1,
+     "name": "sctp-www.pcap",
+     "packets": 84,
+     "sessionsPresent": 3,
+     "sessionsStarted": 3
+    },
+    {
+     "filesize": 4305,
+     "locked": 1,
+     "name": "smtp-zip.pcap",
+     "packets": 28,
+     "sessionsPresent": 1,
+     "sessionsStarted": 1
+    },
+    {
+     "filesize": 9159,
+     "locked": 1,
+     "name": "v6-http.pcap",
+     "packets": 55,
+     "sessionsPresent": 6,
+     "sessionsStarted": 6
+    }
+   ],
+   "ms": 29,
+   "ok": true
+  },
+  "sessions_list": {
+   "date_all": {
+    "recordsFiltered": 22,
+    "recordsTotal": 22,
+    "returned": 22
+   },
+   "ms": 253,
+   "ok": true,
+   "startTime": 1137034844,
+   "stopTime": 1763505644,
+   "time_range": {
+    "recordsFiltered": 22,
+    "recordsTotal": 22,
+    "returned": 22
+   }
+  },
+  "sessions_pcap": {
+   "chunks": 1,
+   "expected": 275,
+   "ms": 173,
+   "ok": true,
+   "packets": 275
+  },
+  "spiview": {
+   "ms": 176,
+   "ok": true,
+   "recordsFiltered": 22,
+   "spi": {
+    "destination.ip": [
+     [
+      "10.0.0.2",
+      2
+     ],
+     [
+      "10.10.10.11",
+      1
+     ],
+     [
+      "10.16.27.131",
+      1
+     ],
+     [
+      "10.178.8.71",
+      1
+     ],
+     [
+      "10.2.95.39",
+      2
+     ],
+     [
+      "192.0.2.2",
+      1
+     ],
+     [
+      "203.255.252.194",
+      2
+     ],
+     [
+      "52.43.228.156",
+      1
+     ],
+     [
+      "64.236.64.225",
+      1
+     ],
+     [
+      "74.125.228.226",
+      1
+     ]
+    ],
+    "destination.port": [
+     [
+      "0",
+      5
+     ],
+     [
+      "25",
+      1
+     ],
+     [
+      "443",
+      2
+     ],
+     [
+      "53",
+      4
+     ],
+     [
+      "5353",
+      1
+     ],
+     [
+      "5555",
+      1
+     ],
+     [
+      "80",
+      8
+     ]
+    ],
+    "fileand": [
+     [
+      "/home/ubuntu/arkime/tests/pcap/dns-mx.pcap",
+      1
+     ],
+     [
+      "/home/ubuntu/arkime/tests/pcap/dns-udp.pcap",
+      3
+     ],
+     [
+      "/home/ubuntu/arkime/tests/pcap/gre-erspan-vxlan.pcap",
+      1
+     ],
+     [
+      "/home/ubuntu/arkime/tests/pcap/http-301-get.pcap",
+      1
+     ],
+     [
+      "/home/ubuntu/arkime/tests/pcap/https2-301-get.pcap",
+      1
+     ],
+     [
+      "/home/ubuntu/arkime/tests/pcap/icmp-frame-relay.pcap",
+      1
+     ],
+     [
+      "/home/ubuntu/arkime/tests/pcap/openssl-tls1_1.pcap",
+      1
+     ],
+     [
+      "/home/ubuntu/arkime/tests/pcap/sctp-www.pcap",
+      3
+     ],
+     [
+      "/home/ubuntu/arkime/tests/pcap/smtp-zip.pcap",
+      1
+     ],
+     [
+      "/home/ubuntu/arkime/tests/pcap/v6-http.pcap",
+      6
+     ]
+    ],
+    "ipProtocol": [
+     [
+      "icmp",
+      1
+     ],
+     [
+      "icmpv6",
+      4
+     ],
+     [
+      "sctp",
+      3
+     ],
+     [
+      "tcp",
+      9
+     ],
+     [
+      "udp",
+      5
+     ]
+    ],
+    "node": [
+     [
+      "e2e",
+      22
+     ]
+    ],
+    "protocol": [
+     [
+      "adb",
+      1
+     ],
+     [
+      "dns",
+      4
+     ],
+     [
+      "gre",
+      1
+     ],
+     [
+      "http",
+      7
+     ],
+     [
+      "icmp",
+      5
+     ],
+     [
+      "mdns",
+      1
+     ],
+     [
+      "sctp",
+      3
+     ],
+     [
+      "tcp",
+      9
+     ],
+     [
+      "tls",
+      2
+     ],
+     [
+      "udp",
+      5
+     ]
+    ],
+    "source.ip": [
+     [
+      "10.0.0.1",
+      3
+     ],
+     [
+      "10.10.10.10",
+      2
+     ],
+     [
+      "10.16.27.12",
+      1
+     ],
+     [
+      "10.180.156.141",
+      4
+     ],
+     [
+      "10.180.156.185",
+      1
+     ],
+     [
+      "10.180.156.249",
+      1
+     ],
+     [
+      "155.230.24.155",
+      3
+     ],
+     [
+      "192.0.2.1",
+      1
+     ],
+     [
+      "::",
+      1
+     ],
+     [
+      "fe80::211:25ff:fe82:95b5",
+      2
+     ]
+    ]
+   }
+  },
+  "stats": {
+   "dstats_http": 200,
+   "ms": 75,
+   "ok": true,
+   "totalPackets": 275,
+   "totalSessions": 22
+  },
+  "tags": {
+   "by_id": 1,
+   "by_query": 5,
+   "ms": 2518,
+   "ok": true,
+   "removetags_http": 200
+  },
+  "unique": {
+   "ms": 175,
+   "ok": true,
+   "values": {
+    "destination.port": [
+     [
+      "0",
+      "5"
+     ],
+     [
+      "25",
+      "1"
+     ],
+     [
+      "443",
+      "2"
+     ],
+     [
+      "53",
+      "4"
+     ],
+     [
+      "5353",
+      "1"
+     ],
+     [
+      "5555",
+      "1"
+     ],
+     [
+      "80",
+      "8"
+     ]
+    ],
+    "ipProtocol": [
+     [
+      "1",
+      "1"
+     ],
+     [
+      "132",
+      "3"
+     ],
+     [
+      "17",
+      "5"
+     ],
+     [
+      "58",
+      "4"
+     ],
+     [
+      "6",
+      "9"
+     ]
+    ],
+    "protocols": [
+     [
+      "adb",
+      "1"
+     ],
+     [
+      "dns",
+      "4"
+     ],
+     [
+      "gre",
+      "1"
+     ],
+     [
+      "http",
+      "7"
+     ],
+     [
+      "icmp",
+      "5"
+     ],
+     [
+      "mdns",
+      "1"
+     ],
+     [
+      "sctp",
+      "3"
+     ],
+     [
+      "smtp",
+      "1"
+     ],
+     [
+      "tcp",
+      "9"
+     ],
+     [
+      "tls",
+      "2"
+     ],
+     [
+      "udp",
+      "5"
+     ],
+     [
+      "vxlan-gpe",
+      "1"
+     ]
+    ]
+   }
+  }
+ },
+ "meta": {
+  "es": "http://localhost:9200",
+  "es_files": 13,
+  "es_sessions": 22,
+  "generated": "2026-11-21T07:28:00Z",
+  "node": "e2e",
+  "prefix": "rwup_",
+  "sampled": 22,
+  "time_range": [
+   1137034844,
+   1763505644
+  ],
+  "viewer": "http://127.0.0.1:8941"
+ },
+ "ok": true,
+ "sessions": [
+  {
+   "dst": "203.255.252.194:80",
+   "endpoints": {
+    "detail": {
+     "bytes": 42163,
+     "ok": true
+    },
+    "packets": {
+     "frames": 27,
+     "ok": true,
+     "sha256": "bca35f3bbc39d514d40c9fcc6a1d3e6f76174e9b3e480569c752b41a96dc06f0"
+    },
+    "packets_frames": {
+     "frames": 43,
+     "ok": true,
+     "sha256": "e88432d73b65fb7deeb9b4f851b0426879b99941c256734b2872d48338936dfe"
+    },
+    "packets_hex": {
+     "frames": 27,
+     "ok": true,
+     "sha256": "db4174cb149a294fd8edb1331830a5329ea76589d25b0d5b466be1cc7cb10c63"
+    },
+    "pcap": {
+     "linktype": 1,
+     "ok": true,
+     "packets": 43,
+     "payload_sha256": "e6b83bf70d711da05f4d7188d092c16a85cfa0a93b501cd265daa56c6bc64cd1",
+     "snaplen": 65535,
+     "ts_sha256": "d96f033fff4a4ba793b8f859a4bb59b2cbbefccc75f911ce7c7fe03370ad414b"
+    },
+    "raw_src": {
+     "bytes": 1332,
+     "ok": true,
+     "sha256": "b8b1b013e555a4753617639ad033d52804d0466482ea6945256650c4e9b3a347"
+    },
+    "session_json": {
+     "ok": true
+    }
+   },
+   "firstPacket": 1137034844756,
+   "id": "06m01-PXdi4CFQK6dGf7XajWRK3eer",
+   "ipProtocol": 132,
+   "lastPacket": 1137034859213,
+   "network_packets": 43,
+   "node": "e2e",
+   "ok": true,
+   "packetPos_len": 44,
+   "src": "155.230.24.155:32836"
+  },
+  {
+   "dst": "203.255.252.194:80",
+   "endpoints": {
+    "detail": {
+     "bytes": 42162,
+     "ok": true
+    },
+    "packets": {
+     "frames": 23,
+     "ok": true,
+     "sha256": "26797c529d4ea35095a16473378dd989696e3a25659ebe8eb4664165249ed70b"
+    },
+    "packets_frames": {
+     "frames": 38,
+     "ok": true,
+     "sha256": "e4c6b0310f1b3a2ca01090673277b3c91dc6a6d547d99c6a1167a77247deb71c"
+    },
+    "packets_hex": {
+     "frames": 23,
+     "ok": true,
+     "sha256": "00495d113df71e5c63cd308b99a5920946ab9a3feadb13e5d376638366fd0234"
+    },
+    "pcap": {
+     "linktype": 1,
+     "ok": true,
+     "packets": 38,
+     "payload_sha256": "ccbba5ce385475890aa47e6592caf922db1dce5491b6043e0bbf13053703e31a",
+     "snaplen": 65535,
+     "ts_sha256": "83973b5b869a91551b66905853b96a2c55fae6aa658cad748f27d48e805b8e07"
+    },
+    "raw_src": {
+     "bytes": 892,
+     "ok": true,
+     "sha256": "dd6465245b5d2859e5830c8853a0c78698a55aa6faef2861446893696c8f492c"
+    },
+    "session_json": {
+     "ok": true
+    }
+   },
+   "firstPacket": 1137034844891,
+   "id": "06m01-PXdGkq9tIsBPl4mlNG-ys16d",
+   "ipProtocol": 132,
+   "lastPacket": 1137034859213,
+   "network_packets": 38,
+   "node": "e2e",
+   "ok": true,
+   "packetPos_len": 39,
+   "src": "155.230.24.155:32837"
+  },
+  {
+   "dst": "222.96.156.151:80",
+   "endpoints": {
+    "detail": {
+     "bytes": 38650,
+     "ok": true
+    },
+    "packets": {
+     "frames": 1,
+     "ok": true,
+     "sha256": "4b4148114b8341d997a9c0da6abfce316ea2b5f75ea593c1b093a3d0d4ba44f5"
+    },
+    "packets_frames": {
+     "frames": 3,
+     "ok": true,
+     "sha256": "3b97dc056bea4bad54ad29653ea919c3c835fa828d215e1b7a8bcef525e93126"
+    },
+    "packets_hex": {
+     "frames": 1,
+     "ok": true,
+     "sha256": "0b0ac7c2e3575c8e73116eac8bee471e6489ecf5420f6bb22981ddbc7a55c245"
+    },
+    "pcap": {
+     "linktype": 1,
+     "ok": true,
+     "packets": 3,
+     "payload_sha256": "783fc0bda48c0a3bf104d0ee4308c002d1cf4a4a53d3352ecca5f94c81219265",
+     "snaplen": 65535,
+     "ts_sha256": "d51ac5ed27c9c40b0fb9f3bfcb9c0a19fced0cc7c0b7498d8d912f53798db70d"
+    },
+    "raw_src": {
+     "bytes": 180,
+     "ok": true,
+     "sha256": "ab2300fa556ac103477cab46dab8ecff29bda4d5acd2004c1bca9e21e711c1b0"
+    },
+    "session_json": {
+     "ok": true
+    }
+   },
+   "firstPacket": 1137034844900,
+   "id": "06m01-PXekx14YgLRMA67UIg1yNRYJ",
+   "ipProtocol": 132,
+   "lastPacket": 1137034853900,
+   "network_packets": 3,
+   "node": "e2e",
+   "ok": true,
+   "packetPos_len": 4,
+   "src": "155.230.24.155:32838"
+  },
+  {
+   "dst": "ff02::1:ff82:95b5:0",
+   "endpoints": {
+    "detail": {
+     "bytes": 38948,
+     "ok": true
+    },
+    "packets": {
+     "frames": 1,
+     "ok": true,
+     "sha256": "90a4942c1eccc4429f61c9dfb638ab733c13407752840d72d8ef31479260fa38"
+    },
+    "packets_frames": {
+     "frames": 33,
+     "ok": true,
+     "sha256": "a7fbcf11e34a31a1b019bc33fce3077c00fa9e5fe1b3b9bae7d0de30ae83cd67"
+    },
+    "packets_hex": {
+     "frames": 1,
+     "ok": true,
+     "sha256": "43d5d692f2e027522f584cc067ed41b8aa24b1c5e1827961eea6a7936e7904a5"
+    },
+    "pcap": {
+     "linktype": 1,
+     "ok": true,
+     "packets": 33,
+     "payload_sha256": "4091c49475c01a67d3a6f1347e4444a9e1aab7bc648b779ef879694c69ffe5d5",
+     "snaplen": 65535,
+     "ts_sha256": "a7acff3db37c7aa9266ee380d48119e6b8f32312e21a5ffca64e20c55ee5aa7f"
+    },
+    "raw_src": {
+     "bytes": 0,
+     "ok": true,
+     "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "session_json": {
+     "ok": true
+    }
+   },
+   "firstPacket": 1186341079159,
+   "id": "07m08-PXcEgwbUGKFEvrgmMxRdkSuw",
+   "ipProtocol": 58,
+   "lastPacket": 1186341381164,
+   "network_packets": 33,
+   "node": "e2e",
+   "ok": true,
+   "packetPos_len": 34,
+   "src": "fe80::211:25ff:fe82:95b5:0"
+  },
+  {
+   "dst": "ff02::16:0",
+   "endpoints": {
+    "detail": {
+     "bytes": 38954,
+     "ok": true
+    },
+    "packets": {
+     "frames": 1,
+     "ok": true,
+     "sha256": "90aa2f32da50e94a643dbbb5c2f9eedac3d326c79fa04cb9b62a9bc051bbb236"
+    },
+    "packets_frames": {
+     "frames": 2,
+     "ok": true,
+     "sha256": "d7c7c3e2bcb2c7ed73d900d5a081e2ac7997aaa23ebc254d8086a41d77276811"
+    },
+    "packets_hex": {
+     "frames": 1,
+     "ok": true,
+     "sha256": "10d2f369c82fc962d5474fcb3b6d13264320551523f0e55acaa51d3ad77c7ba2"
+    },
+    "pcap": {
+     "linktype": 1,
+     "ok": true,
+     "packets": 2,
+     "payload_sha256": "217e04e4adb60a74b3e0edf909d8d775d8b69f3bca2ae25e41549645062de494",
+     "snaplen": 65535,
+     "ts_sha256": "3bf6102c4c55ad6ceb43f55f9226476ae06063d5164db0d1eb7d71b5e9fd26d5"
+    },
+    "raw_src": {
+     "bytes": 0,
+     "ok": true,
+     "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "session_json": {
+     "ok": true
+    }
+   },
+   "firstPacket": 1186341098054,
+   "id": "07m08-PXfWyqjXfipHU4riLif9UWEx",
+   "ipProtocol": 58,
+   "lastPacket": 1186341103914,
+   "network_packets": 2,
+   "node": "e2e",
+   "ok": true,
+   "packetPos_len": 3,
+   "src": "fe80::2d0:9ff:fee3:e8de:0"
+  },
+  {
+   "dst": "ff02::1:ff98:6e1:0",
+   "endpoints": {
+    "detail": {
+     "bytes": 38942,
+     "ok": true
+    },
+    "packets": {
+     "frames": 1,
+     "ok": true,
+     "sha256": "d4454752afd3bf0579138b55a0e739bf941ad8af72eb5f88f8ed4dd907ad2449"
+    },
+    "packets_frames": {
+     "frames": 1,
+     "ok": true,
+     "sha256": "2b4d83d33cc616fe9d3e9abe5e91f3201c0522a80125a635c59b9db94b336152"
+    },
+    "packets_hex": {
+     "frames": 1,
+     "ok": true,
+     "sha256": "da0f3a674ab4a6f4005cfac85523a9b56448ecb377a6e739e244b57def226ac2"
+    },
+    "pcap": {
+     "linktype": 1,
+     "ok": true,
+     "packets": 1,
+     "payload_sha256": "5b0de1e2c133dd62c9f1b6ab4237c4063aef96e7033c2679d9692ded1d629f7a",
+     "snaplen": 65535,
+     "ts_sha256": "269b5aa27e5675a982ad5c9787b5b1ea1d499d89d5be69a62ff6033a0862795e"
+    },
+    "raw_src": {
+     "bytes": 0,
+     "ok": true,
+     "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "session_json": {
+     "ok": true
+    }
+   },
+   "firstPacket": 1186341098474,
+   "id": "07m08-PXcgZcbSx-BOnpnme2km5U2l",
+   "ipProtocol": 58,
+   "lastPacket": 1186341098474,
+   "network_packets": 1,
+   "node": "e2e",
+   "ok": true,
+   "packetPos_len": 2,
+   "src": ":::0"
+  },
+  {
+   "dst": "ff02::fb:5353",
+   "endpoints": {
+    "detail": {
+     "bytes": 39525,
+     "ok": true
+    },
+    "packets": {
+     "frames": 1,
+     "ok": true,
+     "sha256": "fa3ff4f3ea28b2a46b1212ae8fc25c71e44696bf3b4d29095a027a84f514d322"
+    },
+    "packets_frames": {
+     "frames": 8,
+     "ok": true,
+     "sha256": "84153f5d7a9cef06001c8899243489d263fc5e9f92ff30f6273f406b735e4172"
+    },
+    "packets_hex": {
+     "frames": 1,
+     "ok": true,
+     "sha256": "5bc5cb3c361370b79be0e3720a4de93338c523dc44cd0516a0e0484207e94625"
+    },
+    "pcap": {
+     "linktype": 1,
+     "ok": true,
+     "packets": 8,
+     "payload_sha256": "8dd2f00f4935ab3c04555a704dc7e94669f843844e81009f1dc763b555dc240c",
+     "snaplen": 65535,
+     "ts_sha256": "07eb3278d3299884bd5a75818c9d95d1b8d505d7cea692db675cf0d2dbcb7db1"
+    },
+    "raw_src": {
+     "bytes": 1286,
+     "ok": true,
+     "sha256": "d32ddc377f4812e90adcb2428c1ec60d543bcb44c16d77e141b689d8543cd92c"
+    },
+    "session_json": {
+     "ok": true
+    }
+   },
+   "firstPacket": 1186341099605,
+   "id": "07m08-PXdKbkOCGDNIRoBkiwVwteTa",
+   "ipProtocol": 17,
+   "lastPacket": 1186341103455,
+   "network_packets": 8,
+   "node": "e2e",
+   "ok": true,
+   "packetPos_len": 9,
+   "src": "2001:6f8:102d:0:1033:c4c:7e57:b19e:5353"
+  },
+  {
+   "dst": "ff02::1:0",
+   "endpoints": {
+    "detail": {
+     "bytes": 38934,
+     "ok": true
+    },
+    "packets": {
+     "frames": 1,
+     "ok": true,
+     "sha256": "05fac0c4d19aaa526c6ec08e095fb2e2503c855da3034bc1d0dc78289796b60d"
+    },
+    "packets_frames": {
+     "frames": 1,
+     "ok": true,
+     "sha256": "29ef13e6453c4e96e1efe6f6e063db2054cbd449b152b6082c79fa898fa8bfc5"
+    },
+    "packets_hex": {
+     "frames": 1,
+     "ok": true,
+     "sha256": "55f5988cb6b7de53e812f0f43eef7b6f27bd3db5f0bb6fe71a0fc0999fa9d55b"
+    },
+    "pcap": {
+     "linktype": 1,
+     "ok": true,
+     "packets": 1,
+     "payload_sha256": "ab666d4914130a8ed4f7905b19ac78c243fde8aab4b0f44111e3897138c4d441",
+     "snaplen": 65535,
+     "ts_sha256": "ae2d8f29a9573d2a242f9e877bd46c4e4a43e85e67fb9c7b0dac732aba5ca455"
+    },
+    "raw_src": {
+     "bytes": 0,
+     "ok": true,
+     "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "session_json": {
+     "ok": true
+    }
+   },
+   "firstPacket": 1186341269082,
+   "id": "07m08-PXdS6GMZeWZIxKxxTs7RP3Za",
+   "ipProtocol": 58,
+   "lastPacket": 1186341269082,
+   "network_packets": 1,
+   "node": "e2e",
+   "ok": true,
+   "packetPos_len": 2,
+   "src": "fe80::211:25ff:fe82:95b5:0"
+  },
+  {
+   "dst": "2001:6f8:900:7c0::2:80",
+   "endpoints": {
+    "detail": {
+     "bytes": 59500,
+     "ok": true
+    },
+    "packets": {
+     "frames": 3,
+     "ok": true,
+     "sha256": "2e5bc3b1eda3460cd2574168092f9756bd5b67f89720f0cc32dd295ea1e88267"
+    },
+    "packets_frames": {
+     "frames": 10,
+     "ok": true,
+     "sha256": "aa8b85883d166fa017fdfdd9ed0b75963cb7a67fc561c118acfc251848158867"
+    },
+    "packets_hex": {
+     "frames": 3,
+     "ok": true,
+     "sha256": "f9a1140a8a9f220a36bd73fa9d601c57654dac29f4588fef783a05e80a6ff5c8"
+    },
+    "pcap": {
+     "linktype": 1,
+     "ok": true,
+     "packets": 10,
+     "payload_sha256": "a67fcd70de69863a9368afbd4b25f2b020087b5e5a5f45ec47c2287318ab47c3",
+     "snaplen": 65535,
+     "ts_sha256": "28ed690b1fea85c1cdf9bd136d85e879f8f51c0232a022a4300b734f50d862ee"
+    },
+    "raw_src": {
+     "bytes": 240,
+     "ok": true,
+     "sha256": "da72bde6e4ff12d4033dec304b6db7e75df53c757e8edf4607a0d4f4f376ce3b"
+    },
+    "session_json": {
+     "ok": true
+    }
+   },
+   "firstPacket": 1186341404189,
+   "id": "07m08-PXcocJFmwnNHBJG9D3JstV8u",
+   "ipProtocol": 6,
+   "lastPacket": 1186341404219,
+   "network_packets": 10,
+   "node": "e2e",
+   "ok": true,
+   "packetPos_len": 11,
+   "src": "2001:6f8:102d:0:2d0:9ff:fee3:e8de:59201"
+  },
+  {
+   "dst": "10.0.0.2:0",
+   "endpoints": {
+    "detail": {
+     "bytes": 34578,
+     "ok": true
+    },
+    "packets": {
+     "frames": 10,
+     "ok": true,
+     "sha256": "268eb9db8035c90ed8be2dc74cd03057d54f45b996f94c88e71f65404619f27c"
+    },
+    "packets_frames": {
+     "frames": 10,
+     "ok": true,
+     "sha256": "bd3fdc9fef52164332cca1ab62c68a831a786bac244b8e1cc50666017c8e4150"
+    },
+    "packets_hex": {
+     "frames": 10,
+     "ok": true,
+     "sha256": "0ae6bf8b63b8b9d862965854fe5d04a6445f06140081d8b3d9d9d94dffd34beb"
+    },
+    "pcap": {
+     "linktype": 107,
+     "ok": true,
+     "packets": 10,
+     "payload_sha256": "bd884e72a4a07f8f673c08837cb21d888f4f6fa18787a406f8d2c546d0a6ef99",
+     "snaplen": 8192,
+     "ts_sha256": "3febaa35c275b492a2b1b9c70e1d3e33f65fc58e2eac6600ab3bd2371aebfeb3"
+    },
+    "raw_src": {
+     "bytes": 400,
+     "ok": true,
+     "sha256": "d7817a2e29131dc4783a175247923234ae351ec44c9c5355bc2c469c0c9bf21c"
+    },
+    "session_json": {
+     "ok": true
+    }
+   },
+   "firstPacket": 1213470754490,
+   "id": "08m06-PXengOfXZhBCnLNLayDm0Oqx",
+   "ipProtocol": 1,
+   "lastPacket": 1213470754604,
+   "network_packets": 10,
+   "node": "e2e",
+   "ok": true,
+   "packetPos_len": 11,
+   "src": "10.0.0.1:0"
+  },
+  {
+   "dst": "10.0.0.2:80",
+   "endpoints": {
+    "detail": {
+     "bytes": 58565,
+     "ok": true
+    },
+    "packets": {
+     "frames": 2,
+     "ok": true,
+     "sha256": "c06df80c81175f79c3d9a30ccb07e1d8f40db19d6ac9248d23eddf72a3d28f59"
+    },
+    "packets_frames": {
+     "frames": 10,
+     "ok": true,
+     "sha256": "7040520bb4145eea9c799c1b000e6bce5461e01386d2b583a706ed61f9d1b19a"
+    },
+    "packets_hex": {
+     "frames": 2,
+     "ok": true,
+     "sha256": "31a0c5a9939c12df3c6556e17135ed59179985768a4c149b3b422ad6fa00ae74"
+    },
+    "pcap": {
+     "linktype": 1,
+     "ok": true,
+     "packets": 10,
+     "payload_sha256": "6e00f408442e61507131c4365b30d27f0174441ee622fc28aba3ba1c092184dc",
+     "snaplen": 65535,
+     "ts_sha256": "2f21aa8fd79d51589f0483c8da5a3feefef1be2606948f5f065b402412aeb843"
+    },
+    "raw_src": {
+     "bytes": 452,
+     "ok": true,
+     "sha256": "aeb6a24705098d29fe83e62a56c9c99385c80628802f4b1a0ff2ea4f16689863"
+    },
+    "session_json": {
+     "ok": true
+    }
+   },
+   "firstPacket": 1273479692982,
+   "id": "10m05-PXd9brNY9MZNmopjM1tbGcPs",
+   "ipProtocol": 6,
+   "lastPacket": 1273479693105,
+   "network_packets": 10,
+   "node": "e2e",
+   "ok": true,
+   "packetPos_len": 11,
+   "src": "10.0.0.1:50384"
+  },
+  {
+   "dst": "192.30.252.130:80",
+   "endpoints": {
+    "detail": {
+     "bytes": 59490,
+     "ok": true
+    },
+    "packets": {
+     "frames": 2,
+     "ok": true,
+     "sha256": "059c5d2e3f42acbbf78b92df4aa38aeffcdcc9dc0c37c0bb3bd3da109a2ad8e3"
+    },
+    "packets_frames": {
+     "frames": 8,
+     "ok": true,
+     "sha256": "12e5c22a0de188fd93636b11ff1c0c7d921d380ac529d1882cc861862a81a966"
+    },
+    "packets_hex": {
+     "frames": 2,
+     "ok": true,
+     "sha256": "91091b44fccdd1035817442c6bd03b2f8ac3ac80a350a7c3d262bf14cfe05fa2"
+    },
+    "pcap": {
+     "linktype": 1,
+     "ok": true,
+     "packets": 8,
+     "payload_sha256": "976527054c72fc662e2ce364fe76bf98535fb6d346017295467c6bb32ae94d8e",
+     "snaplen": 65535,
+     "ts_sha256": "1fb1d814ef403e968e0ce8b26aa24abdfe5a69ca8ad5f04d708c8d3485e3e50d"
+    },
+    "raw_src": {
+     "bytes": 145,
+     "ok": true,
+     "sha256": "7c74f51d5bc862ef5e16a198582a964929b0695332efe5b9b6594c49a50d170b"
+    },
+    "session_json": {
+     "ok": true
+    }
+   },
+   "firstPacket": 1385394928482,
+   "id": "13m11-PXf5ouFCYsBNkJGTn9veIXjQ",
+   "ipProtocol": 6,
+   "lastPacket": 1385394928608,
+   "network_packets": 8,
+   "node": "e2e",
+   "ok": true,
+   "packetPos_len": 9,
+   "src": "10.180.156.141:62341"
+  },
+  {
+   "dst": "10.2.95.39:53",
+   "endpoints": {
+    "detail": {
+     "bytes": 40949,
+     "ok": true
+    },
+    "packets": {
+     "frames": 2,
+     "ok": true,
+     "sha256": "8b80b4fa10ec3f757b4645ebf5cf192d1c1e7ba2ded312c6b00937adf906a55a"
+    },
+    "packets_frames": {
+     "frames": 2,
+     "ok": true,
+     "sha256": "8b80b4fa10ec3f757b4645ebf5cf192d1c1e7ba2ded312c6b00937adf906a55a"
+    },
+    "packets_hex": {
+     "frames": 2,
+     "ok": true,
+     "sha256": "3c942dc9db425a208b019c65b7110311d682ff87da02643d350a90a167598ca2"
+    },
+    "pcap": {
+     "linktype": 1,
+     "ok": true,
+     "packets": 2,
+     "payload_sha256": "99f35d6e95dde6a82ed17fe88b7736b8249353926b41c788e71eef3e64ee64dc",
+     "snaplen": 262144,
+     "ts_sha256": "2d53a86da0cafe887a32c768a5f337f25a34852b1c682f8e93ece4a0e156af83"
+    },
+    "raw_src": {
+     "bytes": 32,
+     "ok": true,
+     "sha256": "dcbb14b7e79db7b5ce2af41a1215eb25b7f56de266c253ab57772c7416ce4bfb"
+    },
+    "session_json": {
+     "ok": true
+    }
+   },
+   "firstPacket": 1385400647217,
+   "id": "13m11-PXcPKP2nc81KlowHYu9j9_dn",
+   "ipProtocol": 17,
+   "lastPacket": 1385400647218,
+   "network_packets": 2,
+   "node": "e2e",
+   "ok": true,
+   "packetPos_len": 3,
+   "src": "10.180.156.141:62563"
+  },
+  {
+   "dst": "10.178.8.71:53",
+   "endpoints": {
+    "detail": {
+     "bytes": 40786,
+     "ok": true
+    },
+    "packets": {
+     "frames": 2,
+     "ok": true,
+     "sha256": "7ed4652d865162d9ef3d2ee1ca5f034436bdc724fe82124e30481494790f02bb"
+    },
+    "packets_frames": {
+     "frames": 2,
+     "ok": true,
+     "sha256": "7ed4652d865162d9ef3d2ee1ca5f034436bdc724fe82124e30481494790f02bb"
+    },
+    "packets_hex": {
+     "frames": 2,
+     "ok": true,
+     "sha256": "a9a331812cafa677c8ecaa6ba905172d2de9c14965366a1896c1eb69e65852b7"
+    },
+    "pcap": {
+     "linktype": 1,
+     "ok": true,
+     "packets": 2,
+     "payload_sha256": "a56904a2a037fd9a91bca704997493928e52eedab25fd9ad2fc10d40f28ee3e6",
+     "snaplen": 262144,
+     "ts_sha256": "9464bf1d29699a3d47ddd776c591d2d9f241a7197c735c4f66a37d28a5baadf0"
+    },
+    "raw_src": {
+     "bytes": 32,
+     "ok": true,
+     "sha256": "dcbb14b7e79db7b5ce2af41a1215eb25b7f56de266c253ab57772c7416ce4bfb"
+    },
+    "session_json": {
+     "ok": true
+    }
+   },
+   "firstPacket": 1385400648218,
+   "id": "13m11-PXcrpGHaIX5DXKH6eL_T1Qls",
+   "ipProtocol": 17,
+   "lastPacket": 1385400648228,
+   "network_packets": 2,
+   "node": "e2e",
+   "ok": true,
+   "packetPos_len": 3,
+   "src": "10.180.156.141:62416"
+  },
+  {
+   "dst": "192.30.252.131:443",
+   "endpoints": {
+    "detail": {
+     "bytes": 59695,
+     "ok": true
+    },
+    "packets": {
+     "frames": 8,
+     "ok": true,
+     "sha256": "a9d82c32bfdc43c85e543c97ba0123b96cd7de752c573ceada60e15736ebae5d"
+    },
+    "packets_frames": {
+     "frames": 23,
+     "ok": true,
+     "sha256": "e414461ca3847def50d7edbfa0939fbd396a6bbdc7e0cf52fdfff1b6f03998cd"
+    },
+    "packets_hex": {
+     "frames": 8,
+     "ok": true,
+     "sha256": "3d1d927709efab287848b2873af8368b92c716ccb1712b61c62c58d020607a71"
+    },
+    "pcap": {
+     "linktype": 1,
+     "ok": true,
+     "packets": 23,
+     "payload_sha256": "21901257f6e8dca4b7202a902b14f7072e946a0e0c0af2b05020c00660d4a535",
+     "snaplen": 65535,
+     "ts_sha256": "485529eb9af68f15d8e24f78520a699c4eb3b65e93c7844469fd76d345601325"
+    },
+    "raw_src": {
+     "bytes": 613,
+     "ok": true,
+     "sha256": "d316f03d498e925dc2ca55b0cac869fb3466eda72a122b3abc313658938c749d"
+    },
+    "session_json": {
+     "ok": true
+    }
+   },
+   "firstPacket": 1385410273592,
+   "id": "13m11-PXdydYFrbehO_KqRJzoFqM48",
+   "ipProtocol": 6,
+   "lastPacket": 1385410274128,
+   "network_packets": 23,
+   "node": "e2e",
+   "ok": true,
+   "packetPos_len": 24,
+   "src": "10.180.156.141:50754"
+  },
+  {
+   "dst": "10.2.95.39:53",
+   "endpoints": {
+    "detail": {
+     "bytes": 40948,
+     "ok": true
+    },
+    "packets": {
+     "frames": 2,
+     "ok": true,
+     "sha256": "ffc97f10f048a0a78137a269cbf8fc8383b759b6f6627efd1f0a46a8137b03cb"
+    },
+    "packets_frames": {
+     "frames": 2,
+     "ok": true,
+     "sha256": "ffc97f10f048a0a78137a269cbf8fc8383b759b6f6627efd1f0a46a8137b03cb"
+    },
+    "packets_hex": {
+     "frames": 2,
+     "ok": true,
+     "sha256": "74fd99421401f82370232bc42eda862b06292329f3456ff48337dedc851910e1"
+    },
+    "pcap": {
+     "linktype": 1,
+     "ok": true,
+     "packets": 2,
+     "payload_sha256": "9084da7a773f4fa25ecde93bc7ea9353788af2bdd0b17886e2357d6973f71922",
+     "snaplen": 65535,
+     "ts_sha256": "61a2096bc2d6432be1e2a8b4619c48ed4bd4ee940afbc0a17e50d94911b906cc"
+    },
+    "raw_src": {
+     "bytes": 24,
+     "ok": true,
+     "sha256": "6c7f92f6efa9ea3160b58b70aa509f80fc43764f8d4fd6e0cdf012f693d30f2b"
+    },
+    "session_json": {
+     "ok": true
+    }
+   },
+   "firstPacket": 1386104996973,
+   "id": "13m12-PXeuwU3E4whJ4LCde7WGdf-n",
+   "ipProtocol": 17,
+   "lastPacket": 1386104997055,
+   "network_packets": 2,
+   "node": "e2e",
+   "ok": true,
+   "packetPos_len": 3,
+   "src": "10.180.156.185:51427"
+  },
+  {
+   "dst": "64.236.64.225:25",
+   "endpoints": {
+    "detail": {
+     "bytes": 59228,
+     "ok": true
+    },
+    "packets": {
+     "frames": 16,
+     "ok": true,
+     "sha256": "ba937ff60c363d359adb9d477504c99438bef379b05178cee3c11abaea207163"
+    },
+    "packets_frames": {
+     "frames": 28,
+     "ok": true,
+     "sha256": "7390e79b0771ebf878d9467623ed8f01a354d0a3b92cc7ff02b65167cc722be7"
+    },
+    "packets_hex": {
+     "frames": 16,
+     "ok": true,
+     "sha256": "62a8f8773ae21b7de0d8f5f79923759f64bee1a1742e839ddc4466b0eebdba08"
+    },
+    "pcap": {
+     "linktype": 1,
+     "ok": true,
+     "packets": 28,
+     "payload_sha256": "7f6a1764b6766362be589069c9be2d825780f401062be4e9467f4804928c4710",
+     "snaplen": 65535,
+     "ts_sha256": "1339a167a3853d7e8a4c026401ac8ca81799e93a262af5f06d87f0b60abcd5c8"
+    },
+    "raw_src": {
+     "bytes": 1499,
+     "ok": true,
+     "sha256": "1cb36afb74a25b59d6df6acccfb6fb0e2d39475d06290b57c8bc1655cbde5f28"
+    },
+    "session_json": {
+     "ok": true
+    }
+   },
+   "firstPacket": 1387291817187,
+   "id": "13m12-PXehgv3RdiBKu45bqbFGW5Cs",
+   "ipProtocol": 6,
+   "lastPacket": 1387291817565,
+   "network_packets": 28,
+   "node": "e2e",
+   "ok": true,
+   "packetPos_len": 29,
+   "src": "10.180.156.249:46671"
+  },
+  {
+   "dst": "74.125.228.226:443",
+   "endpoints": {
+    "detail": {
+     "bytes": 59688,
+     "ok": true
+    },
+    "packets": {
+     "frames": 5,
+     "ok": true,
+     "sha256": "9ffa298fd7f852e192482c13e311602ac5085bd05f346fbf5ae0264b91a4b38c"
+    },
+    "packets_frames": {
+     "frames": 20,
+     "ok": true,
+     "sha256": "c07efc5eabb5f115ef68aaef3a30be6aa3e7b208fac0cbe9d324b288c22f38aa"
+    },
+    "packets_hex": {
+     "frames": 5,
+     "ok": true,
+     "sha256": "dd7c6205868e0c39360b6e4a8e08ce388aa59b0b9ae2b8068da549438bebb77a"
+    },
+    "pcap": {
+     "linktype": 1,
+     "ok": true,
+     "packets": 20,
+     "payload_sha256": "ab08d8b99031a15751d1b719f1df216d28d2ad54474379dcff38e6d02f78e2bb",
+     "snaplen": 65535,
+     "ts_sha256": "280d330fff02934123eee422584e400477262058267b673b49ebb680f347d97a"
+    },
+    "raw_src": {
+     "bytes": 372,
+     "ok": true,
+     "sha256": "e769e7e4cdcf85e402cef3ce669b7151e268e96a91119f5038454a470bbbef8c"
+    },
+    "session_json": {
+     "ok": true
+    }
+   },
+   "firstPacket": 1413337837095,
+   "id": "14m10-PXdCM32J1zBNnriEZaUwLVZz",
+   "ipProtocol": 6,
+   "lastPacket": 1413337838083,
+   "network_packets": 20,
+   "node": "e2e",
+   "ok": true,
+   "packetPos_len": 21,
+   "src": "10.0.0.1:43868"
+  },
+  {
+   "dst": "10.10.10.11:53",
+   "endpoints": {
+    "detail": {
+     "bytes": 39228,
+     "ok": true
+    },
+    "packets": {
+     "frames": 1,
+     "ok": true,
+     "sha256": "f923fdf8bd0387b818adcf0c34688bb99884b8c4160d81bbf66f1ecaeb21b615"
+    },
+    "packets_frames": {
+     "frames": 1,
+     "ok": true,
+     "sha256": "445959c3dc9083845b9dde44c005e778762f0cef4018dfaf3b4eefb9c9a2afbd"
+    },
+    "packets_hex": {
+     "frames": 1,
+     "ok": true,
+     "sha256": "f088f914f7595c5a47cb86333766ab5660c1163d879510a6370727865659d013"
+    },
+    "pcap": {
+     "linktype": 1,
+     "ok": true,
+     "packets": 1,
+     "payload_sha256": "3098d855986450dcc6ab4b98eb0add8f073f0844d5119f2bda8a753799a199d4",
+     "snaplen": 262144,
+     "ts_sha256": "35e39484d0f988a769e5ad004092dcd6e6cabfdd24f8fd16fc3491f70eae8281"
+    },
+    "raw_src": {
+     "bytes": 54,
+     "ok": true,
+     "sha256": "995ba4be58368b6abb8c5156204eb05f7d699ffd603cf04f61015d7eaaf698e9"
+    },
+    "session_json": {
+     "ok": true
+    }
+   },
+   "firstPacket": 1482767159342,
+   "id": "16m12-PXeom8Wz_tdA65PyE8EyEm-l",
+   "ipProtocol": 17,
+   "lastPacket": 1482767159342,
+   "network_packets": 1,
+   "node": "e2e",
+   "ok": true,
+   "packetPos_len": 2,
+   "src": "10.10.10.10:5353"
+  },
+  {
+   "dst": "52.43.228.156:80",
+   "endpoints": {
+    "detail": {
+     "bytes": 53654,
+     "ok": true
+    },
+    "packets": {
+     "frames": 3,
+     "ok": true,
+     "sha256": "a7b424e2678b146c6ef3dd499e0f5a8ac016e50d971349d2c04ff6ba14799fb9"
+    },
+    "packets_frames": {
+     "frames": 10,
+     "ok": true,
+     "sha256": "6467a11e0992d35d45f9857e51b78c496fe762104cb8b6f347f4a0c1f58447d1"
+    },
+    "packets_hex": {
+     "frames": 3,
+     "ok": true,
+     "sha256": "a9607f2f7a1cd79802f61dd4d20815a93a6b1ca6e39eb0a7c11c3cdbe3ed3c98"
+    },
+    "pcap": {
+     "linktype": 239,
+     "ok": true,
+     "packets": 10,
+     "payload_sha256": "e083f291090f4d5403082503d465f220f1e1a59a32a82e4fe5f8b683da303282",
+     "snaplen": 262144,
+     "ts_sha256": "889e25d56550554455c56dee1a60ef65ada9668313373f590df8c99451f7d2f0"
+    },
+    "raw_src": {
+     "bytes": 172,
+     "ok": true,
+     "sha256": "7644d38a786aa60cbe4eb2b769c1f1e62df6db85c5da4ff2eb9af300b60c8bb6"
+    },
+    "session_json": {
+     "ok": true
+    }
+   },
+   "firstPacket": 1489603870937,
+   "id": "17m03-PXf6nf12GIdGaa8IBntewLJd",
+   "ipProtocol": 6,
+   "lastPacket": 1489603870937,
+   "network_packets": 10,
+   "node": "e2e",
+   "ok": true,
+   "packetPos_len": 11,
+   "src": "10.10.10.10:54064"
+  },
+  {
+   "dst": "10.16.27.131:80",
+   "endpoints": {
+    "detail": {
+     "bytes": 65106,
+     "ok": true
+    },
+    "packets": {
+     "frames": 2,
+     "ok": true,
+     "sha256": "7472524c54e76c291a231f550e350bebfea9bed24c20e4241b408fd39361c63b"
+    },
+    "packets_frames": {
+     "frames": 7,
+     "ok": true,
+     "sha256": "2540ae7890aa7d69e6b891177270df1a486e35c11ebd5141c9a10658acd8b686"
+    },
+    "packets_hex": {
+     "frames": 2,
+     "ok": true,
+     "sha256": "e4d743a1a634890796fdb67d194e79968e0f980f265c422e54f065fe213f82a4"
+    },
+    "pcap": {
+     "linktype": 1,
+     "ok": true,
+     "packets": 7,
+     "payload_sha256": "ca9c9428104eae13a6550aa581566fb672b50af6f2c5c8971463d104bb96165c",
+     "snaplen": 65535,
+     "ts_sha256": "660c15ad4b9ec6745f89292d9f4259154d9f25441a512a22b0cb8ae004eea40c"
+    },
+    "raw_src": {
+     "bytes": 30,
+     "ok": true,
+     "sha256": "6ddf3accf058982138faf21fb88be3d48ff65d359e914b2a8ba9aabcf08d2627"
+    },
+    "session_json": {
+     "ok": true
+    }
+   },
+   "firstPacket": 1652950005864,
+   "id": "22m05-PXfeaDmIejtAQbG_oL7XVogo",
+   "ipProtocol": 6,
+   "lastPacket": 1652950005876,
+   "network_packets": 7,
+   "node": "e2e",
+   "ok": true,
+   "packetPos_len": 8,
+   "src": "10.16.27.12:65174"
+  },
+  {
+   "dst": "192.0.2.2:5555",
+   "endpoints": {
+    "detail": {
+     "bytes": 53059,
+     "ok": true
+    },
+    "packets": {
+     "frames": 4,
+     "ok": true,
+     "sha256": "8ed91a7a02c510a913fa912b6903cf719ca53d1e77dc297b1c994605cbb07b31"
+    },
+    "packets_frames": {
+     "frames": 13,
+     "ok": true,
+     "sha256": "d6d8145091f98ee794963885539e8853728a6db67f76ab4ee8c3e5b0e9050e65"
+    },
+    "packets_hex": {
+     "frames": 4,
+     "ok": true,
+     "sha256": "e6a932e060728914bd09e76bfd6b62f8fe2b4b500500c13dd17e3e0d91e7b31b"
+    },
+    "pcap": {
+     "linktype": 228,
+     "ok": true,
+     "packets": 13,
+     "payload_sha256": "50eee5c489ac1f3dc3954a0cfabb334f95fafe36ac510ec489e6c244a5b65e01",
+     "snaplen": 65535,
+     "ts_sha256": "e53f9c4aa842d9a2eec999520ebcbd59b50fc7ae08eba5e96fd083068a676fc9"
+    },
+    "raw_src": {
+     "bytes": 451,
+     "ok": true,
+     "sha256": "2c7138d981a09eaa00db92d15daf12608e96c49fa6b2c9dbd2384b6dd4b86405"
+    },
+    "session_json": {
+     "ok": true
+    }
+   },
+   "firstPacket": 1763505596868,
+   "id": "25m11-PXeJyR-u_IVDZ7eArR-lWlnA",
+   "ipProtocol": 6,
+   "lastPacket": 1763505643196,
+   "network_packets": 13,
+   "node": "e2e",
+   "ok": true,
+   "packetPos_len": 14,
+   "src": "192.0.2.1:36698"
+  }
+ ],
+ "summary": {
+  "connections": {
+   "fail": 0,
+   "pass": 1
+  },
+  "fields": {
+   "fail": 0,
+   "pass": 1
+  },
+  "files": {
+   "fail": 0,
+   "pass": 1
+  },
+  "session.detail": {
+   "fail": 0,
+   "pass": 22
+  },
+  "session.packets": {
+   "fail": 0,
+   "pass": 22
+  },
+  "session.packets_frames": {
+   "fail": 0,
+   "pass": 22
+  },
+  "session.packets_hex": {
+   "fail": 0,
+   "pass": 22
+  },
+  "session.pcap": {
+   "fail": 0,
+   "pass": 22
+  },
+  "session.raw_src": {
+   "fail": 0,
+   "pass": 22
+  },
+  "session.session_json": {
+   "fail": 0,
+   "pass": 22
+  },
+  "sessions_list": {
+   "fail": 0,
+   "pass": 1
+  },
+  "sessions_pcap": {
+   "fail": 0,
+   "pass": 1
+  },
+  "spiview": {
+   "fail": 0,
+   "pass": 1
+  },
+  "stats": {
+   "fail": 0,
+   "pass": 1
+  },
+  "tags": {
+   "fail": 0,
+   "pass": 1
+  },
+  "unique": {
+   "fail": 0,
+   "pass": 1
+  }
+ }
+}

@@ -23,7 +23,8 @@ use crate::engine::{DocSink, Engine};
 use crate::esout::{self, EsClient, EsOptions, InputFile, LiveCounters, StatsThread};
 use crate::json::js0n_str;
 use crate::packet::Packet;
-use crate::shard::PcapWriter;
+use crate::esout::FilesTable;
+use crate::writer::{self, Storage};
 
 /// Worker-wide context shared by all lease threads.
 pub struct Ctx {
@@ -51,6 +52,15 @@ pub struct WFile {
     pub created: bool,
     pub sessions_started: u32,
     pub sessions_present: u32,
+}
+
+impl WFile {
+    fn from_input(f: &InputFile) -> WFile {
+        WFile { name: f.name.clone(), size: f.size, num: f.num, created: true, sessions_started: f.sessions_started, sessions_present: f.sessions_present }
+    }
+    fn into_input(self) -> InputFile {
+        InputFile { name: self.name, size: self.size, num: self.num, sessions_started: self.sessions_started, sessions_present: self.sessions_present }
+    }
 }
 
 /// Progress of one leased file (progress checkpoints).
@@ -119,7 +129,7 @@ const RC_NAMES: [&str; 11] = [
 ];
 
 fn snap(e: &mut Engine, sink: &mut dyn DocSink) -> AccSnap {
-    e.sync(sink);
+    e.barrier(sink);
     let t = e.shard_totals();
     let d = &e.decoder.stats;
     AccSnap {
@@ -275,37 +285,6 @@ impl DocSink for WSink {
     }
 }
 
-/// writer-inplace.c with file numbers allocated before the file is read (stable across replays).
-struct WorkerWriter {
-    files: Arc<Mutex<Vec<WFile>>>,
-    es: Arc<EsClient>,
-    fenced: Arc<AtomicBool>,
-}
-
-impl PcapWriter for WorkerWriter {
-    fn file_num(&mut self, file_idx: u32, ts_sec: i64, ts_usec: i64) -> u32 {
-        let mut t = self.files.lock().unwrap();
-        let Some(f) = t.get_mut(file_idx as usize) else { return u32::MAX };
-        if !f.created && f.num != 0 && !self.fenced.load(Relaxed) {
-            if let Err(e) = create_files_doc(&self.es, f.num, &f.name, f.size, ts_sec, ts_usec) {
-                eprintln!("ERROR - {e}");
-            }
-            f.created = true;
-        }
-        if f.num == 0 { u32::MAX } else { f.num }
-    }
-    fn session_started(&mut self, file_idx: u32) {
-        if let Some(f) = self.files.lock().unwrap().get_mut(file_idx as usize) {
-            f.sessions_started += 1;
-        }
-    }
-    fn session_present(&mut self, file_idx: u32) {
-        if let Some(f) = self.files.lock().unwrap().get_mut(file_idx as usize) {
-            f.sessions_present += 1;
-        }
-    }
-}
-
 /// db.c arkime_db_create_file_full (in place) with a given number; an existing doc is kept (replay).
 fn create_files_doc(es: &EsClient, num: u32, name: &str, size: u64, ts_sec: i64, ts_usec: i64) -> Result<(), String> {
     let mut b: Vec<u8> = Vec::with_capacity(512);
@@ -357,7 +336,10 @@ struct Run<'a> {
     es: Arc<EsClient>,
     sink: WSink,
     engine: Option<Engine>,
-    files: Arc<Mutex<Vec<WFile>>>,
+    files: Arc<Mutex<FilesTable>>,
+    storage: Option<Storage>,
+    /// input idx -> ledger file number for its first rewritten output
+    nums: Arc<Mutex<HashMap<u32, u32>>>,
     st: WState,
     ckdir: CkDir,
     ck_seq: u32,
@@ -424,6 +406,8 @@ impl<'a> Run<'a> {
             sink,
             engine: None,
             files: Arc::default(),
+            storage: None,
+            nums: Arc::default(),
             st: WState { lease_kind: lease.kind.clone(), reparse_job: lease.reparse.as_ref().and_then(|r| r["job_id"].as_i64()), ..Default::default() },
             ckdir: CkDir::new(&ctx.ckpt_root, &lease.stream),
             ck_seq: 0,
@@ -439,20 +423,26 @@ impl<'a> Run<'a> {
             in_late: false,
             dead_dir: cfg.raw.str("deadLetterDir", Some("es-deadletter")).unwrap_or_default(),
         };
-        r.engine = Some(r.new_engine(cfg)?);
+        let (e, st) = r.new_engine(cfg)?;
+        r.engine = Some(e);
+        r.storage = Some(st);
         Ok(r)
     }
 
-    fn new_engine(&self, cfg: Config) -> Result<Engine, String> {
+    fn new_engine(&self, cfg: Config) -> Result<(Engine, Storage), String> {
         if cfg.raw.str("idMode", Some("deterministic")).as_deref() != Some("deterministic") {
             eprintln!("WARNING - the worker always uses idMode=deterministic (replays must reproduce document ids)");
         }
         let node = cfg.node_name.clone();
+        let storage = Storage::new(&cfg, self.files.clone(), Some(self.es.clone()))?;
+        let nums = self.nums.clone();
+        storage.set_num_allocator(Box::new(move |idx| nums.lock().unwrap().remove(&idx)));
         let mut e = Engine::new(cfg)?;
-        let (files, es, fenced) = (self.files.clone(), self.es.clone(), self.fenced.clone());
-        let wf: crate::engine::WriterFactory = Arc::new(move || Box::new(WorkerWriter { files: files.clone(), es: es.clone(), fenced: fenced.clone() }));
+        e.keep_oversize = storage.keeps_oversize();
+        let st = storage.clone();
+        let wf: crate::engine::WriterFactory = Arc::new(move || Box::new(st.clone()));
         e.set_output(Some(wf), DocCtx::new(IdMode::Deterministic, &node, true));
-        Ok(e)
+        Ok((e, storage))
     }
 
     fn e(&mut self) -> &mut Engine {
@@ -496,7 +486,7 @@ impl<'a> Run<'a> {
         let mut iter = PartsIter::new(&self.ckdir, &href, &h.parts)?;
         let n = e.ckpt_import_sessions(&mut self.sink, &mut iter)?;
         let mut w = h.worker;
-        *self.files.lock().unwrap() = std::mem::take(&mut w.files);
+        self.files.lock().unwrap().files = std::mem::take(&mut w.files).into_iter().map(WFile::into_input).collect();
         self.sink.drafts = w.drafts.iter().map(|(h, i, d)| (h.clone(), (i.clone(), d.clone()))).collect();
         if !progress {
             w.progress.clear();
@@ -582,7 +572,7 @@ impl<'a> Run<'a> {
             pinfo.push(PartInfo { name: format!("{}.p{k}", path.file_name().unwrap().to_string_lossy()), sessions: n });
         }
         let mut w = self.st.clone();
-        w.files = self.files.lock().unwrap().clone();
+        w.files = self.files.lock().unwrap().files.iter().map(WFile::from_input).collect();
         w.drafts = self.sink.drafts.iter().map(|(h, (i, d))| (h.clone(), i.clone(), d.clone())).collect();
         w.drafts.sort();
         let h = Header {
@@ -755,26 +745,44 @@ impl<'a> Run<'a> {
         });
         let prog: HashMap<i64, FileProg> = self.st.progress.iter().map(|p| (p.file_id, p.clone())).collect();
         let mut inputs = vec![];
+        let storage = self.storage.clone().unwrap();
         for f in g {
             let num = self.file_num(f)?;
             let (idx, skip) = match (resume, prog.get(&f.file_id)) {
-                (true, Some(p)) => (p.idx, p.records),
+                (true, Some(p)) => {
+                    let info = writer::sniff_input(&f.path);
+                    storage.set_input(p.idx, info);
+                    (p.idx, p.records)
+                }
                 _ => {
                     let size = std::fs::metadata(&f.path).map(|m| m.len()).unwrap_or(f.size as u64);
                     let prov = esout::quick_fingerprint(&f.path).map_err(|e| Stop::Error(format!("{}: {e}", f.path)))?;
                     let e = self.engine.as_mut().unwrap();
                     let idx = e.provenance.read().unwrap().len() as u32;
                     e.add_provenance(prov);
-                    let mut t = self.files.lock().unwrap();
-                    if t.len() <= idx as usize {
-                        t.resize(idx as usize + 1, WFile::default());
+                    {
+                        let mut t = self.files.lock().unwrap();
+                        if t.files.len() <= idx as usize {
+                            t.files.resize(idx as usize + 1, InputFile::default());
+                        }
+                        t.files[idx as usize] = InputFile { name: f.path.clone(), size, num, ..Default::default() };
                     }
-                    t[idx as usize] = WFile { name: f.path.clone(), size, num, ..Default::default() };
+                    let info = writer::sniff_input(&f.path);
+                    if storage.set_input(idx, info) {
+                        // rewritten: the ledger number goes to its first output file
+                        self.files.lock().unwrap().files[idx as usize].num = 0;
+                    } else if !self.fenced.load(Relaxed) {
+                        // in place: the files doc names the input; created before any session refers to it
+                        let first = f.first_ts.unwrap_or(0);
+                        create_files_doc(&self.es, num, &f.path, size, first.div_euclid(1_000_000_000), first.rem_euclid(1_000_000_000) / 1000)
+                            .map_err(Stop::Error)?;
+                    }
                     (idx, 0)
                 }
             };
-            let rt = self.engine.as_ref().unwrap().cfg.read_truncated_packets;
-            let inp = Input::open(&f.path, f.file_id, idx, skip, rt).map_err(|e| Stop::Error(format!("{}: {e}", f.path)))?;
+            self.nums.lock().unwrap().insert(idx, num);
+            let e = self.engine.as_ref().unwrap();
+            let inp = Input::open(&f.path, f.file_id, idx, skip, e.cfg.read_truncated_packets, e.keep_oversize).map_err(|e| Stop::Error(format!("{}: {e}", f.path)))?;
             inputs.push(inp);
         }
         // drop stale progress entries of this group; they are rewritten on the next checkpoint
@@ -800,7 +808,9 @@ impl<'a> Run<'a> {
             let e = self.engine.as_mut().unwrap();
             e.totals.packets_read += 1;
             e.totals.bytes_read += rec.data.len() as u64;
-            let p = Packet::new(rec.data, rec.ts_sec, rec.ts_usec, rec.pos, idx, rec.dlt);
+            let mut p = Packet::new(rec.data, rec.ts_sec, rec.ts_usec, rec.pos, idx, rec.dlt);
+            p.orig_len = rec.orig_len;
+            p.oversize = rec.oversize;
             e.packet(p, &mut self.sink);
             n += 1;
             if n % tick_every == 0 {
@@ -808,6 +818,13 @@ impl<'a> Run<'a> {
                 self.push_metrics();
                 if self.in_late {
                     continue;
+                }
+                let rewriting = merge.inputs.iter().any(|i| storage.input_rewritten(i.idx));
+                if rewriting && (self.ctx.shutdown.load(Relaxed) || self.budget_stuck()) {
+                    // a partially rewritten input cannot be resumed: release without a new checkpoint
+                    // (the next holder replays from the last one)
+                    let reason = if self.ctx.shutdown.load(Relaxed) { "shutdown" } else { "budget_exhausted" };
+                    return Err(self.release_only(reason));
                 }
                 if self.ctx.shutdown.load(Relaxed) {
                     self.st.group = Some(GroupProg { file_ids: g.iter().map(|f| f.file_id).collect(), acc_start: acc_start.clone(), dedup: merge.state.clone() });
@@ -819,7 +836,7 @@ impl<'a> Run<'a> {
                     self.record_positions(&merge);
                     return Err(self.stop_and_release("budget_exhausted").map_or_else(|e| e, |o| Stop::Done(o)));
                 }
-                if self.last_ck.elapsed() >= self.pol.ck_every || self.bytes_since_ck >= self.pol.ck_bytes {
+                if !rewriting && (self.last_ck.elapsed() >= self.pol.ck_every || self.bytes_since_ck >= self.pol.ck_bytes) {
                     self.st.group = Some(GroupProg { file_ids: g.iter().map(|f| f.file_id).collect(), acc_start: acc_start.clone(), dedup: merge.state.clone() });
                     self.record_positions(&merge);
                     self.progress_checkpoint()?;
@@ -843,6 +860,17 @@ impl<'a> Run<'a> {
         e.totals.skipped_oversize += totals.1;
         e.totals.read_errors += totals.2;
         let acc_end = snap(e, &mut self.sink);
+        // rewritten outputs: every shard has written the group's packets (barrier above), then flush,
+        // fsync and the files close update before the inputs count as done
+        e.sync(&mut self.sink);
+        let mut finish_err = HashMap::new();
+        for inp in &merge.inputs {
+            if let Err(x) = storage.finish_input(inp.idx) {
+                eprintln!("ERROR - {}: {x}", inp.path);
+                finish_err.insert(inp.idx, x);
+            }
+        }
+        let outputs = storage.closed();
         let dups: u64 = merge.inputs.iter().map(|i| i.dups).sum();
         let group_acc = accounting(&acc_start, &acc_end, dups);
         for inp in &merge.inputs {
@@ -852,22 +880,37 @@ impl<'a> Run<'a> {
             if st.truncated_tail_bytes > 0 || st.error.is_some() {
                 status = "done_with_warnings";
             }
-            let acc = if merge.inputs.len() == 1 {
+            let mut acc = if merge.inputs.len() == 1 {
                 group_acc.clone()
             } else {
                 json!({"packets_read": inp.records, "bytes_read": inp.bytes, "duplicate_overlap": inp.dups,
                        "overlap_group": merge.inputs.iter().map(|i| i.file_id).collect::<Vec<_>>(), "group": group_acc})
             };
-            let wf = self.files.lock().unwrap().get(inp.idx as usize).cloned().unwrap_or_default();
-            if wf.num != 0 && wf.created && !self.fenced.load(Relaxed) {
-                let f = InputFile { name: wf.name.clone(), size: wf.size, num: wf.num, sessions_started: wf.sessions_started, sessions_present: wf.sessions_present };
-                if let Err(e) = self.es.update_file(&f, std::fs::metadata(&inp.path).map(|m| m.len()).unwrap_or(0), inp.records, inp.last_ts) {
+            let wf = self.files.lock().unwrap().files.get(inp.idx as usize).cloned().unwrap_or_default();
+            if wf.num != 0 && wf.num != u32::MAX && !self.fenced.load(Relaxed) {
+                if let Err(e) = self.es.update_file(&wf, std::fs::metadata(&inp.path).map(|m| m.len()).unwrap_or(0), inp.records, inp.last_ts) {
                     eprintln!("ERROR - {e}");
                 }
             }
+            let rewritten: Vec<Value> = outputs
+                .iter()
+                .filter(|o| o.input_idx == inp.idx)
+                .map(|o| json!({"num": o.num, "name": o.name, "packets": o.packets, "filesize": o.filesize}))
+                .collect();
+            let ledger_num = if wf.num != 0 && wf.num != u32::MAX { Some(wf.num) } else { rewritten.first().and_then(|o| o["num"].as_u64()).map(|n| n as u32) };
+            if let Some(x) = finish_err.get(&inp.idx) {
+                status = "done_with_errors";
+                let _ = x;
+            }
+            if !rewritten.is_empty() {
+                acc["rewritten"] = rewritten.into();
+            }
             let last_ts = inp.last_ts.map(|(s, us)| s * 1_000_000_000 + us * 1000);
             let mut res = json!({"file_id": inp.file_id, "status": status, "accounting": acc, "blake3_full": b3,
-                                 "packets": inp.records, "arkime_file_num": if wf.num != 0 { Some(wf.num) } else { None }});
+                                 "packets": inp.records, "arkime_file_num": ledger_num});
+            if let Some(x) = finish_err.get(&inp.idx) {
+                res["error"] = x.clone().into();
+            }
             if let Some(t) = last_ts {
                 res["last_ts"] = t.into();
             }
@@ -930,6 +973,17 @@ impl<'a> Run<'a> {
         }
     }
 
+    fn release_only(&mut self, reason: &str) -> Stop {
+        if reason == "budget_exhausted" {
+            self.ctx.budget_released.lock().unwrap().insert(self.lease.stream.clone());
+        }
+        match self.ctx.coord.release(&self.lease.stream, self.lease.generation, reason, None, None) {
+            Ok(_) => Stop::Done(Outcome::Released(reason.into())),
+            Err(CoordError::Stale(_)) => Stop::Fenced,
+            Err(e) => Stop::Error(e.to_string()),
+        }
+    }
+
     fn watermark(&self) -> Option<i64> {
         (self.st.max_ts_ns > 0).then(|| self.st.max_ts_ns - self.pol.late_slack_ns)
     }
@@ -937,10 +991,11 @@ impl<'a> Run<'a> {
     /// `lateFilePolicy=separate`: the group is an independent mini-stream tagged `late-data`.
     fn late_group(&mut self, g: &[LeaseFile]) -> Result<(), Stop> {
         let (_, cfg) = stream_config(self.ctx, self.lease, true).map_err(Stop::Error)?;
-        let late = self.new_engine(cfg).map_err(Stop::Error)?;
         // swap the main engine out while the late group is processed (its state is untouched)
+        let main_files = std::mem::take(&mut self.files.lock().unwrap().files);
+        let (late, late_storage) = self.new_engine(cfg).map_err(Stop::Error)?;
         let main = self.engine.replace(late);
-        let main_files = std::mem::take(&mut *self.files.lock().unwrap());
+        let main_storage = self.storage.replace(late_storage);
         let main_max = self.st.max_ts_ns;
         let saved_prog = std::mem::take(&mut self.st.progress);
         self.in_late = true;
@@ -950,7 +1005,13 @@ impl<'a> Run<'a> {
             let mut e = self.engine.take().unwrap();
             e.finish(&mut self.sink);
             self.engine = Some(e);
+            if let Some(st) = &self.storage
+                && let Err(x) = st.finish()
+            {
+                eprintln!("ERROR - late data outputs: {x}");
+            }
         }
+        self.storage = main_storage;
         let late_prog = std::mem::replace(&mut self.st.progress, saved_prog);
         self.st.progress.extend(late_prog.into_iter().map(|mut p| {
             p.idx = u32::MAX;
@@ -961,7 +1022,7 @@ impl<'a> Run<'a> {
         if let Some(e) = late_engine.as_mut() {
             e.release_writers();
         }
-        *self.files.lock().unwrap() = main_files;
+        self.files.lock().unwrap().files = main_files;
         r
     }
 
@@ -1002,6 +1063,11 @@ impl<'a> Run<'a> {
             self.st.progress.clear();
             self.st.group = None;
             ck_ref = Some(self.write_checkpoint(CkKind::Batch).map_err(Stop::Error)?);
+        }
+        if let Some(st) = &self.storage
+            && let Err(x) = st.finish()
+        {
+            return Err(Stop::Error(format!("closing rewritten pcap files: {x}")));
         }
         self.wait_acks()?;
         if let Some(st) = self.stats.take() {

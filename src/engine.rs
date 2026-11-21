@@ -164,11 +164,14 @@ pub enum Msg {
     /// Run code on the shard (checkpoints, barriers); the returned closure runs after the documents
     /// it produced were handed to the output channel.
     Call(Box<dyn FnOnce(&mut Shard) -> Box<dyn FnOnce() + Send> + Send>),
+    /// Barrier (`Engine::sync`): answer `Out::Synced` once everything before it is processed.
+    Sync,
 }
 
 enum Out {
     Docs(Vec<Doc>),
     Done,
+    Synced,
 }
 
 struct Worker {
@@ -202,6 +205,9 @@ pub struct Engine {
     pub totals: StreamTotals,
     /// Called every few thousand packets and at the end of each file (stats publishing).
     pub tick: Option<Box<dyn FnMut(&Engine)>>,
+    /// Read records with caplen > 0xffff (cut to 0xffff) instead of skipping them (rewrite storage).
+    pub keep_oversize: bool,
+    synced: usize,
     /// Memory snapshot after init and at end of input (before the final flush).
     pub mem_start: MemSnap,
     pub mem_eof: MemSnap,
@@ -273,6 +279,10 @@ fn shard_main(k: usize, cfg: Arc<Config>, rx: Receiver<Vec<Msg>>, out: Sender<Ou
                     send(&out, &mut sh.docs);
                     done();
                 }
+                Msg::Sync => {
+                    send(&out, &mut sh.docs);
+                    let _ = out.send(Out::Synced);
+                }
                 Msg::Flush => {
                     sh.flush_with(|d| send(&out, d));
                     sh.publish();
@@ -309,6 +319,8 @@ impl Engine {
             wm: 0,
             totals: StreamTotals::default(),
             tick: None,
+            keep_oversize: false,
+            synced: 0,
             mem_start: MemSnap::take(0),
             mem_eof: MemSnap::default(),
             nshards: n,
@@ -401,6 +413,27 @@ impl Engine {
                 false
             }
             Out::Done => true,
+            Out::Synced => {
+                self.synced += 1;
+                false
+            }
+        }
+    }
+
+    /// Barrier: returns when every shard has processed every packet dispatched so far (so their pcap
+    /// writes are done). Used before an input's rewritten files are closed. No-op without shard threads.
+    pub fn sync(&mut self, sink: &mut dyn DocSink) {
+        if self.workers.is_empty() {
+            return;
+        }
+        self.synced = 0;
+        for k in 0..self.workers.len() {
+            self.workers[k].batch.push(Msg::Sync);
+            self.send(k, sink);
+        }
+        while self.synced < self.workers.len() {
+            let o = self.out_rx.as_ref().unwrap().recv().expect("shard output channel");
+            self.handle_out(o, sink);
         }
     }
 
@@ -587,13 +620,16 @@ impl Engine {
     pub fn stream(&mut self, r: &mut PcapReader, file_idx: u32, sink: &mut dyn DocSink) -> FileResult {
         let old = mem::set_tag(mem::Tag::Reader);
         r.read_truncated_packets = self.cfg.read_truncated_packets;
+        r.keep_oversize = self.keep_oversize;
         let mut res = FileResult::default();
         while let Some(rec) = r.next_record() {
             res.records += 1;
             res.last_ts = Some((rec.ts_sec, rec.ts_usec));
             self.totals.packets_read += 1;
             self.totals.bytes_read += rec.data.len() as u64;
-            let p = Packet::new(rec.data, rec.ts_sec, rec.ts_usec, rec.pos, file_idx, rec.dlt);
+            let mut p = Packet::new(rec.data, rec.ts_sec, rec.ts_usec, rec.pos, file_idx, rec.dlt);
+            p.orig_len = rec.orig_len;
+            p.oversize = rec.oversize;
             self.packet(p, sink);
             if res.records & 0xfff == 0 {
                 self.run_tick();

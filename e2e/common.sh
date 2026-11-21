@@ -28,6 +28,8 @@ render_config() {
   sed -e "s|@PREFIX@|$prefix|g" -e "s|@PORT@|$port|g" -e "s|@ES@|$ES_URL|g" \
       -e "s|@NODE@|$E2E_NODE|g" -e "s|@PCAPDIR@|$RUN_DIR/$prefix/pcap|g" \
       "$E2E_DIR/viewer.ini" > "$RUN_DIR/$prefix/viewer.ini"
+  # E2E_VIEWER_EXTRA: file appended to the viewer config (e.g. a [keks] section for encrypted pcaps)
+  if [ -n "${E2E_VIEWER_EXTRA:-}" ]; then cat "$E2E_VIEWER_EXTRA" >> "$RUN_DIR/$prefix/viewer.ini"; fi
   mkdir -p "$RUN_DIR/$prefix/pcap"
   echo "$RUN_DIR/$prefix/viewer.ini"
 }

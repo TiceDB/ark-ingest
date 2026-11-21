@@ -21,6 +21,7 @@ pub mod session;
 pub mod shard;
 pub mod spill;
 pub mod tcp;
+pub mod writer;
 pub mod bpf;
 pub mod fieldops;
 pub mod ipconf;

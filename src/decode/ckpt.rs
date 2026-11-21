@@ -18,6 +18,10 @@ pub struct PktRec {
     /// Meta: ip_protocol, mprotocol, tunnel, direction, tunnel_depth, flags (v6, outerv6, wasfrag, vlan_copy)
     pub m8: [u8; 6],
     pub vni: u32,
+    #[serde(default)]
+    pub orig_len: u32,
+    #[serde(default)]
+    pub oversize: bool,
 }
 
 impl PktRec {
@@ -40,12 +44,16 @@ impl PktRec {
                 (m.v6 as u8) | (m.outerv6 as u8) << 1 | (m.wasfrag as u8) << 2 | (m.vlan_copy as u8) << 3,
             ],
             vni: m.vni,
+            orig_len: p.orig_len,
+            oversize: p.oversize,
         }
     }
 
     pub fn to_packet(&self) -> Packet {
         let mut p = Packet::new(self.buf.clone(), self.ts.0, self.ts.1, self.file_pos, self.file_idx, self.dlt);
         p.seq = self.seq;
+        p.orig_len = self.orig_len;
+        p.oversize = self.oversize;
         let m = &mut p.m;
         [m.pktlen, m.payload_len, m.payload_offset, m.vlan, m.ether_offset, m.outer_ether_offset, m.ip_offset, m.outer_ip_offset] = self.m16;
         m.ip_protocol = self.m8[0];

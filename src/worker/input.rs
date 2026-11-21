@@ -44,7 +44,7 @@ pub struct Input {
 
 impl Input {
     /// Open `path` (plain, gzip or zstd by magic) and skip the first `skip` records (resume).
-    pub fn open(path: &str, file_id: i64, idx: u32, skip: u64, read_truncated: bool) -> io::Result<Input> {
+    pub fn open(path: &str, file_id: i64, idx: u32, skip: u64, read_truncated: bool, keep_oversize: bool) -> io::Result<Input> {
         let mut f = File::open(path)?;
         let mut magic = [0u8; 4];
         let n = f.read(&mut magic)?;
@@ -60,6 +60,7 @@ impl Input {
         };
         let mut reader = PcapReader::new(r);
         reader.read_truncated_packets = read_truncated;
+        reader.keep_oversize = keep_oversize;
         let mut inp = Input { file_id, idx, path: path.to_string(), reader, hash, next: None, records: 0, bytes: 0, last_ts: None, dups: 0 };
         while inp.records < skip {
             match inp.reader.next_record() {
