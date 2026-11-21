@@ -172,3 +172,20 @@ pub fn ints(s: &Session, exp: &str) -> Vec<i32> {
         _ => vec![],
     }
 }
+
+/// A fresh session with the given IP protocol (6 tcp, 17 udp).
+pub fn session_proto(ip_protocol: u8) -> Session {
+    session_with(ip_protocol, 40000, 443)
+}
+
+/// Deterministic pseudo random bytes.
+pub fn rand_bytes(seed: &mut u64, len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|_| {
+            *seed ^= *seed << 13;
+            *seed ^= *seed >> 7;
+            *seed ^= *seed << 17;
+            *seed as u8
+        })
+        .collect()
+}

@@ -380,6 +380,32 @@ impl ParserInit<'_> {
 
 static CLASSIFIERS: OnceLock<Classifiers> = OnceLock::new();
 
+/// Optional session lifecycle hooks for extensions (the Python host). Absent = no overhead.
+pub struct SessionHooks {
+    /// `arkime_session_pre_save` named funcs: after the parsers' save callbacks, before every (mid-)save.
+    pub pre_save: fn(&mut Session, bool),
+    /// `arkime_session_save` named funcs: first thing in `arkime_db_save_session`.
+    pub save: fn(&mut Session, bool),
+    /// Final save: return the session to save it now, or keep it while it has outstanding references
+    /// (`arkime_session_incr_outstanding`); it comes back later through `released`.
+    pub hold: fn(Session) -> Option<Session>,
+    /// Held sessions whose outstanding references reached zero (`all`: every held session, end of input).
+    pub released: fn(bool) -> Vec<Session>,
+    /// The session is about to be freed.
+    pub free: fn(&mut Session),
+}
+
+static SESSION_HOOKS: OnceLock<SessionHooks> = OnceLock::new();
+
+pub fn set_session_hooks(h: SessionHooks) {
+    let _ = SESSION_HOOKS.set(h);
+}
+
+#[inline]
+pub fn session_hooks() -> Option<&'static SessionHooks> {
+    SESSION_HOOKS.get()
+}
+
 pub fn install(c: Classifiers) {
     let _ = CLASSIFIERS.set(c);
 }
@@ -609,10 +635,12 @@ register_parsers! {
     bgp,
     c1222,
     camel,
+    certs,
     dcerpc,
     dhcp,
     diameter,
     dnp3,
+    dtls,
     enip,
     gtp,
     http,
@@ -628,10 +656,12 @@ register_parsers! {
     nfs,
     ntp,
     opcua,
+    openvpn,
     oracle,
     pana,
     postgresql,
     ptp,
+    quic,
     radius,
     rdp,
     rpc,
@@ -640,11 +670,13 @@ register_parsers! {
     smb,
     snmp,
     socks,
+    ssh,
     stun,
     synchrophasor,
     tcap,
     tds,
     tftp,
+    tls,
     websocket,
 }
 

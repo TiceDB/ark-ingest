@@ -161,7 +161,7 @@ impl Shard {
             && apply(s, &d)
         {
             let s = self.parked.remove(&d.token).unwrap();
-            self.final_save(s);
+            self.release_hold(s);
         }
     }
 
@@ -417,6 +417,9 @@ impl Shard {
             _ => {}
         }
         s.parsers_save(true);
+        if let Some(h) = crate::parsers::session_hooks() {
+            (h.pre_save)(&mut s, true);
+        }
         if let (Some((sid, _)), Some(w)) = (&self.wise, crate::wise::client()) {
             w.pre_save(*sid, &mut s, true);
         }
@@ -425,17 +428,42 @@ impl Shard {
             self.parked.insert(s.wise_token, s);
             return;
         }
-        self.final_save(s);
+        self.release_hold(s);
     }
 
-    /// The end of `arkime_session_save` / `arkime_session_decr_outstanding`: beforeFinalSave rules, the
-    /// document, then the parsers' free callbacks.
-    fn final_save(&mut self, mut s: Session) {
+    /// Outstanding-query holds (`arkime_session_incr/decr_outstanding`): WISE lookups are counted on the
+    /// session (`wise_outstanding`), Python `incref`s by the Python host. A final save completes only when
+    /// both are zero: WISE first (parked here), then the Python hold, then `finish_save`.
+    fn release_hold(&mut self, mut s: Session) {
+        if let Some(h) = crate::parsers::session_hooks() {
+            match (h.hold)(s) {
+                Some(x) => s = x,
+                None => return,
+            }
+        }
+        self.finish_save(s);
+    }
+
+    /// Second half of `arkime_session_save` (also `arkime_session_decr_outstanding` reaching zero):
+    /// beforeFinalSave rules, the document, then the parsers' free callbacks.
+    fn finish_save(&mut self, mut s: Session) {
         crate::rules::run_before_save(&mut s, true);
         if let Some(d) = db::save_session(&self.cfg, &mut self.doc_ctx, &mut s, true) {
             self.docs.push(d);
         }
         s.parsers_free();
+        if let Some(h) = crate::parsers::session_hooks() {
+            (h.free)(&mut s);
+        }
+    }
+
+    /// Save sessions that were held by outstanding references and have been released.
+    fn save_released(&mut self, all: bool) {
+        if let Some(h) = crate::parsers::session_hooks() {
+            for s in (h.released)(all) {
+                self.finish_save(s);
+            }
+        }
     }
 
     /// `arkime_session_mid_save`
@@ -444,6 +472,9 @@ impl Shard {
         {
             let s = self.slab[i as usize].as_mut().expect("live session");
             s.parsers_save(false);
+            if let Some(h) = crate::parsers::session_hooks() {
+                (h.pre_save)(s, false);
+            }
             if let (Some((sid, _)), Some(w)) = (&self.wise, crate::wise::client()) {
                 w.pre_save(*sid, s, false);
                 if s.wise_outstanding > 0 {
@@ -498,6 +529,7 @@ impl Shard {
         if self.wise.is_some() {
             self.wise_poll();
         }
+        self.save_released(false);
         let lps = self.last_packet_secs;
         for _ in 0..10 {
             let h = self.closing.head;
@@ -543,6 +575,7 @@ impl Shard {
             self.save(i);
         }
         self.wise_wait(0);
+        self.save_released(true);
     }
 
     /// `arkime_pq_run`

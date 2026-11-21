@@ -10,7 +10,7 @@ use ark_ingest::field;
 
 fn usage() -> ! {
     eprintln!(
-        "usage: ark-ingest [--tests | --dryrun] -c <arkime.ini> [-n <node>] [--stats-json <path>] -r <file> [-r <file> ...]\n\
+        "usage: ark-ingest [--tests | --dryrun] -c <arkime.ini> [-n <node>] [--stats-json <path>] [-o key=value ...] -r <file> [-r <file> ...]\n\
          \n  default mode writes to Elasticsearch (config `elasticsearch`, `prefix`);\n\
          \x20 --tests   Arkime --tests JSON on stderr\n\
          \x20 --dryrun  build every document exactly like ES mode, send nothing"
@@ -53,10 +53,10 @@ fn main() {
             "-c" | "--config" => cfg_path = Some(val()),
             "-n" | "--node" => node = val(),
             "-r" | "--pcapfile" => files.push(val()),
+            "-o" | "--option" => overrides.push(val()),
             "--stats-json" => stats_json = Some(val()),
             "-t" | "--tag" | "--tags" => tags.push(val()),
             "--op" => ops.push(val()),
-            "-o" | "--option" => overrides.push(val()),
             // accepted for command-line compatibility with capture
             "--flush" | "--insecure" | "-q" | "--quiet" => {}
             "-h" | "--help" => usage(),
@@ -72,13 +72,15 @@ fn main() {
         usage();
     }
     let mut text = std::fs::read_to_string(&cfg_path).unwrap_or_else(|e| die(format!("can't read {cfg_path}: {e}")));
-    // -o section.key=value / key=value (capture's --option): appended to [default] or the named section
-    for o in &overrides {
-        let Some((k, v)) = o.split_once('=') else { die(format!("-o needs key=value, got '{o}'")) };
-        match k.split_once('.') {
-            Some((s, k)) if !s.is_empty() => text.push_str(&format!("\n[{s}]\n{k}={v}\n")),
-            // like capture's override table: wins over the node section too
-            _ => text.push_str(&format!("\n[default]\n{k}={v}\n[{node}]\n{k}={v}\n")),
+    // `-o key=value` overrides everything (like Arkime): appended to the node section, which wins.
+    if !overrides.is_empty() {
+        text.push_str(&format!("\n[{node}]\n"));
+        for o in &overrides {
+            if !o.contains('=') {
+                die(format!("-o requires key=value, got '{o}'"));
+            }
+            text.push_str(o);
+            text.push('\n');
         }
     }
     let mut cfg = Config::from_text(&text, &node).unwrap_or_else(|e| die(e));
@@ -104,6 +106,9 @@ fn run_tests(cfg: Config, files: &[String]) {
     }
     engine.finish(&mut sink);
     sink.finish();
+    if let Some(line) = ark_ingest::engine::python_finish() {
+        println!("{line}");
+    }
 }
 
 const RC_NAMES: [&str; 11] = [
@@ -221,6 +226,9 @@ fn run_output(cfg: Config, files: &[String], mode: Mode, stats_json: Option<&str
     match &mut es_sink {
         Some(s) => engine.finish(s),
         None => engine.finish(&mut dry_sink),
+    }
+    if let Some(line) = ark_ingest::engine::python_finish() {
+        eprintln!("INFO - {line}");
     }
     publish_counters(&live, &engine, true);
 

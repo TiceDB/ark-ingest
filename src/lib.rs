@@ -12,6 +12,8 @@ pub mod engine;
 pub mod esout;
 pub mod packet;
 pub mod parsers;
+#[cfg(feature = "python")]
+pub mod python;
 pub mod sctp;
 pub mod session;
 pub mod shard;
