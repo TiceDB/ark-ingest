@@ -54,7 +54,8 @@ pub struct Lease {
     pub interface: String,
     pub node: String,
     /// Fencing token: send it with heartbeat/complete/release.
-    pub gen: i64,
+    #[serde(rename = "gen")]
+    pub generation: i64,
     /// `ingest` | `finalize` | `reparse`.
     pub kind: String,
     pub ttl_seconds: u32,
@@ -120,9 +121,9 @@ pub async fn acquire(st: &AppState, req: &LeaseRequest) -> Result<Vec<Lease>> {
         .await?;
 
     let mut leases = vec![];
-    for r in rows {
+    'streams: for r in rows {
         let iface: String = r.get(0);
-        let gen: i64 = r.get::<_, i64>(1) + 1;
+        let generation: i64 = r.get::<_, i64>(1) + 1;
         let state: String = r.get(2);
         let mut checkpoint_ref: Option<String> = r.get(3);
         let watermark: Option<i64> = r.get(4);
@@ -162,11 +163,8 @@ pub async fn acquire(st: &AppState, req: &LeaseRequest) -> Result<Vec<Lease>> {
                     break 'pick ("reparse", files, !more);
                 }
             }
-            let (files, _) = select_batch(&tx, &iface, None, watermark, max_files, max_bytes).await?;
-            if !files.is_empty() {
-                let fin = files.iter().any(|f| f.is_final);
-                break 'pick ("ingest", files, fin);
-            }
+            // A pending finalization (max-wait or a `final` file) closes the held sessions before
+            // newer files of the stream are processed.
             if finalize_requested && state == "waiting" {
                 tx.execute(
                     "UPDATE jobs SET state = 'running', updated_at = now()
@@ -176,14 +174,19 @@ pub async fn acquire(st: &AppState, req: &LeaseRequest) -> Result<Vec<Lease>> {
                 .await?;
                 break 'pick ("finalize", vec![], true);
             }
-            continue; // nothing to do after all
+            let (files, _) = select_batch(&tx, &iface, None, watermark, max_files, max_bytes).await?;
+            if !files.is_empty() {
+                let fin = files.iter().any(|f| f.is_final);
+                break 'pick ("ingest", files, fin);
+            }
+            continue 'streams; // nothing to do after all
         };
 
         let ids: Vec<i64> = files.iter().map(|f| f.file_id).collect();
         tx.execute(
             "UPDATE files_ledger SET status = 'processing', lease_gen = $2, started_at = now(),
                  attempts = attempts + 1, updated_at = now() WHERE id = ANY($1)",
-            &[&ids, &gen],
+            &[&ids, &generation],
         )
         .await?;
         let ttl = cfg.leases.ttl_seconds as f64;
@@ -191,7 +194,7 @@ pub async fn acquire(st: &AppState, req: &LeaseRequest) -> Result<Vec<Lease>> {
             "UPDATE streams SET lease_owner = $2, lease_gen = $3, lease_kind = $4,
                  lease_expires = now() + make_interval(secs => $5), leased_at = now(), updated_at = now()
              WHERE interface_id = $1",
-            &[&iface, &req.worker_id, &gen, &kind, &ttl],
+            &[&iface, &req.worker_id, &generation, &kind, &ttl],
         )
         .await?;
         let sessions_index_prefix = match (cfg.index_mode, group_no) {
@@ -202,7 +205,7 @@ pub async fn acquire(st: &AppState, req: &LeaseRequest) -> Result<Vec<Lease>> {
             stream: iface.clone(),
             interface: iface,
             node: r.get(7),
-            gen,
+            generation,
             kind: kind.into(),
             ttl_seconds: cfg.leases.ttl_seconds,
             checkpoint_ref,
@@ -221,7 +224,7 @@ pub async fn acquire(st: &AppState, req: &LeaseRequest) -> Result<Vec<Lease>> {
     tx.commit().await?;
     for l in &leases {
         inc(&st.metrics.leases_granted);
-        tracing::info!(stream = %l.stream, gen = l.gen, kind = %l.kind, files = l.files.len(),
+        tracing::info!(stream = %l.stream, generation = l.generation, kind = %l.kind, files = l.files.len(),
                        worker = %req.worker_id, "lease granted");
     }
     Ok(leases)
@@ -298,7 +301,8 @@ async fn select_batch(
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HeartbeatRequest {
-    pub gen: i64,
+    #[serde(rename = "gen")]
+    pub generation: i64,
     pub worker_id: Option<String>,
 }
 
@@ -310,18 +314,18 @@ pub async fn heartbeat(st: &AppState, stream: &str, req: &HeartbeatRequest) -> R
             "UPDATE streams SET lease_expires = now() + make_interval(secs => $3)
              WHERE interface_id = $1 AND lease_gen = $2 AND lease_owner IS NOT NULL
                AND ($4::text IS NULL OR lease_owner = $4)",
-            &[&stream, &req.gen, &ttl, &req.worker_id],
+            &[&stream, &req.generation, &ttl, &req.worker_id],
         )
         .await?;
     if n == 0 {
-        return Err(stale(st, stream, req.gen));
+        return Err(stale(st, stream, req.generation));
     }
     Ok(json!({"ok": true, "ttl_seconds": st.cfg.leases.ttl_seconds}))
 }
 
-fn stale(st: &AppState, stream: &str, gen: i64) -> Error {
+fn stale(st: &AppState, stream: &str, generation: i64) -> Error {
     inc(&st.metrics.lease_stale_rejections);
-    Error::Conflict(format!("lease generation {gen} for stream {stream} is not current"))
+    Error::Conflict(format!("lease generation {generation} for stream {stream} is not current"))
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -350,7 +354,8 @@ pub struct DeadLetter {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CompleteRequest {
-    pub gen: i64,
+    #[serde(rename = "gen")]
+    pub generation: i64,
     pub worker_id: Option<String>,
     #[serde(default)]
     pub files: Vec<FileResult>,
@@ -391,15 +396,15 @@ pub async fn complete(st: &AppState, stream: &str, req: &CompleteRequest) -> Res
     let mut c = st.pool.get().await?;
     let tx = c.transaction().await?;
     let s = lock_stream(&tx, stream).await?;
-    if s.owner.is_none() || s.gen != req.gen || req.worker_id.as_ref().is_some_and(|w| Some(w) != s.owner.as_ref()) {
-        return Err(stale(st, stream, req.gen));
+    if s.owner.is_none() || s.generation != req.generation || req.worker_id.as_ref().is_some_and(|w| Some(w) != s.owner.as_ref()) {
+        return Err(stale(st, stream, req.generation));
     }
     let kind = s.kind.clone().unwrap_or_else(|| "ingest".into());
     let batch_final = tx
         .query_one(
             "SELECT EXISTS (SELECT 1 FROM files_ledger WHERE interface_id = $1 AND status = 'processing'
                             AND lease_gen = $2 AND final)",
-            &[&stream, &req.gen],
+            &[&stream, &req.generation],
         )
         .await?
         .get::<_, bool>(0);
@@ -438,7 +443,7 @@ pub async fn complete(st: &AppState, stream: &str, req: &CompleteRequest) -> Res
                     &f.arkime_file_num,
                     &error,
                     &terminal,
-                    &req.gen,
+                    &req.generation,
                 ],
             )
             .await?;
@@ -453,7 +458,7 @@ pub async fn complete(st: &AppState, stream: &str, req: &CompleteRequest) -> Res
         .execute(
             "UPDATE files_ledger SET status = 'queued', lease_gen = NULL, updated_at = now()
              WHERE interface_id = $1 AND status = 'processing' AND lease_gen = $2",
-            &[&stream, &req.gen],
+            &[&stream, &req.generation],
         )
         .await?;
     for d in &req.deadletters {
@@ -516,14 +521,15 @@ pub async fn complete(st: &AppState, stream: &str, req: &CompleteRequest) -> Res
     .await?;
     tx.commit().await?;
     inc(&st.metrics.completes);
-    tracing::info!(stream, gen = req.gen, files = updated, returned, state = %req.state, "lease completed");
+    tracing::info!(stream, generation = req.generation, files = updated, returned, state = %req.state, "lease completed");
     Ok(json!({"ok": true, "files_updated": updated, "files_returned": returned, "state": req.state}))
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReleaseRequest {
-    pub gen: i64,
+    #[serde(rename = "gen")]
+    pub generation: i64,
     pub worker_id: Option<String>,
     /// e.g. `shutdown`, `error`, `budget_exhausted` (promotes the stream to the next class).
     pub reason: String,
@@ -536,13 +542,13 @@ pub async fn release(st: &AppState, stream: &str, req: &ReleaseRequest) -> Resul
     let mut c = st.pool.get().await?;
     let tx = c.transaction().await?;
     let s = lock_stream(&tx, stream).await?;
-    if s.owner.is_none() || s.gen != req.gen || req.worker_id.as_ref().is_some_and(|w| Some(w) != s.owner.as_ref()) {
-        return Err(stale(st, stream, req.gen));
+    if s.owner.is_none() || s.generation != req.generation || req.worker_id.as_ref().is_some_and(|w| Some(w) != s.owner.as_ref()) {
+        return Err(stale(st, stream, req.generation));
     }
     tx.execute(
         "UPDATE files_ledger SET status = 'queued', lease_gen = NULL, updated_at = now()
          WHERE interface_id = $1 AND status = 'processing' AND lease_gen = $2",
-        &[&stream, &req.gen],
+        &[&stream, &req.generation],
     )
     .await?;
     if req.checkpoint_ref.is_some() {
@@ -586,13 +592,13 @@ pub async fn release(st: &AppState, stream: &str, req: &ReleaseRequest) -> Resul
     if promoted {
         inc(&st.metrics.promotions);
     }
-    tracing::info!(stream, gen = req.gen, reason = %req.reason, class = %class, promoted, "lease released");
+    tracing::info!(stream, generation = req.generation, reason = %req.reason, class = %class, promoted, "lease released");
     Ok(json!({"ok": true, "class": class, "promoted": promoted}))
 }
 
 struct LockedStream {
     owner: Option<String>,
-    gen: i64,
+    generation: i64,
     kind: Option<String>,
     reparse_job: Option<i64>,
     finalize_job: Option<i64>,
@@ -609,7 +615,7 @@ async fn lock_stream(tx: &Transaction<'_>, stream: &str) -> Result<LockedStream>
         .ok_or_else(|| Error::NotFound(format!("stream {stream}")))?;
     Ok(LockedStream {
         owner: r.get(0),
-        gen: r.get(1),
+        generation: r.get(1),
         kind: r.get(2),
         reparse_job: r.get(3),
         finalize_job: r.get(4),
