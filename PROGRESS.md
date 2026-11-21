@@ -16,6 +16,10 @@
 - Windows group: `smb`, `dcerpc` (+ "dcerpc" sub-parser registry of interface UUIDs), `krb5`, `ldap`, `rdp` (+ rdpudp),
   `tds`, `mysql`, `postgresql`, `oracle`; shared helpers `parsers/util/asn1.rs` (BER + `Bsb` cursor + parse_time)
   and `parsers/util/ntlm.rs` (NTLMSSP decode, base64 variant, UCS-2/UTF-16LE conversion).
+- ICS group: `modbus`, `bacnet`, `enip` (+ `cip` protocol), `dnp3`, `s7comm` (+ `s7comm-plus`), `synchrophasor`,
+  `c1222`, `opcua`, `mqtt`, `adb`; shared helper `parsers/util/bsb.rs` (BSB reader with C error semantics);
+  named-function registry `ParserInit::add_named_func` / `parsers::call_named_func` (opcua -> "tls_process_single_certificate").
+  ARP/ES-IS/IS-IS/OSPF/IGMP/PIM/LLDP/XID/ESP/AH were already complete in the core (no separate parser files).
 - CLI `--tests` output, multiple `-r` files as one stream; `scripts/parity.sh`.
 - Tests: reader, JSON escaping, session ids, decode, gmtime; fuzz-style garbled/truncated corpus test; multi-file stream test.
 
