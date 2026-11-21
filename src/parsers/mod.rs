@@ -558,6 +558,7 @@ register_parsers! {
     dns,
     gtp,
     misc,
+    smtp,
 }
 
 /// Initialise every enabled parser (respecting `disableParsers`).
