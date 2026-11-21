@@ -426,6 +426,10 @@ impl EsSink {
         let bytes = body.map(|b| serde_json::to_vec(b).expect("serialise json"));
         self.inner.request_json(method, path, bytes.as_deref())
     }
+    /// Like `request_json` with a pre-serialised body (e.g. NDJSON for `/_bulk`).
+    pub fn request_raw(&self, method: &str, path: &str, body: &[u8]) -> Result<JsonReply> {
+        self.inner.request_json(method, path, Some(body))
+    }
     pub fn get_json(&self, path: &str) -> Result<JsonReply> {
         self.request_json("GET", path, None)
     }
