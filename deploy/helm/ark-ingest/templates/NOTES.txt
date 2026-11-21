@@ -1,0 +1,17 @@
+ark-ingest {{ .Chart.AppVersion }} installed as {{ include "ark.fullname" . }}.
+
+Coordinator API:
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "ark.fullname" . }}-coordinator {{ .Values.coordinator.service.port }}
+  curl -s localhost:{{ .Values.coordinator.service.port }}/v1/status
+  curl -s -XPOST localhost:{{ .Values.coordinator.service.port }}/v1/files \
+       -d '{"interface":"if1","path":"{{ .Values.sharedFs.incomingDir }}/if1/file.pcap"}'
+{{- if .Values.worker.placeholder }}
+
+NOTE: worker.placeholder=true - worker pods idle (the lease-driven `ark-ingest worker` mode is not
+implemented yet). Set worker.placeholder=false once it is.
+{{- end }}
+{{- if .Values.viewer.enabled }}
+
+Viewer:
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "ark.fullname" . }}-viewer {{ .Values.viewer.service.port }}
+{{- end }}
