@@ -26,6 +26,9 @@
   (Arkime's tests/plugins/python*.py on the python.t pcaps, plus 4 own parsers in `oracle/python/plugins`).
 - `cargo test --test python_host`: python.t assertions + hazard script (`tests/python/pyhazard.py`).
 - Python heap accounting (`python::python_heap_bytes()`, final `python:` stats line on stdout).
+- Quick single runs on bench-data/mixed.pcap (481 MB, 2-core box shared with other jobs, wall time noisy):
+  Python off: user 7.88 s, RSS 86.9 MB; trivial TCP "GET " classifier (20k calls): user 8.01 s (+1.6%), RSS 95.5 MB
+  (+8.6 MB, Python heap 3.75 MB); worst case parser on every TCP/UDP session (210k calls): user 9.26 s (+17%), RSS 94.8 MB.
 - Next: `per-shard-subinterpreters` / `free-threaded` modes, getters of ported parsers (dns.host, cert.alt).
 
 ## Parity (198 corpus pcaps, 905 golden sessions)
