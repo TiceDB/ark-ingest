@@ -320,6 +320,8 @@ pub struct Session {
     pub pq_ops: Vec<(usize, Option<u64>)>,
     /// Session is (possibly) present in a priority queue.
     pub in_pq: bool,
+    /// Opaque per-session state owned by an extension (the Python host); dropped with the session.
+    pub ext: Option<Box<dyn std::any::Any + Send>>,
 }
 
 impl Session {
@@ -381,6 +383,7 @@ impl Session {
             want_tcpq: false,
             pq_ops: Vec::new(),
             in_pq: false,
+            ext: None,
         }
     }
 

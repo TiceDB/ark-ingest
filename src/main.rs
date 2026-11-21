@@ -4,7 +4,7 @@ use ark_ingest::config::Config;
 use ark_ingest::engine::{Engine, TestsSink};
 
 fn usage() -> ! {
-    eprintln!("usage: ark-ingest [--tests] -c <arkime.ini> [-n <node>] -r <file> [-r <file> ...]");
+    eprintln!("usage: ark-ingest [--tests] -c <arkime.ini> [-n <node>] [-o key=value ...] -r <file> [-r <file> ...]");
     exit(2);
 }
 
@@ -14,6 +14,7 @@ fn main() {
     let mut node = "test".to_string();
     let mut files = Vec::new();
     let mut tests = false;
+    let mut overrides: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
@@ -26,6 +27,7 @@ fn main() {
             "-c" | "--config" => cfg_path = Some(val()),
             "-n" | "--node" => node = val(),
             "-r" | "--pcapfile" => files.push(val()),
+            "-o" | "--option" => overrides.push(val()),
             "-h" | "--help" => usage(),
             o => {
                 eprintln!("unknown option {o}");
@@ -38,13 +40,25 @@ fn main() {
     if files.is_empty() {
         usage();
     }
-    let text = match std::fs::read_to_string(&cfg_path) {
+    let mut text = match std::fs::read_to_string(&cfg_path) {
         Ok(t) => t,
         Err(e) => {
             eprintln!("ERROR - can't read {cfg_path}: {e}");
             exit(1);
         }
     };
+    // `-o key=value` overrides everything (like Arkime): appended to the node section, which wins.
+    if !overrides.is_empty() {
+        text.push_str(&format!("\n[{node}]\n"));
+        for o in &overrides {
+            if !o.contains('=') {
+                eprintln!("ERROR - -o requires key=value, got '{o}'");
+                exit(1);
+            }
+            text.push_str(o);
+            text.push('\n');
+        }
+    }
     let cfg = match Config::from_text(&text, &node) {
         Ok(c) => c,
         Err(e) => {
@@ -72,4 +86,7 @@ fn main() {
     }
     engine.finish(&mut sink);
     sink.finish();
+    if let Some(line) = ark_ingest::engine::python_finish() {
+        println!("{line}");
+    }
 }
