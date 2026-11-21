@@ -1,0 +1,19 @@
+{{- if .Values.serviceMonitor.enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ include "ark.fullname" . }}-coordinator
+  labels:
+    {{- include "ark.labels" (dict "ctx" . "component" "coordinator") | nindent 4 }}
+    {{- with .Values.serviceMonitor.labels }}{{ toYaml . | nindent 4 }}{{ end }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "ark.selectorLabels" (dict "ctx" . "component" "coordinator") | nindent 6 }}
+  endpoints:
+    # Every replica serves identical DB-derived gauges; counters are per replica.
+    - port: http
+      path: /metrics
+      interval: {{ .Values.serviceMonitor.interval }}
+      scrapeTimeout: {{ .Values.serviceMonitor.scrapeTimeout }}
+{{- end }}
