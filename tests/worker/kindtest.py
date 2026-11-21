@@ -17,6 +17,7 @@ CTX = f"kind-{os.environ.get('CLUSTER', 'ark')}"
 DATA = os.environ.get('ARK_KIND_DATA', '/var/lib/ark-kind/data')
 KUBE = os.path.expanduser('~/.kube/kind-ark.yaml')
 PREFIX = 'wkkind'
+TAG = os.environ.get('KIND_TAG', 'q')
 
 
 def k(*a, **kw):
@@ -32,16 +33,20 @@ def pf(target, local, remote):
 
 def main():
     n_if, files_per = 20, 3
-    d = f'{W.DATA}/multi'
+    d = f'{W.DATA}/kind-{TAG}'  # content differs per tag (the ledger dedups globally)
+    base_mb = 120 * (ord(TAG) - ord('q')) % 360
+    os.makedirs(d, exist_ok=True)
     ifs = []
     for i in range(n_if):
         src = f'{d}/if{i:02d}.pcap'
         if not os.path.exists(src):
-            W.sh(sys.executable, W.MK, 'slice', '/home/ubuntu/bench-data/mixed.pcap', src, '1.5', str(20 + i * 1.5))
+            W.sh(sys.executable, W.MK, 'slice', '/home/ubuntu/bench-data/mixed.pcap', src, '6', str(base_mb + i * 6))
             W.sh(sys.executable, W.MK, 'split', src, f'{d}/if{i:02d}-p', str(files_per))
-        ifs.append((f'k{i:02d}', src, sorted(glob.glob(f'{d}/if{i:02d}-p*.pcap'))))
-    # ground truth: one local worker, unsplit files
-    ref = W.Env('kindref', 'wkkref')
+        ifs.append((f'{TAG}{i:02d}', src, sorted(glob.glob(f'{d}/if{i:02d}-p*.pcap'))))
+    # ground truth: one local worker with the cluster's worker config, unsplit files
+    cfg = k('exec', 'deploy/ark-ingest-worker-standard', '--', 'sh', '-c', 'cat $ARK_CONFIG').stdout
+    cfg = '\n'.join(l for l in cfg.splitlines() if not l.startswith(('elasticsearch=', 'prefix=', 'pcapDir=', 'deadLetterDir=')))
+    ref = W.Env('kindref', 'wkkref', base_ini=cfg)
     try:
         for name, src, _ in ifs:
             ref.submit(name, src, final=True)
@@ -67,15 +72,23 @@ def main():
                                                            'final': h == len(parts) - 1})
                 assert r.status_code in (200, 201), r.text
         W.log('kind: 60 files registered')
-        time.sleep(8)
-        pods = [l.split()[0] for l in k('get', 'pod', '-l', 'app.kubernetes.io/component=worker', '--no-headers').stdout.splitlines()]
-        victim = random.Random(1).choice(pods)
+        victim, t0 = None, time.time()
+        while victim is None and time.time() - t0 < 120:
+            pods = [l.split()[0] for l in k('get', 'pod', '-l', 'ark-ingest/class=standard', '--no-headers').stdout.splitlines()]
+            for p in pods:
+                lg = k('logs', p).stdout
+                last = lg.rsplit(f'INFO - lease {TAG}', 1)
+                if len(last) == 2 and 'batch complete' not in last[1]:
+                    victim = p  # inside a lease of this run
+                    break
+            time.sleep(0.2)
         W.log(f'kind: killing {victim} (force, no grace)')
         k('delete', 'pod', victim, '--grace-period=0', '--force')
         t0 = time.time()
         while time.time() - t0 < 1800:
             files = requests.get(f'{url}/v1/files?limit=10000').json()['files']
-            mine = [f for f in files if f['interface'].startswith('k') and f['interface'] != 'kindtest' and f['interface'] != 'kindsmall']
+            names = {n for n, _, _ in ifs}
+            mine = [f for f in files if f['interface'] in names]
             ifaces = [requests.get(f'{url}/v1/interfaces/{n}').json().get('stream', {}) for n, _, _ in ifs]
             if all(f['status'] == 'done' for f in mine) and len(mine) == n_if * files_per and \
                     all(s.get('state') == 'finalized' and not s.get('lease_owner') for s in ifaces):
@@ -98,10 +111,10 @@ def main():
         vport = W.free_port()
         vpf = pf('svc/ark-ingest-viewer', vport, 8005)
         try:
-            r = requests.get(f'http://127.0.0.1:{vport}/api/sessions', params={'date': -1, 'length': 1, 'expression': 'node == if-k00'},
+            r = requests.get(f'http://127.0.0.1:{vport}/api/sessions', params={'date': -1, 'length': 1, 'expression': f'node == if-{TAG}00'},
                              auth=HTTPDigestAuth('admin', 'admin'), timeout=60)
             j = r.json()
-            n00 = sum(1 for s in got.values() if s['node'] == 'if-k00')
+            n00 = sum(1 for s in got.values() if s['node'] == f'if-{TAG}00')
             ok &= W.check('kind/viewer', r.ok and j.get('recordsFiltered') == n00, f'viewer recordsFiltered={j.get("recordsFiltered")} es={n00}')
             sid = j['data'][0]['id'] if j.get('data') else None
             if sid:
@@ -112,6 +125,7 @@ def main():
             vpf.terminate()
         logs = k('logs', '-l', 'app.kubernetes.io/component=worker', '--tail=-1', '--prefix').stdout
         W.log('kind: worker log summary: restored=%d completed=%d fenced=%d' % (logs.count('restored'), logs.count('batch complete'), logs.count('fenced')))
+        ok &= W.check('kind/killed-mid-lease', victim is not None, f'victim={victim}')
     finally:
         cpf.terminate()
     sys.exit(0 if ok else 1)
