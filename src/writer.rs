@@ -531,8 +531,15 @@ impl State {
 }
 
 impl PcapWriter for Storage {
+    /// Called by the engine's dispatcher at an input's first packet (stream-order numbering of
+    /// in-place files). Inputs rewritten from the start get no in-place files doc.
     fn file_num(&mut self, file_idx: u32, ts_sec: i64, ts_usec: i64) -> u32 {
-        self.st().inplace.file_num(file_idx, ts_sec, ts_usec)
+        let mut st = self.st();
+        let rewrite = st.inputs.get(file_idx as usize).map(|i| i.rewrite).unwrap_or(st.mode == StorageMode::Rewrite);
+        if rewrite {
+            return 0;
+        }
+        st.inplace.file_num(file_idx, ts_sec, ts_usec)
     }
     fn write(&mut self, p: &Packet) -> Written {
         self.st().write(p)

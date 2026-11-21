@@ -26,6 +26,7 @@ const S5_CONN_REPLY: u8 = 6;
 const S5_CONN_DATA: u8 = 7;
 
 #[derive(Clone, Default)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Socks {
     user: Option<Vec<u8>>,
     host: Option<Vec<u8>>,
@@ -235,6 +236,7 @@ fn classify5(s: &mut Session, data: &[u8], which: usize, _uw: &'static str) {
 }
 
 pub fn init(c: &mut ParserInit) {
+    crate::spill::register_parser::<Socks>();
     let fl = &mut *c.fields;
     let ip = fl.define("socks", "ip", "ip.socks", "IP", "socks.ip", "SOCKS destination IP", Ip, IPPRE);
     let host = fl.define("socks", "lotermfield", "host.socks", "Socks Hostname", "socks.host", "SOCKS destination host", Str, 0);

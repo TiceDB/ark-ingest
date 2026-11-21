@@ -251,6 +251,7 @@ fn parse(s: &mut Session, data: &[u8]) {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Krb5Udp;
 impl Parser for Krb5Udp {
     fn parse(&mut self, s: &mut Session, data: &[u8], _which: usize) -> ParserRc {
@@ -270,6 +271,7 @@ fn udp_classify(s: &mut Session, d: &[u8], _w: usize, _uw: &'static str) {
 }
 
 #[derive(Default)]
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Krb5Tcp {
     pb: ParserBuf,
 }
@@ -314,6 +316,8 @@ fn tcp_classify(s: &mut Session, d: &[u8], _w: usize, _uw: &'static str) {
 }
 
 pub fn init(c: &mut ParserInit) {
+    crate::spill::register_parser::<Krb5Udp>();
+    crate::spill::register_parser::<Krb5Tcp>();
     let r = &mut *c.fields;
     let realm = r.define("krb5", "termfield", "krb5.realm", "Realm", "krb5.realm", "Kerberos 5 Realm", StrGHash, CNT);
     let cname = r.define("krb5", "termfield", "krb5.cname", "cname", "krb5.cname", "Kerberos 5 cname", StrGHash, CNT);

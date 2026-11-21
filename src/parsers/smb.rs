@@ -49,6 +49,7 @@ const SMB2_FLAGS_SERVER_TO_REDIR: u16 = 0x0001;
 
 /// `SMBInfo_t` (plain data).
 #[derive(Clone, Default)]
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Smb {
     buf: [Vec<u8>; 2],
     remlen: [u32; 2],
@@ -561,6 +562,7 @@ fn nbss_classify(s: &mut Session, d: &[u8], _w: usize, _uw: &'static str) {
 }
 
 pub fn init(c: &mut ParserInit) {
+    crate::spill::register_parser::<Smb>();
     let r = &mut *c.fields;
     let share = r.define("smb", "termfield", "smb.share", "Share", "smb.share", "SMB shares connected to", StrHash, CNT);
     let fname = r.define("smb", "termfield", "smb.fn", "Filename", "smb.filename", "SMB files opened, created, deleted", StrHash, CNT);

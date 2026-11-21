@@ -15,6 +15,7 @@ fn isprint(c: u8) -> bool {
 
 /// `Info_t`
 #[derive(Clone, Default)]
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Mysql {
     version: Option<Vec<u8>>,
     ssl: bool,
@@ -87,6 +88,7 @@ fn classify(s: &mut Session, d: &[u8], which: usize, _uw: &'static str) {
 }
 
 pub fn init(c: &mut ParserInit) {
+    crate::spill::register_parser::<Mysql>();
     c.tcp("mysql", "", 1, b"\x00\x00\x00\x0a", classify);
     let r = &mut *c.fields;
     let user = r.define("mysql", "lotermfield", "mysql.user", "User", "mysql.user", "MySQL user name", Str, LINKED_SESSIONS);

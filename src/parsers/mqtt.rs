@@ -190,6 +190,7 @@ fn parse_publish(s: &mut Session, buf: &[u8], buf_max: usize, pos: usize, fl: u8
     Publish::Skip(consumed + (rl as usize - needed))
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Mqtt {
     pb: ParserBuf,
 }
@@ -308,6 +309,7 @@ fn classify(s: &mut Session, d: &[u8], _w: usize, _uw: &'static str) {
 }
 
 pub fn init(c: &mut ParserInit) {
+    crate::spill::register_parser::<Mqtt>();
     let r = &mut *c.fields;
     let (t, fl) = (FieldType::StrGHash, flags::CNT);
     let g = "mqtt";

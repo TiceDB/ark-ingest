@@ -88,9 +88,12 @@ fn run(dir: &std::path::Path, method: &str, extra: &str, inputs: &[String]) -> R
     st.set_write_files(true);
     let mut e = Engine::new(cfg).unwrap();
     e.keep_oversize = st.keeps_oversize();
-    e.shard.writer = Some(Box::new(st.clone()));
-    e.shard.doc_ctx = DocCtx::new(IdMode::Deterministic, "rw", true);
-    e.shard.doc_ctx.provenance = inputs.iter().map(|_| [7u8; 32]).collect();
+    let st2 = st.clone();
+    let wf: ark_ingest::engine::WriterFactory = Arc::new(move || Box::new(st2.clone()));
+    e.set_output(Some(wf), DocCtx::new(IdMode::Deterministic, "rw", true));
+    for _ in inputs {
+        e.add_provenance([7u8; 32]);
+    }
     let mut sink = VecSink::default();
     for (i, f) in inputs.iter().enumerate() {
         {
@@ -100,6 +103,7 @@ fn run(dir: &std::path::Path, method: &str, extra: &str, inputs: &[String]) -> R
         }
         st.set_input(i as u32, sniff_input(f));
         e.file(f, i as u32, &mut sink).unwrap();
+        e.sync(&mut sink);
         st.finish_input(i as u32).unwrap();
     }
     e.finish(&mut sink);

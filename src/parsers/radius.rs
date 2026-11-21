@@ -32,6 +32,7 @@ fn code_name(c: u8) -> Option<&'static str> {
     })
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Radius;
 
 impl Parser for Radius {
@@ -107,6 +108,7 @@ fn classify(s: &mut Session, d: &[u8], _w: usize, _uw: &'static str) {
 }
 
 pub fn init(c: &mut ParserInit) {
+    crate::spill::register_parser::<Radius>();
     // category: user
     let user = c.fields.define("radius", "termfield", "radius.user", "User", "radius.user", "RADIUS user", FieldType::StrGHash, 0);
     let mac = c.fields.define("radius", "lotermfield", "radius.mac", "MAC", "radius.mac", "RADIUS MAC", FieldType::StrGHash, flags::CNT);

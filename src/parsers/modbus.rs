@@ -18,6 +18,7 @@ static FIELDS: OnceLock<F> = OnceLock::new();
 
 const HEADER_LEN: usize = 7;
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Modbus {
     pb: ParserBuf,
 }
@@ -86,6 +87,7 @@ fn classify(s: &mut Session, d: &[u8], _w: usize, _uw: &'static str) {
 }
 
 pub fn init(c: &mut ParserInit) {
+    crate::spill::register_parser::<Modbus>();
     c.port("modbus", "", 502, PORT_TCP, classify);
     let r = &mut *c.fields;
     let unit_id = r.define("modbus", "integer", "modbus.unitid", "Modbus Unit ID", "modbus.unitid", "Modbus Unit ID", FieldType::Int, 0);

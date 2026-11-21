@@ -29,7 +29,9 @@ pub enum ParserRc {
 }
 
 /// Per-session protocol parser state. `which` is the direction (0 = client/src, 1 = server/dst).
-pub trait Parser: Send {
+/// Parser state is spillable when its type derives `serde::{Serialize, Deserialize}` and `init` calls
+/// `crate::spill::register_parser::<T>()` (see ARCHITECTURE.md "Spillable parser state").
+pub trait Parser: std::any::Any + Send {
     fn parse(&mut self, s: &mut Session, data: &[u8], which: usize) -> ParserRc;
     /// Called before every save (`final == false` for mid-saves).
     fn save(&mut self, _s: &mut Session, _final: bool) {}
@@ -98,7 +100,7 @@ impl Session {
     /// Called from inside `Parser::parse`: once `parse` returns, the calling parser is freed and its slot is
     /// taken by `new` (`arkime_parsers_replace`), or deactivated when `new` is None.
     pub fn replace_current_parser(&mut self, new: ParserReplace) {
-        self.parser_replace = Some(new);
+        self.parser_replace = Some(Box::new(new));
     }
 
     /// Mutable access to a registered parser of a concrete type (for cross-parser hooks).
@@ -120,7 +122,7 @@ impl Session {
                 continue;
             };
             let rc = p.parse(self, data, which);
-            if let Some(r) = self.parser_replace.take() {
+            if let Some(r) = self.parser_replace.take().map(|b| *b) {
                 p.free(self);
                 match r {
                     Some((name, np)) => {
@@ -513,6 +515,7 @@ pub fn classify_sctp(s: &mut Session, proto: u32, data: &[u8], which: usize) {
 
 /// `ArkimeParserBuf_t`: per-direction reassembly buffer for framed protocols.
 #[derive(Clone)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct ParserBuf {
     pub buf: [Vec<u8>; 2],
     pub skipping: [usize; 2],

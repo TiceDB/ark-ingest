@@ -36,10 +36,14 @@ pub mod flags {
     pub const ECS_CNT: u32 = 0x0100;
     pub const IPPRE: u32 = 0x0200;
     pub const DIFF_FROM_LAST: u32 = 0x0400;
+    /// ark-ingest only (never written anywhere): single-value instances of this field are shared
+    /// between sessions (per-thread interner) instead of being allocated per session. Use for
+    /// low-cardinality values (MACs, OUIs, TTLs, protocol names, method/version strings).
+    pub const INTERN: u32 = 0x0001_0000;
 }
 
 /// Index of a field in the registry. `FieldId::NONE` (e.g. returned for fake fields) is ignored by all add functions.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct FieldId(pub i32);
 
 impl Default for FieldId {
@@ -57,7 +61,8 @@ impl FieldId {
 }
 
 /// Serializer for OBJECT fields (dns, cert, ...). Implementations append the JSON object (including braces).
-pub trait FieldObject: Send {
+/// Objects are spillable when the type derives serde and is registered with `crate::spill::register_object::<T>()`.
+pub trait FieldObject: std::any::Any + Send {
     /// Equality/dedup key (Arkime's object hash+cmp).
     fn key(&self) -> Vec<u8>;
     /// Append the JSON representation of this object.
@@ -132,6 +137,8 @@ pub struct FieldRegistry {
     by_exp: HashMap<String, usize>,
     /// Positions sorted by db_full (strcmp), the JSON emission order.
     pub sorted: Vec<usize>,
+    /// Position -> index in `sorted`.
+    pub rank: Vec<u32>,
     pub protocol: FieldId,
     pub tags: FieldId,
     pub user: FieldId,
@@ -193,6 +200,7 @@ impl FieldRegistry {
             None => (None, db.to_string()),
         };
         let pos = self.infos.len();
+        assert!(pos < u16::MAX as usize, "too many fields");
         self.infos.push(FieldInfo {
             expression: expression.to_string(),
             db_full: db.to_string(),
@@ -285,7 +293,12 @@ impl FieldRegistry {
     pub fn finalize(&mut self) {
         let mut v: Vec<usize> = (0..self.infos.len()).collect();
         v.sort_by(|a, b| self.infos[*a].db_full.as_bytes().cmp(self.infos[*b].db_full.as_bytes()));
+        let mut rank = vec![0u32; v.len()];
+        for (r, &p) in v.iter().enumerate() {
+            rank[p] = r as u32;
+        }
         self.sorted = v;
+        self.rank = rank;
     }
 }
 
@@ -418,10 +431,41 @@ pub enum FieldVal {
 
 pub struct Field {
     pub json_size: u32,
+    /// Registry position (`FieldId.0`) of this field.
+    pub(crate) pos: u16,
     pub val: FieldVal,
 }
 
 impl Field {
+    pub fn new(pos: usize, json_size: u32, val: FieldVal) -> Field {
+        Field { json_size, pos: pos as u16, val }
+    }
+
+    /// Registry position of this field.
+    pub fn pos(&self) -> usize {
+        self.pos as usize
+    }
+
+    /// Copy of a non-object field (objects are never shared, so they are never copied).
+    fn clone_value(&self) -> Field {
+        let val = match &self.val {
+            FieldVal::Int(x) => FieldVal::Int(*x),
+            FieldVal::Str(x) => FieldVal::Str(x.clone()),
+            FieldVal::Float(x) => FieldVal::Float(*x),
+            FieldVal::Ip(x) => FieldVal::Ip(*x),
+            FieldVal::IntArray(x) => FieldVal::IntArray(x.clone()),
+            FieldVal::StrArray(x) => FieldVal::StrArray(x.clone()),
+            FieldVal::StrHash(x) => FieldVal::StrHash(x.clone()),
+            FieldVal::StrGHash(x) => FieldVal::StrGHash(x.clone()),
+            FieldVal::IntHash(x) => FieldVal::IntHash(x.clone()),
+            FieldVal::FloatArray(x) => FieldVal::FloatArray(x.clone()),
+            FieldVal::FloatGHash(x) => FieldVal::FloatGHash(x.clone()),
+            FieldVal::IpGHash(x) => FieldVal::IpGHash(x.clone()),
+            FieldVal::Object(_) => unreachable!("object fields are never shared"),
+        };
+        Field { json_size: self.json_size, pos: self.pos, val }
+    }
+
     pub fn count(&self) -> usize {
         match &self.val {
             FieldVal::Int(_) | FieldVal::Str(_) | FieldVal::Ip(_) | FieldVal::Float(_) => 1,
@@ -448,5 +492,227 @@ pub fn c_strndup(s: &[u8]) -> Vec<u8> {
     match memchr::memchr(0, s) {
         Some(n) => s[..n].to_vec(),
         None => s.to_vec(),
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// Per-session sparse field storage (PLAN §4.6.2): only fields that have values take space, values of
+// INTERN fields are shared copy-on-write between sessions.
+
+/// A shared, copy-on-write field. Shared instances only ever hold non-object values (objects are
+/// never interned), and are immutable while shared; that is what makes the Send/Sync impls sound.
+#[derive(Clone)]
+pub struct FieldRc(std::sync::Arc<Field>);
+
+// SAFETY: see the type documentation. A `FieldRc` holding an `Object` value always has a reference
+// count of 1 and is owned by exactly one session, which is used by one thread at a time.
+unsafe impl Send for FieldRc {}
+// SAFETY: as above; shared (count > 1) instances contain only plain data.
+unsafe impl Sync for FieldRc {}
+
+impl FieldRc {
+    pub fn new(f: Field) -> FieldRc {
+        FieldRc(std::sync::Arc::new(f))
+    }
+    /// Mutable access; copies a shared value first.
+    pub fn make_mut(&mut self) -> &mut Field {
+        if std::sync::Arc::get_mut(&mut self.0).is_none() {
+            let c = self.0.clone_value();
+            self.0 = std::sync::Arc::new(c);
+        }
+        std::sync::Arc::get_mut(&mut self.0).expect("unique")
+    }
+    pub fn is_shared(&self) -> bool {
+        std::sync::Arc::strong_count(&self.0) > 1
+    }
+}
+
+impl std::ops::Deref for FieldRc {
+    type Target = Field;
+    fn deref(&self) -> &Field {
+        &self.0
+    }
+}
+
+/// The fields of one session: entries sorted by registry position, exactly sized.
+#[derive(Default)]
+pub struct Fields(Box<[FieldRc]>);
+
+impl Fields {
+    pub fn new() -> Fields {
+        Fields(Box::new([]))
+    }
+    /// Number of fields that have values.
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    #[inline]
+    fn find(&self, pos: usize) -> Result<usize, usize> {
+        self.0.binary_search_by_key(&(pos as u16), |f| f.pos)
+    }
+    /// Values of the field at registry position `pos`.
+    #[inline]
+    pub fn get(&self, pos: usize) -> Option<&Field> {
+        self.find(pos).ok().map(|i| &*self.0[i])
+    }
+    /// Mutable values of the field at `pos` (copies a shared value first).
+    pub fn get_mut(&mut self, pos: usize) -> Option<&mut Field> {
+        let i = self.find(pos).ok()?;
+        Some(self.0[i].make_mut())
+    }
+    pub fn contains(&self, pos: usize) -> bool {
+        self.find(pos).is_ok()
+    }
+    /// Insert (or replace) a field.
+    pub fn insert(&mut self, f: FieldRc) {
+        match self.find(f.pos()) {
+            Ok(i) => self.0[i] = f,
+            Err(i) => {
+                let mut v = std::mem::take(&mut self.0).into_vec();
+                v.reserve_exact(1);
+                v.insert(i, f);
+                self.0 = v.into_boxed_slice();
+            }
+        }
+    }
+    /// Remove the field at `pos` (`arkime_field_free_one`).
+    pub fn remove(&mut self, pos: usize) -> Option<FieldRc> {
+        let i = self.find(pos).ok()?;
+        let mut v = std::mem::take(&mut self.0).into_vec();
+        let f = v.remove(i);
+        self.0 = v.into_boxed_slice();
+        Some(f)
+    }
+    /// Keep only the fields for which `keep` returns true.
+    pub fn retain(&mut self, mut keep: impl FnMut(&Field) -> bool) {
+        if self.0.iter().all(|f| keep(f)) {
+            return;
+        }
+        let v: Vec<FieldRc> = std::mem::take(&mut self.0).into_vec().into_iter().filter(|f| keep(f)).collect();
+        self.0 = v.into_boxed_slice();
+    }
+    /// Fields in registry position order.
+    pub fn iter(&self) -> impl Iterator<Item = &Field> {
+        self.0.iter().map(|f| &**f)
+    }
+    /// Shared (interned) entries.
+    pub fn shared_count(&self) -> usize {
+        self.0.iter().filter(|f| f.is_shared()).count()
+    }
+}
+
+/// Per-thread interner of single-value fields.
+struct Interner {
+    map: std::collections::HashMap<Box<[u8]>, FieldRc>,
+    full: bool,
+}
+
+const INTERN_CAP: usize = 1 << 14;
+/// Longest value that is interned.
+pub const INTERN_MAX_VALUE: usize = 48;
+
+thread_local! {
+    static INTERNER: std::cell::RefCell<Interner> = std::cell::RefCell::new(Interner { map: std::collections::HashMap::new(), full: false });
+}
+
+/// Interning key of a one-value field: position, JSON size, value kind, utf8 flag, value bytes.
+pub(crate) struct InternKey {
+    buf: [u8; 8 + INTERN_MAX_VALUE],
+    len: usize,
+}
+
+impl InternKey {
+    pub(crate) fn new(pos: usize, json_size: u32, kind: u8, flag: u8, value: &[u8]) -> Option<InternKey> {
+        if value.len() > INTERN_MAX_VALUE {
+            return None;
+        }
+        let mut buf = [0u8; 8 + INTERN_MAX_VALUE];
+        buf[..2].copy_from_slice(&(pos as u16).to_le_bytes());
+        buf[2..6].copy_from_slice(&json_size.to_le_bytes());
+        buf[6] = kind;
+        buf[7] = flag;
+        buf[8..8 + value.len()].copy_from_slice(value);
+        Some(InternKey { buf, len: 8 + value.len() })
+    }
+    fn bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+/// Look up an interned field, or build it with `make` and intern it (when there is room).
+pub(crate) fn intern(key: &InternKey, make: impl FnOnce() -> Field) -> FieldRc {
+    let mut make = Some(make);
+    INTERNER
+        .try_with(|cell| {
+            let mut it = cell.borrow_mut();
+            if let Some(f) = it.map.get(key.bytes()) {
+                return f.clone();
+            }
+            let f = FieldRc::new(make.take().expect("once")());
+            if it.map.len() >= INTERN_CAP {
+                if it.full {
+                    return f;
+                }
+                // drop values no session uses any more
+                it.map.retain(|_, v| std::sync::Arc::strong_count(&v.0) > 1);
+                if it.map.len() >= INTERN_CAP / 2 {
+                    // mostly live high-cardinality values: stop interning new ones until the next sweep
+                    it.full = true;
+                    return f;
+                }
+            }
+            it.map.insert(key.bytes().into(), f.clone());
+            f
+        })
+        .unwrap_or_else(|_| FieldRc::new(make.take().expect("once")()))
+}
+
+/// Periodic maintenance: release interned values no session uses (call from the owning thread).
+pub fn intern_sweep() {
+    let _ = INTERNER.try_with(|cell| {
+        let mut it = cell.borrow_mut();
+        it.map.retain(|_, v| std::sync::Arc::strong_count(&v.0) > 1);
+        it.full = false;
+    });
+}
+
+/// Number of interned values on this thread.
+pub fn interned() -> usize {
+    INTERNER.try_with(|c| c.borrow().map.len()).unwrap_or(0)
+}
+
+/// Re-share a restored single-value field of an INTERN field (same key as when it was first added).
+pub(crate) fn reintern(f: Field) -> FieldRc {
+    let Some(info) = try_registry().and_then(|r| r.infos.get(f.pos())) else { return FieldRc::new(f) };
+    if info.flags & flags::INTERN == 0 || f.count() != 1 {
+        return FieldRc::new(f);
+    }
+    let (kind, flag, val): (FieldType, u8, Vec<u8>) = match &f.val {
+        FieldVal::Str(v) => (FieldType::Str, 0, v.clone()),
+        FieldVal::StrArray(a) => (FieldType::StrArray, 0, a[0].clone()),
+        FieldVal::StrHash(m) => {
+            let (k, u) = m.first().expect("one");
+            (FieldType::StrHash, *u as u8, k.clone())
+        }
+        FieldVal::StrGHash(m) => (FieldType::StrGHash, 0, m[0].clone()),
+        FieldVal::Int(i) => (FieldType::Int, 0, i.to_le_bytes().to_vec()),
+        FieldVal::IntArray(a) => (info.ftype, 0, a[0].to_le_bytes().to_vec()),
+        FieldVal::IntHash(s) => (info.ftype, 0, s[0].to_le_bytes().to_vec()),
+        FieldVal::Float(x) => (FieldType::Float, 0, x.to_bits().to_le_bytes().to_vec()),
+        FieldVal::FloatArray(a) => (FieldType::FloatArray, 0, a[0].to_bits().to_le_bytes().to_vec()),
+        FieldVal::FloatGHash(s) => (FieldType::FloatGHash, 0, s[0].to_le_bytes().to_vec()),
+        FieldVal::Ip(a) => (FieldType::Ip, 0, a.to_vec()),
+        FieldVal::IpGHash(s) => (FieldType::IpGHash, 0, s[0].to_vec()),
+        FieldVal::Object(_) => return FieldRc::new(f),
+    };
+    if kind != info.ftype {
+        return FieldRc::new(f);
+    }
+    match InternKey::new(f.pos(), f.json_size, kind as u8, flag, &val) {
+        Some(k) => intern(&k, || f),
+        None => FieldRc::new(f),
     }
 }
