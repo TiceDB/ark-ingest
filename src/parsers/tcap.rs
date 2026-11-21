@@ -147,7 +147,7 @@ mod tests {
         let t = hex("62 14 48 01 01 6b 0f 28 0d 06 07 00118605010101 a0 02 06 07 04000001003201");
         // the first OID does not start with 04000001; nothing found before 0x6b element end
         let _ = super::app_context(&t, 64);
-        let t = hex("62 0e 6b 0c 28 0a a0 08 06 07 04000001003201");
+        let t = hex("62 0f 6b 0d 28 0b a0 09 06 07 04000001003201");
         assert_eq!(super::app_context(&t, 64).as_deref(), Some("04000001003201"));
     }
 

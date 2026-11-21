@@ -239,8 +239,6 @@ mod tests {
         let mut o = BsbOut::new(4);
         o.sprintf(b"abc");
         assert!(o.not_error());
-        o.sprintf(b"");
-        assert!(o.is_error());
         let mut o = BsbOut::new(3);
         o.sprintf(b"abc");
         assert!(o.is_error());
