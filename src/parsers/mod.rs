@@ -37,6 +37,10 @@ pub trait Parser: Send {
     fn free(&mut self, _s: &mut Session) {}
 }
 
+/// A parser asking (from inside its `parse`) to be replaced in its own slot (`arkime_parsers_replace`),
+/// or with `None` to be unregistered while still reporting consumed bytes.
+pub type ParserReplace = Option<(&'static str, Box<dyn Parser>)>;
+
 pub struct ParserSlot {
     pub name: &'static str,
     /// Identity used by `register_parser_uw` (Arkime dedups on (func, uw)).
@@ -91,6 +95,12 @@ impl Session {
         }
     }
 
+    /// Called from inside `Parser::parse`: once `parse` returns, the calling parser is freed and its slot is
+    /// taken by `new` (`arkime_parsers_replace`), or deactivated when `new` is None.
+    pub fn replace_current_parser(&mut self, new: ParserReplace) {
+        self.parser_replace = Some(new);
+    }
+
     /// Mutable access to a registered parser of a concrete type (for cross-parser hooks).
     pub fn parser_mut(&mut self, name: &str) -> Option<&mut Box<dyn Parser>> {
         self.parsers.iter_mut().find(|s| s.active && s.name == name).and_then(|s| s.parser.as_mut())
@@ -110,6 +120,28 @@ impl Session {
                 continue;
             };
             let rc = p.parse(self, data, which);
+            if let Some(r) = self.parser_replace.take() {
+                p.free(self);
+                match r {
+                    Some((name, np)) => {
+                        self.parsers[i].name = name;
+                        self.parsers[i].parser = Some(np);
+                    }
+                    None => self.parsers[i].active = false,
+                }
+                let consumed = match rc {
+                    ParserRc::Consumed(n) => n,
+                    _ => 0,
+                };
+                if consumed > 0 {
+                    self.consumed[which & 1] = self.consumed[which & 1].wrapping_add(consumed as u8);
+                }
+                if consumed >= len {
+                    break;
+                }
+                i += 1;
+                continue;
+            }
             let consumed = match rc {
                 ParserRc::Unregister => {
                     p.free(self);
@@ -260,6 +292,13 @@ pub const PORT_SCTP: u32 = 0x30;
 /// Generic sub-parser callback signature (`arkime_parsers_register_sub`).
 pub type SubParserFn = fn(&mut Session, &'static str, &[u8], usize);
 
+/// Sub-parser that returns a parser result (`ArkimeParserFunc` registered with `arkime_parsers_register_sub`
+/// whose return value the caller propagates, e.g. m3ua -> tcap -> camel).
+pub type SubParserRcFn = fn(&mut Session, &'static str, &[u8], usize) -> ParserRc;
+
+/// `ArkimeParsersNamedFunc`: cross-parser hook called by name (`arkime_parsers_call_named_func`).
+pub type NamedFn = fn(&mut Session, &[u8]);
+
 /// Priority-queue callback (`ArkimePQ_cb`): fired once `timeout` seconds of packet time after the last upsert.
 pub type PqFn = fn(&mut Session, u64);
 
@@ -277,6 +316,10 @@ pub struct Classifiers {
     sctp_proto: HashMap<u32, ClassHead>,
     /// parser name -> key -> (callback, uw)
     pub subs: HashMap<String, HashMap<Vec<u8>, (SubParserFn, &'static str)>>,
+    /// parser name -> key -> (callback returning ParserRc, uw)
+    pub subs_rc: HashMap<String, HashMap<Vec<u8>, (SubParserRcFn, &'static str)>>,
+    /// named function -> callbacks (`arkime_parsers_add_named_func`)
+    pub named: HashMap<String, Vec<NamedFn>>,
 }
 
 /// Registration context handed to each parser's `init`.
@@ -343,6 +386,14 @@ impl ParserInit<'_> {
     pub fn register_sub(&mut self, parser: &str, key: &[u8], f: SubParserFn, uw: &'static str) {
         self.classifiers.subs.entry(parser.to_string()).or_default().insert(key.to_vec(), (f, uw));
     }
+    /// `arkime_parsers_register_sub` for sub-parsers whose return value the caller propagates.
+    pub fn register_sub_rc(&mut self, parser: &str, key: &[u8], f: SubParserRcFn, uw: &'static str) {
+        self.classifiers.subs_rc.entry(parser.to_string()).or_default().insert(key.to_vec(), (f, uw));
+    }
+    /// `arkime_parsers_add_named_func`
+    pub fn add_named_func(&mut self, name: &str, f: NamedFn) {
+        self.classifiers.named.entry(name.to_string()).or_default().push(f);
+    }
 }
 
 static CLASSIFIERS: OnceLock<Classifiers> = OnceLock::new();
@@ -358,6 +409,20 @@ fn cls() -> &'static Classifiers {
 /// Sub-parser table registered for `parser` (e.g. "http" path prefixes).
 pub fn subs(parser: &str) -> Option<&'static HashMap<Vec<u8>, (SubParserFn, &'static str)>> {
     cls().subs.get(parser)
+}
+
+/// Sub-parser lookup for `register_sub_rc` tables.
+pub fn sub_rc(parser: &str, key: &[u8]) -> Option<(SubParserRcFn, &'static str)> {
+    cls().subs_rc.get(parser).and_then(|t| t.get(key)).copied()
+}
+
+/// `arkime_parsers_call_named_func`: run every callback registered under `name` (no-op when none).
+pub fn call_named_func(name: &str, s: &mut Session, data: &[u8]) {
+    if let Some(v) = cls().named.get(name) {
+        for f in v {
+            f(s, data);
+        }
+    }
 }
 
 pub fn pqs() -> &'static [(u32, PqFn)] {
@@ -419,6 +484,7 @@ pub fn classify_sctp(s: &mut Session, proto: u32, data: &[u8], which: usize) {
 }
 
 /// `ArkimeParserBuf_t`: per-direction reassembly buffer for framed protocols.
+#[derive(Clone)]
 pub struct ParserBuf {
     pub buf: [Vec<u8>; 2],
     pub skipping: [usize; 2],
@@ -552,28 +618,58 @@ macro_rules! register_parsers {
     };
 }
 
+
 register_parsers! {
+    adb,
+    bacnet,
     bgp,
+    c1222,
+    camel,
     dcerpc,
     dhcp,
+    diameter,
+    dnp3,
     dns,
+    enip,
     ftp,
     gtp,
+    http,
+    http2,
     imap,
     irc,
+    isakmp,
     krb5,
     ldap,
+    m3ua,
     misc,
+    modbus,
+    mqtt,
     mysql,
     nbns,
+    nfs,
+    ntp,
+    opcua,
     oracle,
+    pana,
     pop3,
     postgresql,
+    ptp,
+    radius,
     rdp,
+    rpc,
+    s7comm,
+    sip,
     smb,
     smtp,
+    snmp,
+    socks,
     ssdp,
+    stun,
+    synchrophasor,
+    tcap,
     tds,
+    tftp,
+    websocket,
 }
 
 /// Initialise every enabled parser (respecting `disableParsers`).

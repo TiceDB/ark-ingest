@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 use indexmap::IndexSet;
 
 use super::util::bsb::Bsb;
-use super::util::glib::{ascii_strdown, hostname_to_unicode, inet_ntop6, utf8_validate};
+use super::util::gstr::{ascii_strdown, hostname_to_unicode, inet_ntop6, utf8_ok as utf8_validate};
 use super::{ParserBuf, ParserInit, ParserRc, PORT_TCP_DST, PORT_UDP};
 use crate::field::{flags, FieldId, FieldObject, FieldType, FieldVal};
 use crate::geo::geo;
@@ -669,7 +669,7 @@ fn parse_svcb(s: &mut Session, data: &[u8]) -> Option<(u16, Vec<u8>, Vec<SvcbVal
         if len > bsb.remaining() {
             return Some((prio, dname, vals));
         }
-        let ptr = &bsb.rest()[..len];
+        let ptr = &bsb.work()[..len];
         let v = match key {
             SVCB_ALPN => {
                 let mut l = Vec::new();
@@ -713,7 +713,7 @@ fn parse_svcb(s: &mut Session, data: &[u8]) -> Option<(u16, Vec<u8>, Vec<SvcbVal
             }
             _ => SvcbVal::Other,
         };
-        bsb.skip(len);
+        bsb.skip(len as i64);
         vals.push(v);
     }
     Some((prio, dname, vals))
@@ -915,7 +915,7 @@ pub fn dns_parser(s: &mut Session, kind: u8, data: &[u8]) {
                 }
             }
             if anclass != CLASS_IN {
-                bsb.skip(rdlength);
+                bsb.skip(rdlength as i64);
                 continue;
             }
             let mut rd = bsb.sub(rdlength);
@@ -924,7 +924,7 @@ pub fn dns_parser(s: &mut Session, kind: u8, data: &[u8]) {
                     if rd.remaining() != 4 {
                         continue;
                     }
-                    let p = rd.rest();
+                    let p = rd.work();
                     let ip4 = [p[0], p[1], p[2], p[3]];
                     let mut v = [0u8; 16];
                     v[10] = 0xff;
@@ -1019,7 +1019,7 @@ pub fn dns_parser(s: &mut Session, kind: u8, data: &[u8]) {
                     json_len += n.len() as u32 + 64;
                     Rdata::Srv(prio, weight, port, uni_or_raw(&n))
                 }
-                RR_HTTPS => match parse_svcb(s, rd.rest()) {
+                RR_HTTPS => match parse_svcb(s, rd.work()) {
                     Some((prio, dname, vals)) => {
                         json_len += HOST_IP_JSON_LEN + vals.len() as u32 * 50;
                         Rdata::Https(prio, dname, vals)

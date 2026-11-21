@@ -10,7 +10,13 @@ or where Arkime behaviour looks like a bug that we currently *match*.
 | Unknown magic / unsupported DLT | exits | warning, rest of that file skipped (unsupported DLT -> corrupt sessions if `saveUnknownPackets` has `corrupt`) |
 | pcapng with several IDBs | error on mixed linktypes, last IDB's tsresol for all EPBs | per-interface linktype and tsresol (identical for single-IDB files) |
 | Packet dedup (`enablePacketDedup`) | on by default, keyed by wall clock | not implemented (warning) |
-| Document `_id` / `rootId` | random uuid | deterministic hash of session id + first packet (only visible as `rootId`) |
+| Document `_id` / `rootId` | random uuid, bulk `index` | ES mode: `idMode=deterministic` (default) `<suffix>-`+base64url(blake3(node, session key, first packet ts, input-file quick fingerprint + offset, segment))[..24], bulk `create` (409 = duplicate, counted); `idMode=arkime` = random like upstream. `--tests`: stable stand-in (only visible as `rootId`) |
+| ES write failures | bulk dropped after `esMaxRetries`, files close update and stats "droppable" | es-sink retries forever (default); per-item 400s dead-lettered; exit code 4 if anything was dead-lettered; files create/update and fields bulk are synchronous and checked |
+| Fields registration | `_bulk` of docs of loaded parsers whose db field is missing | same docs, from `src/arkime_fields.tsv` (Arkime's own field docs, so unported parsers' fields exist too) + registry fields not in it; parsers in `disableParsers` skipped by field group |
+| `stats` doc in offline mode | plain POST (external version only for live capture) | always external version (bumps past tombstones on 409) |
+| `dstats` | intervals 5, 60, 600 | `dstatsIntervals` (default `60;600`) |
+| Files of a re-ingested pcap | new file number each run | same (file-level dedup is the ledger's job); session docs dedup by id |
+| `--dryrun` | no file numbers, positions without markers | builds documents exactly like ES mode (local file numbers 1, 2, ...) and discards them |
 | Array order of hash-backed fields | uthash/glib bucket order | insertion order (JSON arrays compare equal after sorting) |
 | End-of-input flush order | hash bucket order | session creation order |
 | Idle-thread extra timeout sweeps | depend on thread scheduling | exactly one `process_commands` per packet (deterministic) |
@@ -32,6 +38,28 @@ or where Arkime behaviour looks like a bug that we currently *match*.
   the UDP/TCP classifiers register a parser without checking `has_parser` (duplicate parsers, harmless because fields are GHASH).
 * ldap.c: after an ExtendedResponse (op 24) the remaining buffer is handed to the other parsers *and* still parsed as LDAP.
 * `arkime_field_define` extras (`category`, `aliases`) are viewer-only and not stored by the Rust registry.
+* pana.c: the AVP padded length is a uint16 (`(avpLen + 3) & ~3`), so AVP lengths 65533..65535 skip 0 bytes and the
+  AVP body is re-read as headers (matched).
+* radius.c: the classifier registers the parser on every classify call (deduped in C by func/uw); ark-ingest checks `has_parser`.
+* isakmp.c: CERT payloads go to the named function `tls_process_single_certificate` (registered by the tls group via
+  `ParserInit::add_named_func`); without it IKE certificates produce no cert fields.
+* camel.c: the TBCD digit buffer is 32 bytes incl. NUL; 32+ digit numbers overflow and are dropped (matched).
+* adb.c: on port 5037, a client-server frame whose 4-byte length is not hex clears `isClientServer` but keeps the
+  buffered bytes, which are then parsed as transport messages (usually dropped by the magic check).
+* bacnet.c: object-name extraction scans byte-by-byte for anything that looks like a CharacterString tag, so a
+  property value byte 0x38-0x3f/0x70-0x77 can produce a bogus `bacnet.objectName`.
+* synchrophasor.c: the UDP parser unregisters on the first datagram that is shorter than 16 bytes or lacks the 0xAA sync.
+* opcua.c: SenderCertificate parsing needs the certs parser to register "tls_process_single_certificate" via
+  `add_named_func` (until then `cert` fields from OPN messages are missing).
+* http.c: `magicMode` both/libmagic/libmagicnotext fall back to the built-in basic table (libmagic is not linked); `none` disables.
+* http.c: header names are truncated to 39 bytes (`char header[40]`) before lookup/tagging; a header line without a colon is
+  appended to the next header's name (http_parser only calls on_header_field again).
+* http.c: `g_base64_decode_inplace` does not NUL terminate, so a Basic credential without ':' keeps trailing base64 text.
+* http.c: Digest auth skips only 5 bytes of "digest" (`str += 5`); harmless because it then searches for "username".
+* http.c: the final-save EOF flush runs both http_parsers with `http->which` left at the last direction parsed, so an
+  EOF-terminated body's md5 may be attributed to the wrong side.
+* http.c: X-Forwarded-For parts are passed to `inet_aton` unstripped, so "a, b" drops `b` (leading space).
+* http2.c: HPACK is a Rust reimplementation of nghttp2's inflater (same error/stickiness semantics, header-by-header processing).
 * dns.c: puny names are looked up by the raw name but stored lower-cased, so an upper-case `XN--` name repeats in `dns.puny`;
   CAA `valueLen` is `rdlength - tagLen - 2` as uint16 (wraps); svcb (HTTPS) compression pointers are relative to the rdata;
   parameters with unknown keys are counted in the JSON estimate but never printed; `dns_name` consumes a truncated label's

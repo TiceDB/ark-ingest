@@ -2,7 +2,7 @@
 
 use std::sync::OnceLock;
 
-use super::smtp::{c_isspace, memcasestr};
+use super::util::glib::{is_space as c_isspace, memcasestr};
 use super::util::ntlm;
 use super::{ParserInit, ParserRc};
 use crate::field::{flags, FieldId, FieldType};
@@ -133,7 +133,7 @@ impl Imap {
         }
         if which == self.server_which {
             if len > 6 && line[0] == b'*' && line[1] == b' ' {
-                if memcasestr(line, b"fetch").is_some() {
+                if memcasestr(line, b"fetch") {
                     self.in_fetch = true;
                     self.in_headers = true;
                 }
@@ -213,7 +213,7 @@ impl super::Parser for Imap {
 }
 
 fn classify(s: &mut Session, d: &[u8], which: usize, _uw: &'static str) {
-    if s.has_protocol("imap") || d.len() < 10 || &d[..5] != b"* OK " || memcasestr(&d[5..], b"imap").is_none() {
+    if s.has_protocol("imap") || d.len() < 10 || &d[..5] != b"* OK " || !memcasestr(&d[5..], b"imap") {
         return;
     }
     s.add_protocol("imap");

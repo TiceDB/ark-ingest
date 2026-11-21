@@ -44,7 +44,7 @@ fn skip_scope(bsb: &mut Bsb) {
         if l == 0 {
             break;
         }
-        bsb.skip(l as usize);
+        bsb.skip(l as i64);
     }
 }
 
@@ -57,7 +57,7 @@ fn decode_name(bsb: &mut Bsb) -> Option<Vec<u8>> {
     if bsb.remaining() < 32 {
         return None;
     }
-    let out = decode_label(bsb.rest(), true)?;
+    let out = decode_label(bsb.work(), true)?;
     bsb.skip(32);
     skip_scope(bsb);
     Some(out)
@@ -119,7 +119,7 @@ fn nbns_parser(s: &mut Session, data: &[u8]) {
             if bsb.remaining() < 32 {
                 return;
             }
-            name = decode_label(bsb.rest(), false).unwrap_or_default();
+            name = decode_label(bsb.work(), false).unwrap_or_default();
             bsb.skip(32);
             skip_scope(&mut bsb);
         } else {
@@ -144,10 +144,10 @@ fn nbns_parser(s: &mut Session, data: &[u8]) {
                 s.add_ip4(fl.ip, [ip[0], ip[1], ip[2], ip[3]]);
             }
             if rem > 0 {
-                bsb.skip(rem);
+                bsb.skip(rem as i64);
             }
         } else {
-            bsb.skip(rdlength);
+            bsb.skip(rdlength as i64);
         }
     }
 }

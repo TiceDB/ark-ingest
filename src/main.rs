@@ -1,11 +1,33 @@
 use std::process::exit;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 
 use ark_ingest::config::Config;
+use ark_ingest::db::{DocCtx, IdMode};
 use ark_ingest::engine::{Engine, TestsSink};
+use ark_ingest::esout::{self, DryrunSink, EsClient, EsDocSink, EsOptions, FilesTable, InplaceWriter, InputFile, LiveCounters, StatsThread};
+use ark_ingest::field;
 
 fn usage() -> ! {
-    eprintln!("usage: ark-ingest [--tests] -c <arkime.ini> [-n <node>] -r <file> [-r <file> ...]");
+    eprintln!(
+        "usage: ark-ingest [--tests | --dryrun] -c <arkime.ini> [-n <node>] [--stats-json <path>] -r <file> [-r <file> ...]\n\
+         \n  default mode writes to Elasticsearch (config `elasticsearch`, `prefix`);\n\
+         \x20 --tests   Arkime --tests JSON on stderr\n\
+         \x20 --dryrun  build every document exactly like ES mode, send nothing"
+    );
     exit(2);
+}
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum Mode {
+    Tests,
+    Dryrun,
+    Es,
+}
+
+fn die(msg: impl std::fmt::Display) -> ! {
+    eprintln!("ERROR - {msg}");
+    exit(1);
 }
 
 fn main() {
@@ -13,7 +35,8 @@ fn main() {
     let mut cfg_path = None;
     let mut node = "test".to_string();
     let mut files = Vec::new();
-    let mut tests = false;
+    let mut mode = Mode::Es;
+    let mut stats_json: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
@@ -22,10 +45,14 @@ fn main() {
             args.get(i).cloned().unwrap_or_else(|| usage())
         };
         match a {
-            "--tests" => tests = true,
+            "--tests" => mode = Mode::Tests,
+            "--dryrun" => mode = Mode::Dryrun,
             "-c" | "--config" => cfg_path = Some(val()),
             "-n" | "--node" => node = val(),
             "-r" | "--pcapfile" => files.push(val()),
+            "--stats-json" => stats_json = Some(val()),
+            // accepted for command-line compatibility with capture
+            "--flush" | "--insecure" | "-q" | "--quiet" => {}
             "-h" | "--help" => usage(),
             o => {
                 eprintln!("unknown option {o}");
@@ -38,30 +65,18 @@ fn main() {
     if files.is_empty() {
         usage();
     }
-    let text = match std::fs::read_to_string(&cfg_path) {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln!("ERROR - can't read {cfg_path}: {e}");
-            exit(1);
-        }
-    };
-    let cfg = match Config::from_text(&text, &node) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("ERROR - {e}");
-            exit(1);
-        }
-    };
-    if !tests {
-        eprintln!("NOTE - only --tests output is implemented; writing it to stderr");
+    let text = std::fs::read_to_string(&cfg_path).unwrap_or_else(|e| die(format!("can't read {cfg_path}: {e}")));
+    let cfg = Config::from_text(&text, &node).unwrap_or_else(|e| die(e));
+
+    if mode == Mode::Tests {
+        run_tests(cfg, &files);
+        return;
     }
-    let mut engine = match Engine::new(cfg) {
-        Ok(e) => e,
-        Err(e) => {
-            eprintln!("ERROR - {e}");
-            exit(1);
-        }
-    };
+    exit(run_output(cfg, &files, mode, stats_json.as_deref()));
+}
+
+fn run_tests(cfg: Config, files: &[String]) {
+    let mut engine = Engine::new(cfg).unwrap_or_else(|e| die(e));
     // Documents go to stderr in Arkime's --tests format; diagnostics are buffered to stdout.
     let stderr = std::io::BufWriter::with_capacity(1 << 20, std::io::stderr());
     let mut sink = TestsSink::new(stderr);
@@ -72,4 +87,263 @@ fn main() {
     }
     engine.finish(&mut sink);
     sink.finish();
+}
+
+const RC_NAMES: [&str; 11] = [
+    "do_process",
+    "ip_dropped",
+    "overload_dropped",
+    "corrupt",
+    "unknown_ether",
+    "unknown_ip",
+    "ipport_dropped",
+    "dont_process",
+    "dont_process_or_free",
+    "duplicate_dropped",
+    "frag",
+];
+
+/// ES and dry-run modes. Returns the process exit code.
+fn run_output(cfg: Config, files: &[String], mode: Mode, stats_json: Option<&str>) -> i32 {
+    let t0 = std::time::Instant::now();
+    let id_mode = match cfg.raw.str("idMode", Some("deterministic")).unwrap_or_default().as_str() {
+        "deterministic" => IdMode::Deterministic,
+        "arkime" | "random" => IdMode::Arkime,
+        o => die(format!("idMode must be deterministic or arkime, not '{o}'")),
+    };
+    let by_path = match cfg.raw.str("idProvenance", Some("content")).unwrap_or_default().as_str() {
+        "content" => false,
+        "path" => true,
+        o => die(format!("idProvenance must be content or path, not '{o}'")),
+    };
+    let opt = EsOptions::from_config(&cfg);
+    let node = cfg.node_name.clone();
+
+    // ---- ES startup (db.c arkime_db_init order): check, sequence, stats, fields
+    let es: Option<Arc<EsClient>> = if mode == Mode::Es {
+        let c = EsClient::new(&cfg, opt.clone()).unwrap_or_else(|e| die(e));
+        let ver = c.check_db().unwrap_or_else(|e| die(e));
+        eprintln!("INFO - {} database version {ver}", c.opt.url);
+        c.seed_sequence().unwrap_or_else(|e| die(e));
+        let existing = c.load_fields().unwrap_or_else(|e| die(e));
+        field::set_preloaded(existing);
+        Some(Arc::new(c))
+    } else {
+        None
+    };
+
+    let mut engine = Engine::new(cfg).unwrap_or_else(|e| die(e));
+    if let Some(c) = &es {
+        let existing = field::preloaded().cloned().unwrap_or_default();
+        match c.register_fields(&existing) {
+            Ok((a, u)) => eprintln!("INFO - fields: {a} registered, {u} updated, {} already present", existing.len()),
+            Err(e) => die(e),
+        }
+    }
+
+    let table = Arc::new(Mutex::new(FilesTable::default()));
+    engine.shard.writer = Some(Box::new(InplaceWriter::new(table.clone(), es.clone())));
+    engine.shard.doc_ctx = DocCtx::new(id_mode, &node, true);
+
+    let live = Arc::new(LiveCounters::default());
+    {
+        let live = live.clone();
+        let mut last = std::time::Instant::now();
+        engine.tick = Some(Box::new(move |e: &Engine| {
+            if last.elapsed().as_millis() < 500 {
+                // cheap counters every tick; the session scan at most twice a second
+                publish_counters(&live, e, false);
+                return;
+            }
+            last = std::time::Instant::now();
+            publish_counters(&live, e, true);
+        }));
+    }
+    let stats = es.as_ref().map(|c| StatsThread::start(c.clone(), live.clone()).unwrap_or_else(|e| die(e)));
+
+    let mut es_sink = es.as_ref().map(|c| EsDocSink { es: c.clone(), docs: 0 });
+    let mut dry_sink = DryrunSink::default();
+    let mut file_errors = 0u64;
+    for (idx, f) in files.iter().enumerate() {
+        let abs = std::fs::canonicalize(f).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| f.clone());
+        let size = std::fs::metadata(&abs).map(|m| m.len()).unwrap_or(0);
+        let prov = if by_path {
+            esout::path_fingerprint(&abs, size)
+        } else {
+            esout::quick_fingerprint(&abs).unwrap_or_else(|_| esout::path_fingerprint(&abs, size))
+        };
+        engine.shard.doc_ctx.provenance.push(prov);
+        {
+            let mut t = table.lock().unwrap();
+            if t.files.len() <= idx {
+                t.files.resize(idx + 1, InputFile::default());
+            }
+            t.files[idx].name = abs.clone();
+            t.files[idx].size = size;
+        }
+        let res = match &mut es_sink {
+            Some(s) => engine.file(&abs, idx as u32, s),
+            None => engine.file(&abs, idx as u32, &mut dry_sink),
+        };
+        match res {
+            Ok(r) => {
+                if let Some(c) = &es {
+                    let fi = table.lock().unwrap().files[idx].clone();
+                    if let Err(e) = c.update_file(&fi, r.bytes, r.records, r.last_ts) {
+                        eprintln!("ERROR - {e}");
+                        file_errors += 1;
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("ERROR - {e}");
+                file_errors += 1;
+            }
+        }
+    }
+    match &mut es_sink {
+        Some(s) => engine.finish(s),
+        None => engine.finish(&mut dry_sink),
+    }
+    publish_counters(&live, &engine, true);
+
+    // ---- drain: every doc acknowledged (or dead-lettered) before the final stats/refresh
+    let sink_stats = if let Some(c) = &es {
+        c.sink.flush();
+        while c.sink.pending_total() > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        if let Some(st) = stats {
+            st.finish();
+        }
+        c.refresh();
+        Some(c.sink.stats())
+    } else {
+        None
+    };
+    drop(es_sink);
+    engine.shard.writer = None;
+    if let Some(c) = es {
+        match Arc::try_unwrap(c) {
+            Ok(c) => {
+                let _ = c.sink.finish();
+            }
+            Err(_) => eprintln!("WARNING - ES client still referenced at exit"),
+        }
+    }
+    let create_error = table.lock().unwrap().error.clone();
+
+    // ---- accounting: packets_read = packets_in_sessions + sum(discards)
+    let d = &engine.decoder.stats;
+    let mut discards: Vec<(String, u64)> = Vec::new();
+    for (k, &n) in d.discards.iter().enumerate() {
+        if n > 0 {
+            discards.push((RC_NAMES[k].to_string(), n));
+        }
+    }
+    let decode_disc: u64 = d.discards.iter().sum();
+    let frag_other = engine.totals.packets_read.saturating_sub(d.emitted + decode_disc);
+    let frags_pending = engine.decoder.frags_pending();
+    if frags_pending > 0 {
+        discards.push(("ip_fragments_incomplete".into(), frags_pending));
+    }
+    if frag_other > frags_pending {
+        // fragments merged into a reassembled datagram (counted once in sessions) or dropped by frag limits
+        discards.push(("ip_fragments_merged_or_dropped".into(), frag_other - frags_pending));
+    }
+    let shard = &engine.shard.stats;
+    if d.emitted > shard.packets_in_sessions {
+        discards.push(("no_session".into(), d.emitted - shard.packets_in_sessions));
+    }
+    let sum_disc: u64 = discards.iter().map(|x| x.1).sum();
+    let balanced = engine.totals.packets_read == shard.packets_in_sessions + sum_disc;
+    let docs_built = engine.shard.doc_ctx.saved;
+    let (ok, dup, dead) = match &sink_stats {
+        Some(s) => (s.docs_ok, s.dup, s.dead_lettered),
+        None => (0, 0, 0),
+    };
+    let mode_s = if mode == Mode::Es { "es" } else { "dryrun" };
+    let disc_s: Vec<String> = discards.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    eprintln!(
+        "ark-ingest: mode={mode_s} files={} packets_read={} packets_in_sessions={} discards={{{}}} balanced={} docs_built={} docs_ok={} docs_dup={} docs_dead_lettered={} elapsed={:.2}s",
+        files.len(),
+        engine.totals.packets_read,
+        shard.packets_in_sessions,
+        disc_s.join(","),
+        balanced,
+        docs_built,
+        ok,
+        dup,
+        dead,
+        t0.elapsed().as_secs_f64()
+    );
+    let mut rc = 0;
+    if mode == Mode::Es && ok + dup + dead != docs_built {
+        eprintln!("ERROR - accounting mismatch: {docs_built} docs built, {} resolved", ok + dup + dead);
+        rc = 3;
+    }
+    if dead > 0 {
+        eprintln!("ERROR - {dead} documents were dead-lettered");
+        rc = 4;
+    }
+    if let Some(e) = &create_error {
+        eprintln!("ERROR - files doc creation failed: {e}");
+        rc = 5;
+    }
+    if file_errors > 0 && rc == 0 {
+        rc = 6;
+    }
+    if let Some(p) = stats_json {
+        let mut dj = serde_json::Map::new();
+        for (k, v) in &discards {
+            dj.insert(k.clone(), (*v).into());
+        }
+        let s = sink_stats.clone().unwrap_or_default();
+        let j = serde_json::json!({
+            "mode": mode_s,
+            "node": node,
+            "files": files.len(),
+            "packets_read": engine.totals.packets_read,
+            "bytes_read": engine.totals.bytes_read,
+            "packets_in_sessions": shard.packets_in_sessions,
+            "discards": dj,
+            "balanced": balanced,
+            "docs_built": docs_built,
+            "doc_bytes": engine.shard.doc_ctx.saved_bytes,
+            "docs_ok": ok,
+            "docs_dup": dup,
+            "docs_dead_lettered": dead,
+            "bulks": s.bulks,
+            "retries": s.retries,
+            "bytes_sent_uncompressed": s.bytes_sent_uncompressed,
+            "bytes_sent_compressed": s.bytes_sent_compressed,
+            "file_errors": file_errors,
+            "elapsed_s": t0.elapsed().as_secs_f64(),
+            "exit_code": rc,
+        });
+        if let Err(e) = std::fs::write(p, format!("{j:#}\n")) {
+            eprintln!("ERROR - can't write {p}: {e}");
+            if rc == 0 {
+                rc = 7;
+            }
+        }
+    }
+    rc
+}
+
+fn publish_counters(live: &LiveCounters, e: &Engine, scan: bool) {
+    let r = Ordering::Relaxed;
+    live.packets.store(e.totals.packets_read, r);
+    live.bytes.store(e.totals.bytes_read, r);
+    live.written_bytes.store(e.shard.stats.written_bytes, r);
+    live.sessions.store(e.shard.doc_ctx.saved, r);
+    live.session_bytes.store(e.shard.doc_ctx.saved_bytes, r);
+    live.frags_dropped.store(e.decoder.stats.dropped_frags, r);
+    if scan {
+        live.monitoring.store(e.shard.session_count() as u64, r);
+        live.frags.store(e.decoder.frags_pending(), r);
+        for (a, c) in live.ses.iter().zip(e.shard.ses_counts()) {
+            a.store(c as u64, r);
+        }
+    }
 }

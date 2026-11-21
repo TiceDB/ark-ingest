@@ -10,7 +10,8 @@ use std::sync::OnceLock;
 use md5::{Digest, Md5};
 use sha2::Sha256;
 
-use super::util::glib::{B64State, base64_decode_inplace, base64_decode_step, convert_to_utf8, inet_aton, utf8_validate};
+use super::util::glib::{atof, atoin, cstr, inet_aton, is_space as c_isspace};
+use super::util::gstr::{B64State, base64_decode_step_state as base64_decode_step, convert_to_utf8, utf8_ok as utf8_validate};
 use super::util::{magic, ntlm};
 use super::{ParserInit, ParserRc};
 use crate::field::{self, flags, FieldId, FieldType};
@@ -90,17 +91,7 @@ struct Smtp {
     in_ntlm_auth: bool,
 }
 
-pub(crate) fn c_isspace(c: u8) -> bool {
-    matches!(c, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
-}
 
-/// C-string view (up to the first NUL).
-fn cstr(b: &[u8]) -> &[u8] {
-    match memchr::memchr(0, b) {
-        Some(n) => &b[..n],
-        None => b,
-    }
-}
 
 /// strncasecmp(a, b, n) == 0 where b is a literal of length n without NULs.
 fn starts_ci(a: &[u8], lit: &[u8]) -> bool {
@@ -148,36 +139,13 @@ fn parse_param_value(s: &[u8]) -> &[u8] {
 }
 
 /// `arkime_memcasestr` (needle is lower case)
-pub(crate) fn memcasestr(hay: &[u8], needle: &[u8]) -> Option<usize> {
+fn memcasestr_pos(hay: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.len() > hay.len() {
         return None;
     }
     (0..=hay.len() - needle.len()).find(|&p| hay[p..p + needle.len()].iter().zip(needle).all(|(a, b)| a.to_ascii_lowercase() == *b))
 }
 
-/// `arkime_atoin`
-pub(crate) fn atoin(s: &[u8]) -> i32 {
-    let mut i = 0;
-    while i < s.len() && c_isspace(s[i]) {
-        i += 1;
-    }
-    if i >= s.len() {
-        return 0;
-    }
-    let mut sign = 1i32;
-    if s[i] == b'-' {
-        sign = -1;
-        i += 1;
-    } else if s[i] == b'+' {
-        i += 1;
-    }
-    let mut r: i32 = 0;
-    while i < s.len() && s[i].is_ascii_digit() {
-        r = r.wrapping_mul(10).wrapping_add((s[i] - b'0') as i32);
-        i += 1;
-    }
-    sign.wrapping_mul(r)
-}
 
 /// glibc `atoi` (= (int)strtol(s, NULL, 10)) on a C string.
 fn atoi(s: &[u8]) -> i32 {
@@ -208,6 +176,13 @@ fn atoi(s: &[u8]) -> i32 {
         v
     };
     v as i32
+}
+
+/// `g_base64_decode_inplace` writing over `buf` (up to its first NUL); returns the decoded length.
+fn base64_decode_inplace(buf: &mut [u8]) -> usize {
+    let (d, n) = super::util::glib::base64_decode_inplace(buf);
+    buf[..n].copy_from_slice(&d[..n]);
+    n
 }
 
 /// `arkime_field_ip_add_str`: inet_aton for dotted strings, inet_pton for IPv6.
@@ -242,7 +217,7 @@ fn add_value(s: &mut Session, id: FieldId, v: &[u8]) {
         }
         FieldType::Float | FieldType::FloatArray | FieldType::FloatGHash => {
             let t = &v[..v.len().min(31)];
-            s.add_float(id, c_atof(t) as f32);
+            s.add_float(id, atof(t) as f32);
         }
         FieldType::Str | FieldType::StrArray | FieldType::StrHash | FieldType::StrGHash => {
             s.add_string(id, v);
@@ -256,19 +231,6 @@ fn add_value(s: &mut Session, id: FieldId, v: &[u8]) {
     }
 }
 
-/// glibc atof prefix parse (good enough for header values).
-fn c_atof(s: &[u8]) -> f64 {
-    let s = cstr(s);
-    let t = String::from_utf8_lossy(s);
-    let t = t.trim_start();
-    let mut end = 0;
-    for (i, _) in t.char_indices() {
-        if t[..=i].parse::<f64>().is_ok() {
-            end = i + 1;
-        }
-    }
-    t[..end].parse().unwrap_or(0.0)
-}
 
 /// `smtp_quoteable_decode_inplace` on a C string; returns the decoded bytes.
 fn quoteable_decode(s: &[u8]) -> Vec<u8> {
@@ -589,7 +551,7 @@ impl Smtp {
 
     fn add_boundary(&mut self, line: &[u8], s_off: usize) {
         let rest = &line[s_off.min(line.len())..];
-        if let Some(b) = memcasestr(rest, b"boundary=")
+        if let Some(b) = memcasestr_pos(rest, b"boundary=")
             && self.boundaries.len() < SMTP_MAX_BOUNDARIES
         {
             let v = parse_param_value(&rest[b + 9..]).to_vec();
@@ -771,11 +733,11 @@ impl Smtp {
             while so < len && c_isspace(line[so]) {
                 so += 1;
             }
-            if let Some(fname) = memcasestr(&line[so..], b"filename=") {
+            if let Some(fname) = memcasestr_pos(&line[so..], b"filename=") {
                 let m = remove_matching(&line[so + fname + 9..], b'"', b'"').to_vec();
                 add_encoded(s, fl.fname, &m);
             }
-        } else if starts_ci(&line, b"content-transfer-encoding:") && memcasestr(&line[26..], b"base64").is_some() {
+        } else if starts_ci(&line, b"content-transfer-encoding:") && memcasestr_pos(&line[26..], b"base64").is_some() {
             self.base64_decode |= 1 << w;
         }
         self.line[w].clear();
@@ -1017,6 +979,7 @@ fn classify(s: &mut Session, d: &[u8], _w: usize, _uw: &'static str) {
 }
 
 pub fn init(c: &mut ParserInit) {
+    magic::init(c.cfg);
     use FieldType::*;
     use flags::*;
     let r = &mut *c.fields;
@@ -1184,6 +1147,6 @@ mod tests {
         assert_eq!(atoi(b"250 ok"), 250);
         assert_eq!(atoin(b" -12x"), -12);
         assert_eq!(quoteable_decode(b"a=41_b?="), b"aA b");
-        assert_eq!(memcasestr(b"xxBoUndary=1", b"boundary="), Some(2));
+        assert_eq!(memcasestr_pos(b"xxBoUndary=1", b"boundary="), Some(2));
     }
 }

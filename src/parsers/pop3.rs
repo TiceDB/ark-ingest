@@ -1,6 +1,6 @@
 //! POP3 (parsers/pop3.c): USER name and SASL AUTH NTLM blobs.
 
-use super::smtp::{c_isspace, memcasestr};
+use super::util::glib::{is_space as c_isspace, memcasestr};
 use super::util::ntlm;
 use super::{ParserInit, ParserRc};
 use crate::field;
@@ -101,7 +101,7 @@ impl super::Parser for Pop3 {
 }
 
 fn classify(s: &mut Session, d: &[u8], which: usize, _uw: &'static str) {
-    if s.has_protocol("pop3") || d.len() < 8 || &d[..4] != b"+OK " || memcasestr(&d[4..], b"pop").is_none() {
+    if s.has_protocol("pop3") || d.len() < 8 || &d[..4] != b"+OK " || !memcasestr(&d[4..], b"pop") {
         return;
     }
     s.add_protocol("pop3");
