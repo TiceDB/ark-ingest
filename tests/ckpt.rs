@@ -131,6 +131,13 @@ fn checkpoint_restore_is_transparent() {
                 "timeoutMode=exact\npacketThreads=2\nmaxStreams=10000000",
                 "timeoutMode=exact\npacketThreads=3\nmaxStreams=10000000",
             ],
+            // arkime-strict == one packet thread, so checkpoints may move between them
+            vec![
+                "timeoutMode=arkime-strict\npacketThreads=2\nspillForce=true",
+                "packetThreads=1",
+                "timeoutMode=arkime-strict\npacketThreads=3",
+                "timeoutMode=arkime-strict\npacketThreads=2\nspillForce=true",
+            ],
         ],
     };
     for (name, files) in inputs() {

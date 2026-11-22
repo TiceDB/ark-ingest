@@ -156,7 +156,8 @@ def cmd_compare(a):
     maps = {}
     for name, side, pcaps in (('left', a.left, lp), ('right', a.right, rp)):
         raws[name] = os.path.join(a.workdir, f'{a.tag}.{name}.{side}.raw')
-        info, maps[name] = run_side(side, a.c, pcaps, raws[name], ignore, extra)
+        side_o = [x for o in (getattr(a, name + '_o') or []) for x in ('-o', o)]
+        info, maps[name] = run_side(side, a.c, pcaps, raws[name], ignore, extra + side_o)
         res[name + '_run'] = info
         print(f'{name:5} {side:8} sessions={info["sessions"]} rc={info["rc"]} {info["secs"]}s  {info["cmd"]}', flush=True)
     L, R = maps['left'], maps['right']
@@ -339,6 +340,8 @@ def main():
     c.add_argument('-o', action='append', default=[], help='extra -o key=value for both sides')
     c.add_argument('--left', default='upstream', choices=BINS)
     c.add_argument('--right', default='ours', choices=BINS)
+    c.add_argument('--left-o', action='append', help='extra -o key=value for the left side only')
+    c.add_argument('--right-o', action='append', help='extra -o key=value for the right side only (e.g. timeoutMode=arkime-strict)')
     c.add_argument('--left-r', action='append')
     c.add_argument('--right-r', action='append')
     c.add_argument('--ignore', default='')

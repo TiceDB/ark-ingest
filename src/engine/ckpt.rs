@@ -2,6 +2,7 @@
 //! shard, exporting/importing the whole stream state (dispatcher clock and sequence, decoder fragment
 //! table, per-shard sessions and counters).
 
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
@@ -38,6 +39,7 @@ impl Engine {
             return vec![r];
         }
         self.start_workers();
+        self.strict_settle(sink);
         let f = Arc::new(f);
         let (rtx, rrx) = crossbeam_channel::unbounded::<(usize, R)>();
         for k in 0..self.workers.len() {
@@ -84,10 +86,41 @@ impl Engine {
         sink: &mut dyn DocSink,
         part: impl Fn(usize) -> Box<dyn FnMut(SesRec) -> std::io::Result<()> + Send> + Send + Sync + 'static,
     ) -> Result<(EngineState, ExportInfo), String> {
+        type Emit = Box<dyn FnMut(SesRec) -> std::io::Result<()> + Send>;
+        let mut part: Arc<dyn Fn(usize) -> Emit + Send + Sync> = Arc::new(part);
+        let exported: Arc<Mutex<HashSet<[u64; 2]>>> = Arc::default();
+        if self.strict.is_some() {
+            // arkime-strict: the queue order is global (the dispatcher's), not per shard
+            self.start_workers();
+            self.strict_settle(sink);
+            let pos = Arc::new(self.strict.as_ref().unwrap().positions());
+            let (inner, seen) = (part.clone(), exported.clone());
+            part = Arc::new(move |k| {
+                let mut w = inner(k);
+                let (pos, seen) = (pos.clone(), seen.clone());
+                Box::new(move |mut r: SesRec| {
+                    let (q, t, pq) = pos.get(&r.fp).cloned().unwrap_or_default();
+                    r.shard = 0;
+                    r.q_pos = q;
+                    r.tcp_pos = t;
+                    for x in r.pq.iter_mut() {
+                        if let Some(&(_, p)) = pq.iter().find(|y| y.0 == x.0) {
+                            x.1 = p;
+                        }
+                    }
+                    seen.lock().unwrap().insert(r.fp);
+                    w(r)
+                }) as Emit
+            });
+        }
         let res = self.on_shards(sink, move |k, sh| {
             let mut w = part(k);
             sh.ckpt_export(k as u16, &mut *w).map_err(|e| e.to_string())
         });
+        if let Some(st) = self.strict.as_mut() {
+            // sessions the shards closed instead of exporting (unserialisable state)
+            st.retain_live(&exported.lock().unwrap());
+        }
         let mut st = EngineState {
             seq: self.seq,
             wm: self.wm,
@@ -145,6 +178,7 @@ impl Engine {
             return Ok(n);
         }
         self.start_workers();
+        let mut strict_recs: Vec<SesRec> = Vec::new();
         let n = self.workers.len();
         let accs: Vec<Arc<Mutex<ImportAcc>>> = (0..n).map(|_| Arc::new(Mutex::new(ImportAcc::default()))).collect();
         let err: Arc<Mutex<Option<String>>> = Arc::default();
@@ -165,6 +199,21 @@ impl Engine {
         };
         for r in recs {
             let r = r?;
+            if self.strict.is_some() {
+                let m = SesRec {
+                    shard: r.shard,
+                    fp: r.fp,
+                    created: r.created,
+                    last_sec: r.last_sec,
+                    save_time: r.save_time,
+                    closing: r.closing,
+                    q_pos: r.q_pos,
+                    tcp_pos: r.tcp_pos,
+                    pq: r.pq.clone(),
+                    body: Vec::new(),
+                };
+                strict_recs.push(m);
+            }
             let k = (r.fp[1] % n as u64) as usize;
             bufs[k].push(r);
             if bufs[k].len() >= 256 {
@@ -187,6 +236,11 @@ impl Engine {
         if let Some(e) = err.lock().unwrap().take() {
             return Err(e);
         }
+        if self.strict.is_some() {
+            let mps: HashMap<[u64; 2], crate::packet::MProto> = self.on_shards(sink, |_, sh| sh.ckpt_mprotos()).into_iter().flatten().collect();
+            let recs: Vec<(SesRec, crate::packet::MProto)> = strict_recs.into_iter().filter_map(|r| mps.get(&r.fp).map(|&m| (r, m))).collect();
+            self.strict.as_mut().unwrap().import(&recs);
+        }
         Ok(counts.iter().sum())
     }
 
@@ -204,6 +258,14 @@ impl Engine {
 
     /// Mid-save every open session (`fileBoundaryPolicy=midsave`).
     pub fn midsave_all(&mut self, sink: &mut dyn DocSink) {
+        if self.strict.is_some() {
+            // arkime-strict: in global creation order, through the dispatcher's queues
+            self.strict_settle(sink);
+            self.strict.as_mut().unwrap().midsave_all(&mut self.strict_out);
+            self.strict_pump();
+            self.barrier(sink);
+            return;
+        }
         self.on_shards(sink, |_, sh| sh.ckpt_midsave_all());
     }
 

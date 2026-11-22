@@ -545,10 +545,11 @@ impl<'a> Run<'a> {
         }
         if self.part.is_some_and(|p| p.1 > 1) && !cfg.timeout_exact {
             // partitions see only their sessions: the stream clock must be the broadcast one
-            if matches!(cfg.raw.str("timeoutMode", None).as_deref(), Some("arkime" | "parity")) {
+            if matches!(cfg.raw.str("timeoutMode", None).as_deref(), Some("arkime" | "parity" | "arkime-strict")) {
                 eprintln!("WARNING - {}: timeoutMode=arkime with a partitioned stream: using exact", self.lease.stream);
             }
             cfg.timeout_exact = true;
+            cfg.timeout_strict = false;
         }
         let node = cfg.node_name.clone();
         let storage = Storage::new(&cfg, self.files.clone(), Some(self.es.clone()))?;
