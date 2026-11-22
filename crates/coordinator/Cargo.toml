@@ -1,6 +1,7 @@
 [package]
 name = "ark-coordinator"
 version = "0.1.0"
+publish = false
 edition = "2024"
 description = "ark-ingest control plane: file ledger, stream leases, finalization, jobs"
 
