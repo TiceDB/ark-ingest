@@ -1,0 +1,47 @@
+# cargo-deny policy (https://embarkstudios.github.io/cargo-deny/). Run: cargo deny check
+# The same file is used for crates/coordinator and crates/spooler (cargo deny --manifest-path ... check
+# --config deny.toml).
+
+[graph]
+all-features = true
+
+[advisories]
+# RustSec advisory DB; any vulnerability or unmaintained/unsound notice fails unless listed here.
+ignore = [
+    # unsafe-libyaml (a c2rust translation of libyaml) is unmaintained but has no known vulnerability. It
+    # only parses the operator's own config.yaml (Arkime accepts YAML configs); replacing it would change
+    # YAML edge-case behaviour that config parity depends on. Revisit when a maintained fork exists.
+    { id = "RUSTSEC-2024-0449", reason = "unmaintained only; parses trusted local config files" },
+]
+
+[licenses]
+# Permissive licenses only (the project is distributed alongside Apache-2.0 Arkime).
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "CC0-1.0",
+    "BSL-1.0",
+    "CDLA-Permissive-2.0",
+    "MPL-2.0",
+]
+confidence-threshold = 0.9
+unused-allowed-license = "allow"
+
+[licenses.private]
+# Our own (unpublished) workspace crates carry no license field.
+ignore = true
+
+[bans]
+multiple-versions = "allow"
+wildcards = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

@@ -1,6 +1,7 @@
 [package]
 name = "ark-spool"
 version = "0.1.0"
+publish = false
 edition = "2024"
 description = "Spooler: PCAP-over-IP / TZSP / flow-export UDP -> rolling pcap files (PLAN §4.2.3)"
 

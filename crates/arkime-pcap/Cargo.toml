@@ -1,6 +1,7 @@
 [package]
 name = "arkime-pcap"
 version = "0.1.0"
+publish = false
 edition = "2024"
 description = "Write Arkime-compatible (writer-simple) pcap files and packetPos arrays"
 
