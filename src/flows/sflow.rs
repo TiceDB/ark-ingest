@@ -1,11 +1,17 @@
 //! sFlow v5: flow samples (raw packet header records decoded with the regular packet [`Decoder`],
-//! sampled IPv4/IPv6 records, extended switch data) aggregated into flows per agent and 5-tuple and
-//! scaled by the sampling rate. Counter samples are counted and ignored.
+//! sampled Ethernet/IPv4/IPv6 records, extended records) aggregated into flows per agent and 5-tuple
+//! and scaled by the sampling rate. Counter samples (standard and host-sflow) are counted and ignored.
+//!
+//! Extended flow records (sFlow v5 spec + sflow.org extensions): switch (VLAN), user (`user`),
+//! url (`http.host`/`http.uri`), VNI egress/ingress (`vni`) are used; router, gateway, MPLS (+ tunnel,
+//! VC, FEC, LVP FEC), NAT (+ port), VLAN tunnel, 802.11, L2/IPv4/IPv6 tunnel, decapsulation, queue,
+//! ACL, function, transit, host-sflow socket/application records are validated and skipped (no Arkime
+//! field). Records of other formats (any non-zero enterprise) are skipped and counted.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use super::{FlowKind, FlowOptions, FlowRecord, FlowStats, v4};
+use super::{FlowExtra, FlowKind, FlowOptions, FlowRecord, FlowStats, v4};
 use crate::config::Config;
 use crate::decode::{DLT_EN10MB, DLT_IPV4, DLT_IPV6, Decoder};
 use crate::packet::{MProto, Packet};
@@ -45,6 +51,26 @@ impl<'a> Rd<'a> {
         self.o += n;
         Some(v)
     }
+    /// XDR opaque/string: length, bytes, padding to 4.
+    fn string(&mut self, max: usize) -> Option<&'a [u8]> {
+        let n = self.u32()? as usize;
+        if n > max {
+            return None;
+        }
+        let v = self.bytes(n)?;
+        self.bytes((4 - n % 4) % 4)?;
+        Some(v)
+    }
+    fn u32s(&mut self, max: usize) -> Option<()> {
+        let n = self.u32()? as usize;
+        if n > max {
+            return None;
+        }
+        self.bytes(n.checked_mul(4)?).map(|_| ())
+    }
+    fn done(&self) -> bool {
+        self.o == self.b.len()
+    }
     fn addr(&mut self) -> Option<[u8; 16]> {
         match self.u32()? {
             1 => Some(v4(self.bytes(4)?.try_into().ok()?)),
@@ -67,6 +93,178 @@ struct Sample {
     src_mac: Option<[u8; 6]>,
     dst_mac: Option<[u8; 6]>,
     bytes: u64,
+    extra: Option<Box<FlowExtra>>,
+}
+
+/// What an extended flow record contributes.
+enum Ext {
+    Vlan(u16),
+    Macs([u8; 6], [u8; 6]),
+    Extra(FlowExtra),
+    /// Known format, nothing to use.
+    Skip,
+    /// Known format but malformed.
+    Bad,
+    Unknown,
+}
+
+fn lossy(b: &[u8]) -> String {
+    String::from_utf8_lossy(b).into_owned()
+}
+
+/// Decode one standard (enterprise 0) flow record body other than the sampled-packet ones.
+fn ext_record(fmt: u32, d: &[u8]) -> Ext {
+    let mut x = Rd { b: d, o: 0 };
+    let r = (|| -> Option<Ext> {
+        let e = match fmt {
+            // sampled Ethernet frame: length, src mac (6 + 2 pad), dst mac (6 + 2 pad), type
+            2 => {
+                x.u32()?;
+                let s: [u8; 6] = x.bytes(8)?[..6].try_into().ok()?;
+                let t: [u8; 6] = x.bytes(8)?[..6].try_into().ok()?;
+                x.u32()?;
+                Ext::Macs(s, t)
+            }
+            // extended switch: src vlan, src priority, dst vlan, dst priority
+            1001 => {
+                let v = x.u32()?;
+                x.bytes(12)?;
+                Ext::Vlan((v & 0xfff) as u16)
+            }
+            // extended router: next hop, src/dst mask
+            1002 => {
+                x.addr()?;
+                x.bytes(8)?;
+                Ext::Skip
+            }
+            // extended gateway: next hop, as, src as, src peer as, as path segments, communities, localpref
+            1003 => {
+                x.addr()?;
+                x.bytes(12)?;
+                let n = x.u32()?;
+                if n > 1024 {
+                    return None;
+                }
+                for _ in 0..n {
+                    x.u32()?; // segment type
+                    x.u32s(1024)?;
+                }
+                x.u32s(1024)?;
+                x.u32()?;
+                Ext::Skip
+            }
+            // extended user: src charset, src user, dst charset, dst user
+            1004 => {
+                x.u32()?;
+                let su = x.string(255)?;
+                x.u32()?;
+                let du = x.string(255)?;
+                let mut e = FlowExtra::default();
+                for u in [su, du] {
+                    if !u.is_empty() && !e.users.contains(&lossy(u)) {
+                        e.users.push(lossy(u));
+                    }
+                }
+                Ext::Extra(e)
+            }
+            // extended url: direction, url, host
+            1005 => {
+                x.u32()?;
+                let url = lossy(x.string(255)?);
+                let host = lossy(x.string(255)?).to_ascii_lowercase();
+                let mut e = FlowExtra::default();
+                if !host.is_empty() {
+                    e.hosts.push(host.clone());
+                }
+                let uri = if url.starts_with('/') {
+                    format!("{host}{url}")
+                } else {
+                    url.trim_start_matches("http://").trim_start_matches("https://").to_string()
+                };
+                if !uri.is_empty() {
+                    e.uris.push(uri);
+                }
+                Ext::Extra(e)
+            }
+            // extended mpls: next hop, in label stack, out label stack
+            1006 => {
+                x.addr()?;
+                x.u32s(256)?;
+                x.u32s(256)?;
+                Ext::Skip
+            }
+            // extended nat: src, dst address
+            1007 => {
+                x.addr()?;
+                x.addr()?;
+                Ext::Skip
+            }
+            // mpls tunnel / vc: name, id, cos
+            1008 | 1009 => {
+                x.string(255)?;
+                x.bytes(8)?;
+                Ext::Skip
+            }
+            // mpls fec: description, prefix len
+            1010 => {
+                x.string(255)?;
+                x.u32()?;
+                Ext::Skip
+            }
+            // mpls lvp fec: prefix len
+            1011 => {
+                x.u32()?;
+                Ext::Skip
+            }
+            // vlan tunnel: stack
+            1012 => {
+                x.u32s(256)?;
+                Ext::Skip
+            }
+            // nat port: src, dst port
+            1020 => {
+                x.bytes(8)?;
+                Ext::Skip
+            }
+            // L2 tunnel egress/ingress: sampled ethernet
+            1021 | 1022 => {
+                x.bytes(24)?;
+                Ext::Skip
+            }
+            // IPv4 / IPv6 tunnel egress/ingress: sampled ipv4 / ipv6
+            1023 | 1024 => {
+                x.bytes(32)?;
+                Ext::Skip
+            }
+            1025 | 1026 => {
+                x.bytes(56)?;
+                Ext::Skip
+            }
+            // decapsulate egress/ingress: inner header offset
+            1027 | 1028 => {
+                x.u32()?;
+                Ext::Skip
+            }
+            // VNI egress / ingress
+            1029 | 1030 => {
+                let v = x.u32()?;
+                Ext::Extra(FlowExtra { vni: vec![v & 0xff_ffff], ..Default::default() })
+            }
+            // 802.11 payload/rx/tx/aggregation, openflow, fcs, queue length, infiniband, egress queue,
+            // ACL, function, transit delay, queue depth; host-sflow sockets/application records:
+            // sizes vary or are opaque to us -- skip the body (its length is in the record header)
+            1013..=1019 | 1031..=1042 | 2100..=2103 | 2200..=2210 => {
+                x.o = d.len();
+                Ext::Skip
+            }
+            _ => return Some(Ext::Unknown),
+        };
+        Some(e)
+    })();
+    match r {
+        Some(e) if x.done() || matches!(e, Ext::Unknown) => e,
+        _ => Ext::Bad,
+    }
 }
 
 impl SflowDecoder {
@@ -93,7 +291,8 @@ impl SflowDecoder {
                     }
                 }
                 2 | 4 => st.sflow_counter_samples += 1,
-                _ => {} // enterprise samples: skipped
+                // enterprise (e.g. discarded-packet, vendor) samples: skipped
+                _ => st.sflow_unknown_samples += 1,
             }
         }
         r.o == p.len()
@@ -114,6 +313,8 @@ impl SflowDecoder {
         let Some(nrec) = r.u32() else { return false };
         let mut sample: Option<Sample> = None;
         let mut vlan = None;
+        let mut macs = None;
+        let mut extra: Option<Box<FlowExtra>> = None;
         for _ in 0..nrec {
             let (Some(fmt), Some(len)) = (r.u32(), r.u32()) else { return false };
             let Some(d) = r.bytes(len as usize) else { return false };
@@ -137,8 +338,15 @@ impl SflowDecoder {
                     let (sp, dp, fl) = (x.u32().unwrap(), x.u32().unwrap(), x.u32().unwrap());
                     sample = Some(simple(src, dst, sp, dp, proto, fl, l));
                 }
-                1001 if d.len() >= 4 => vlan = Some(u32::from_be_bytes([d[0], d[1], d[2], d[3]]) as u16 & 0xfff),
-                _ => {}
+                3 | 4 => {}
+                _ => match ext_record(fmt, d) {
+                    Ext::Vlan(v) => vlan = Some(v),
+                    Ext::Macs(a, b) => macs = Some((a, b)),
+                    Ext::Extra(e) => super::merge_extra(&mut extra, &Some(Box::new(e))),
+                    Ext::Skip => {}
+                    Ext::Bad => st.sflow_undecodable += 1,
+                    Ext::Unknown => st.sflow_unknown_records += 1,
+                },
             }
         }
         let Some(mut s) = sample else {
@@ -148,6 +356,13 @@ impl SflowDecoder {
         if s.vlan == 0 {
             s.vlan = vlan.unwrap_or(0);
         }
+        if s.src_mac.is_none()
+            && let Some((a, b)) = macs
+        {
+            s.src_mac = Some(a);
+            s.dst_mac = Some(b);
+        }
+        s.extra = extra;
         let rate = rate.max(1) as u64;
         self.add(agent, sub, s, rate, now, out);
         true
@@ -172,9 +387,11 @@ impl SflowDecoder {
         buf.resize(orig, 0);
         let mut outp: Vec<Packet> = Vec::new();
         self.dec.batch(Packet::new(buf, 0, 0, 0, 0, dlt), &mut outp);
-        let p = outp.pop()?;
+        let fallback = || outer_ip(hdr, dlt, frame_len.saturating_sub(stripped) as u64);
+        let Some(p) = outp.pop() else { return fallback() };
         if p.m.ip_protocol == 0 && !matches!(p.m.mprotocol, MProto::Tcp | MProto::Udp | MProto::Icmp | MProto::Icmpv6 | MProto::Sctp | MProto::Esp) {
-            return None;
+            // e.g. a tunnel (GRE, ...) whose truncated inner packet does not decode: use the outer header
+            return fallback();
         }
         let ipo = p.m.ip_offset as usize;
         let (src, dst) = if p.m.v6 {
@@ -195,6 +412,7 @@ impl SflowDecoder {
             src_mac: None,
             dst_mac: None,
             bytes: frame_len.saturating_sub(stripped) as u64,
+            extra: None,
         };
         match p.m.ip_protocol {
             6 | 17 | 132 => {
@@ -256,6 +474,7 @@ impl SflowDecoder {
         e.seq = seq;
         self.idle.insert((now, seq), k);
         let r = &mut e.rec;
+        super::merge_extra(&mut r.extra, &s.extra);
         r.last_ms = r.last_ms.max(now);
         r.first_ms = r.first_ms.min(now);
         r.sampling = r.sampling.max(rate as u32);
@@ -292,7 +511,66 @@ impl SflowDecoder {
     }
 }
 
+/// Outer IPv4/IPv6 header of a sampled frame (Ethernet with up to two VLAN tags, or raw IP).
+fn outer_ip(h: &[u8], dlt: u32, bytes: u64) -> Option<Sample> {
+    let mut o = 0;
+    let mut vlan = 0u16;
+    if dlt == DLT_EN10MB {
+        o = 12;
+        let mut et = u16::from_be_bytes([*h.get(o)?, *h.get(o + 1)?]);
+        for _ in 0..2 {
+            if et == 0x8100 || et == 0x88a8 {
+                if vlan == 0 {
+                    vlan = u16::from_be_bytes([*h.get(o + 2)?, *h.get(o + 3)?]) & 0xfff;
+                }
+                o += 4;
+                et = u16::from_be_bytes([*h.get(o)?, *h.get(o + 1)?]);
+            }
+        }
+        if et != 0x0800 && et != 0x86dd {
+            return None;
+        }
+        o += 2;
+    }
+    let ver = h.get(o)? >> 4;
+    let (src, dst, proto, l4) = match ver {
+        4 => (v4(h.get(o + 12..o + 16)?.try_into().ok()?), v4(h.get(o + 16..o + 20)?.try_into().ok()?), *h.get(o + 9)?, o + (h[o] & 15) as usize * 4),
+        6 => (h.get(o + 8..o + 24)?.try_into().ok()?, h.get(o + 24..o + 40)?.try_into().ok()?, *h.get(o + 6)?, o + 40),
+        _ => return None,
+    };
+    let mut s = simple(src, dst, 0, 0, proto, 0, bytes);
+    s.icmp = None;
+    if matches!(proto, 6 | 17 | 132) && h.len() >= l4 + 4 {
+        s.sport = u16::from_be_bytes([h[l4], h[l4 + 1]]);
+        s.dport = u16::from_be_bytes([h[l4 + 2], h[l4 + 3]]);
+        if proto == 6 && h.len() > l4 + 13 {
+            s.flags = h[l4 + 13];
+        }
+    } else if matches!(proto, 1 | 58) && h.len() >= l4 + 2 {
+        s.icmp = Some((h[l4], h[l4 + 1]));
+    }
+    s.vlan = vlan;
+    if dlt == DLT_EN10MB && h.len() >= 12 {
+        s.dst_mac = h[0..6].try_into().ok();
+        s.src_mac = h[6..12].try_into().ok();
+    }
+    Some(s)
+}
+
 fn simple(src: [u8; 16], dst: [u8; 16], sp: u32, dp: u32, proto: u8, fl: u32, len: u64) -> Sample {
     let icmp = if proto == 1 || proto == 58 { Some((sp as u8, dp as u8)) } else { None };
-    Sample { src, dst, sport: sp as u16, dport: dp as u16, proto, flags: fl as u8, icmp, vlan: 0, src_mac: None, dst_mac: None, bytes: len }
+    Sample {
+        src,
+        dst,
+        sport: sp as u16,
+        dport: dp as u16,
+        proto,
+        flags: fl as u8,
+        icmp,
+        vlan: 0,
+        src_mac: None,
+        dst_mac: None,
+        bytes: len,
+        extra: None,
+    }
 }
