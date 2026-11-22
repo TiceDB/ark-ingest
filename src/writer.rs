@@ -175,6 +175,9 @@ impl RewriteOptions {
 pub struct InputInfo {
     pub compressed: bool,
     pub pcapng: bool,
+    /// Uncompressed pcapng the Arkime 7 viewer reads in place (db schema >= 88, files doc with
+    /// `interfaceOffsets`, see `sniff_input_arkime7`).
+    pub pcapng_inplace: bool,
 }
 
 /// Sniff an input: gzip/zstd container and pcapng magic (after decompression).
@@ -184,7 +187,17 @@ pub fn sniff_input(path: &str) -> InputInfo {
     let compressed = (n >= 2 && raw[..2] == [0x1f, 0x8b]) || (n >= 4 && raw == [0x28, 0xb5, 0x2f, 0xfd]);
     let mut m = [0u8; 4];
     let got = reader::open_input(path).and_then(|mut r| r.read(&mut m)).unwrap_or(0);
-    InputInfo { compressed, pcapng: got == 4 && m == [0x0a, 0x0d, 0x0d, 0x0a] }
+    InputInfo { compressed, pcapng: got == 4 && m == [0x0a, 0x0d, 0x0d, 0x0a], pcapng_inplace: false }
+}
+
+/// `sniff_input` for a cluster at Arkime 7 schema (>= 88) when `arkime7`: an uncompressed pcapng that
+/// the Arkime 7 viewer can read in place (`reader::pcapng_interface_offsets`) stays in place in `auto`
+/// mode, and its files doc gets the returned `interfaceOffsets`.
+pub fn sniff_input_arkime7(path: &str, arkime7: bool) -> (InputInfo, Option<Vec<u64>>) {
+    let mut info = sniff_input(path);
+    let offs = if arkime7 && info.pcapng && !info.compressed { reader::pcapng_interface_offsets(path) } else { None };
+    info.pcapng_inplace = offs.is_some();
+    (info, offs)
 }
 
 enum Out {
@@ -337,9 +350,9 @@ impl Storage {
         let rewrite = match st.mode {
             StorageMode::Inplace => false,
             StorageMode::Rewrite => true,
-            StorageMode::Auto => info.compressed || info.pcapng,
+            StorageMode::Auto => info.compressed || (info.pcapng && !info.pcapng_inplace),
         };
-        if st.mode == StorageMode::Inplace && (info.compressed || info.pcapng) {
+        if st.mode == StorageMode::Inplace && (info.compressed || (info.pcapng && !info.pcapng_inplace)) {
             eprintln!(
                 "WARNING - input {idx} is {} but pcapWriteMethod=inplace: the viewer can't read its packets",
                 if info.pcapng { "pcapng" } else { "compressed" }

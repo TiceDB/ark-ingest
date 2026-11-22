@@ -287,6 +287,7 @@ fn run_output(cfg: Config, files: &[String], mode: Mode, stats_json: Option<&str
             esout::quick_fingerprint(&abs).unwrap_or_else(|_| esout::path_fingerprint(&abs, size))
         };
         engine.add_provenance(prov);
+        let (info, offs) = writer::sniff_input_arkime7(&abs, es.as_ref().is_some_and(|c| c.arkime7_files()));
         {
             let mut t = table.lock().unwrap();
             if t.files.len() <= idx {
@@ -294,11 +295,9 @@ fn run_output(cfg: Config, files: &[String], mode: Mode, stats_json: Option<&str
             }
             t.files[idx].name = abs.clone();
             t.files[idx].size = size;
-            if es.as_ref().is_some_and(|c| c.arkime7_files()) {
-                t.files[idx].interface_offsets = ark_ingest::reader::pcapng_interface_offsets(&abs);
-            }
+            t.files[idx].interface_offsets = offs;
         }
-        storage.set_input(idx as u32, writer::sniff_input(&abs));
+        storage.set_input(idx as u32, info);
         let res = match &mut es_sink {
             Some(s) => engine.file(&abs, idx as u32, s),
             None => engine.file(&abs, idx as u32, &mut dry_sink),

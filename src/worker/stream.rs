@@ -313,7 +313,15 @@ impl DocSink for WSink {
 }
 
 /// db.c arkime_db_create_file_full (in place) with a given number; an existing doc is kept (replay).
-fn create_files_doc(es: &EsClient, num: u32, name: &str, size: u64, ts_sec: i64, ts_usec: i64) -> Result<(), String> {
+fn create_files_doc(
+    es: &EsClient,
+    num: u32,
+    name: &str,
+    size: u64,
+    ts_sec: i64,
+    ts_usec: i64,
+    interface_offsets: Option<&[u64]>,
+) -> Result<(), String> {
     let mut b: Vec<u8> = Vec::with_capacity(512);
     b.extend_from_slice(format!("{{\"num\":{num}, \"name\":").as_bytes());
     js0n_str(&mut b, name.as_bytes(), true);
@@ -324,6 +332,9 @@ fn create_files_doc(es: &EsClient, num: u32, name: &str, size: u64, ts_sec: i64,
         b.extend_from_slice(b", \"packetPosEncoding\": \"gap0\"");
     }
     b.extend_from_slice(b", \"scheme\": \"file\"");
+    if let Some(offs) = interface_offsets.filter(|o| !o.is_empty() && es.arkime7_files()) {
+        b.extend_from_slice(esout::interface_offsets_field(offs).as_bytes());
+    }
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
     let first_ms = (ts_sec as u64).wrapping_mul(1000).wrapping_add(ts_usec as u64 / 1000);
     b.extend_from_slice(format!(", \"startTimestamp\":{now}, \"firstTimestamp\":{first_ms}}}").as_bytes());
@@ -821,7 +832,7 @@ impl<'a> Run<'a> {
             let num = self.file_num(f)?;
             let (idx, skip) = match (resume, prog.get(&f.file_id)) {
                 (true, Some(p)) => {
-                    let info = writer::sniff_input(&f.path);
+                    let (info, _) = writer::sniff_input_arkime7(&f.path, self.es.arkime7_files());
                     storage.set_input(p.idx, info);
                     (p.idx, p.records)
                 }
@@ -831,23 +842,30 @@ impl<'a> Run<'a> {
                     let e = self.engine.as_mut().unwrap();
                     let idx = e.provenance.read().unwrap().len() as u32;
                     e.add_provenance(prov);
+                    let (info, offs) = writer::sniff_input_arkime7(&f.path, self.es.arkime7_files());
                     {
                         let mut t = self.files.lock().unwrap();
                         if t.files.len() <= idx as usize {
                             t.files.resize(idx as usize + 1, InputFile::default());
                         }
-                        let interface_offsets = if self.es.arkime7_files() { crate::reader::pcapng_interface_offsets(&f.path) } else { None };
-                        t.files[idx as usize] = InputFile { name: f.path.clone(), size, num, interface_offsets, ..Default::default() };
+                        t.files[idx as usize] = InputFile { name: f.path.clone(), size, num, interface_offsets: offs.clone(), ..Default::default() };
                     }
-                    let info = writer::sniff_input(&f.path);
                     if storage.set_input(idx, info) {
                         // rewritten: the ledger number goes to its first output file
                         self.files.lock().unwrap().files[idx as usize].num = 0;
                     } else if !self.fenced.load(Relaxed) {
                         // in place: the files doc names the input; created before any session refers to it
                         let first = f.first_ts.unwrap_or(0);
-                        create_files_doc(&self.es, num, &f.path, size, first.div_euclid(1_000_000_000), first.rem_euclid(1_000_000_000) / 1000)
-                            .map_err(Stop::Error)?;
+                        create_files_doc(
+                            &self.es,
+                            num,
+                            &f.path,
+                            size,
+                            first.div_euclid(1_000_000_000),
+                            first.rem_euclid(1_000_000_000) / 1000,
+                            offs.as_deref(),
+                        )
+                        .map_err(Stop::Error)?;
                     }
                     (idx, 0)
                 }
