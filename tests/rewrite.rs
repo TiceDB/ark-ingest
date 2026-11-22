@@ -223,7 +223,7 @@ fn pcapng_two_linktypes_and_zst_input() {
                 continue; // in-place input
             }
             let rec = read_back(&r, num, p);
-            assert!(all.iter().any(|(ts, data, ol)| &rec[16..] == &data[..]
+            assert!(all.iter().any(|(ts, data, ol)| rec[16..] == data[..]
                 && u32::from_ne_bytes(rec[0..4].try_into().unwrap()) == *ts
                 && u32::from_ne_bytes(rec[12..16].try_into().unwrap()) == *ol));
             checked += 1;

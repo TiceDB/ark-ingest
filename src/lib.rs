@@ -1,5 +1,11 @@
 //! ark-ingest: Arkime-compatible offline pcap ingestion (core engine).
 
+// Crate-wide clippy allowances (CI runs clippy with -D warnings):
+// - too_many_arguments: ports of Arkime C functions keep upstream's parameter lists so they can be read
+//   side by side with capture/*.c.
+// - type_complexity: callback / channel types are spelled out where they are used once.
+#![allow(clippy::too_many_arguments, clippy::type_complexity)]
+
 pub mod bpf;
 pub mod config;
 pub mod corefields;

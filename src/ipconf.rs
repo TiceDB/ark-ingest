@@ -69,10 +69,10 @@ fn parse_override(entries: Vec<(String, Vec<String>)>, t: &mut IpTrie<IpInfo>) -
                 ii.region = Some(r.to_string());
             } else if let Some(c) = v.strip_prefix("city:") {
                 ii.city = Some(c.to_string());
-            } else if let Some((f, val)) = v.split_once(':') {
-                if let Some(t) = fieldops::resolve(f) {
-                    ii.ops.get_or_insert_with(|| FieldOps::new(true)).add(t, val.as_bytes());
-                }
+            } else if let Some((f, val)) = v.split_once(':')
+                && let Some(t) = fieldops::resolve(f)
+            {
+                ii.ops.get_or_insert_with(|| FieldOps::new(true)).add(t, val.as_bytes());
             }
         }
         match t.entry(&k, IpInfo::default) {

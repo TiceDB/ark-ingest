@@ -109,7 +109,10 @@ fn free_bytes(dir: &Path) -> Option<u64> {
     if unsafe { libc::statvfs(c.as_ptr(), &mut s) } != 0 {
         return None;
     }
-    Some(s.f_bavail as u64 * s.f_frsize as u64)
+    // statvfs field types differ between targets (u32 on some 32-bit libcs).
+    #[allow(clippy::unnecessary_cast)]
+    let free = s.f_bavail as u64 * s.f_frsize as u64;
+    Some(free)
 }
 
 fn fsync_dir(dir: &Path) {

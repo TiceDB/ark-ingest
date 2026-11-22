@@ -75,7 +75,7 @@ fn be32(b: &[u8], o: usize) -> u32 {
 fn ntp_ms(v: u64) -> i64 {
     let secs = (v >> 32) as i64 - 2_208_988_800;
     let frac = (v & 0xffff_ffff) as i64;
-    secs * 1000 + (frac * 1000 >> 32)
+    secs * 1000 + ((frac * 1000) >> 32)
 }
 
 impl NetflowDecoder {
@@ -462,15 +462,11 @@ fn record(exporter: [u8; 16], vals: &[(&TField, &[u8])], hdr: Hdr, stream: &Stre
             _ => {}
         }
     }
-    if !have_bytes {
-        if let Some(b) = tot_bytes.or(post_bytes) {
-            r.bytes = b;
-        }
+    if !have_bytes && let Some(b) = tot_bytes.or(post_bytes) {
+        r.bytes = b;
     }
-    if !have_pkts {
-        if let Some(p) = tot_pkts.or(post_pkts) {
-            r.packets = p;
-        }
+    if !have_pkts && let Some(p) = tot_pkts.or(post_pkts) {
+        r.packets = p;
     }
     if let (Some(t), c) = (icmp_t, icmp_c) {
         r.icmp = Some((t, c.unwrap_or(0)));

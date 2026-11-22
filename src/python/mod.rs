@@ -657,6 +657,8 @@ fn load_with(ctx: &mut ParserInit, paths: &[String]) {
     if paths.is_empty() {
         return;
     }
+    // The second cast only changes the lifetime (clippy sees the same type, the borrow checker does not).
+    #[allow(clippy::unnecessary_cast)]
     LOAD.with(|c| c.set(ctx as *mut ParserInit as *mut ParserInit<'static>));
     attach(|py| {
         for p in paths {

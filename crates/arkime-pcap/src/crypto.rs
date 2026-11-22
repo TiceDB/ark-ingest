@@ -141,7 +141,7 @@ pub fn wrap_dek_cbc(passphrase: &str, dek: &[u8]) -> Vec<u8> {
 
 /// Inverse of [`wrap_dek_cbc`] (viewer `createDecipherAES192NoIV`).
 pub fn unwrap_dek_cbc(passphrase: &str, wrapped: &[u8]) -> io::Result<Vec<u8>> {
-    if wrapped.is_empty() || wrapped.len() % 16 != 0 {
+    if wrapped.is_empty() || !wrapped.len().is_multiple_of(16) {
         return Err(io::Error::other("bad aes-192-cbc DEK length"));
     }
     let (key, iv) = evp_bytes_to_key_192(passphrase);

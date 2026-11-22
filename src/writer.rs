@@ -510,10 +510,10 @@ impl State {
         if let Some(o) = self.open.get(&key) {
             let max_t = self.opts.as_ref().map(|x| x.max_file_time_s).unwrap_or(0);
             let max_b = self.opts.as_ref().map(|x| x.max_file_size_b).unwrap_or(u64::MAX);
-            if o.w.packet_bytes_written() >= max_b || (max_t > 0 && p.ts_sec - o.first_sec >= max_t as i64) {
-                if let Err(e) = self.close(key) {
-                    return self.fail(e);
-                }
+            if (o.w.packet_bytes_written() >= max_b || (max_t > 0 && p.ts_sec - o.first_sec >= max_t as i64))
+                && let Err(e) = self.close(key)
+            {
+                return self.fail(e);
             }
         }
         if !self.open.contains_key(&key)

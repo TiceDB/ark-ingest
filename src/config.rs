@@ -662,7 +662,7 @@ impl Config {
     /// True when the given parser (by Arkime .so name, e.g. "arp") is enabled.
     pub fn parser_enabled(&self, name: &str) -> bool {
         let so = format!("{name}.so");
-        !self.disable_parsers.iter().any(|d| *d == so)
+        !self.disable_parsers.contains(&so)
     }
 
     pub fn ether_save(&self, t: u16) -> bool {

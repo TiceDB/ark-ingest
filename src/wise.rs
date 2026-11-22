@@ -591,6 +591,7 @@ impl Wise {
                             let Some(info) = reg.info(id) else { continue };
                             let ftype = info.ftype;
                             // Snapshot the values: lookups may mutate the session (cached results).
+                            #[allow(clippy::needless_late_init)] // assigned per match arm below
                             let vals: Vec<(Vec<u8>, Option<String>)>;
                             let mut ips: Vec<[u8; 16]> = Vec::new();
                             match s.field(id).map(|f| &f.val) {
