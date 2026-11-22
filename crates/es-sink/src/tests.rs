@@ -374,7 +374,7 @@ fn action_lines_and_update() {
     assert_eq!((st.docs_ok, st.retried_items), (1, 1)); // the index op 409 -> dead
     assert_eq!(st.dead_lettered, 1);
     let body = String::from_utf8(es.reqs()[0].body.clone()).unwrap();
-    assert_eq!(body, "{\"update\":{\"_id\":\"i\\\\d\",\"_index\":\"we\\\"ird\"}}\n{\"doc\":{\"a\":1}}\n{\"index\":{\"_index\":\"x\"}}\n{}\n");
+    assert_eq!(body, "{\"update\":{\"_index\":\"we\\\"ird\",\"_id\":\"i\\\\d\"}}\n{\"doc\":{\"a\":1}}\n{\"index\":{\"_index\":\"x\"}}\n{}\n");
 }
 
 #[test]
