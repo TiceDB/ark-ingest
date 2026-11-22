@@ -202,6 +202,23 @@ fn retries_only_failed_items() {
 }
 
 #[test]
+fn incomplete_reply_is_retried_not_assumed_ok() {
+    // a 200 without per-item results says nothing about the items: resend, 409 = already there
+    let es = FakeEs::start(|req, i| match i {
+        0 => Reply::Http(200, r#"{"errors":false}"#.into()),
+        1 => Reply::Http(200, r#"{"errors":false,"items":[{"create":{"status":201}}]}"#.into()),
+        _ => Reply::Http(200, bulk_reply(&vec![409; req.bulk_ids().len()])),
+    });
+    let sink = EsSink::new(cfg(&es.url, "incomplete")).unwrap();
+    for i in 0..4 {
+        sink.submit(op(&i.to_string(), 1));
+    }
+    let st = sink.finish();
+    assert_eq!(es.reqs().len(), 3);
+    assert_eq!((st.docs_ok, st.dup, st.retries, st.dead_lettered), (0, 4, 2, 0));
+}
+
+#[test]
 fn mapping_error_goes_to_dead_letter_and_tag_acks() {
     let es = FakeEs::start(|req, _| {
         let st: Vec<u16> = req.bulk_ids().iter().map(|(_, id)| if id == "bad" { 400 } else { 201 }).collect();
