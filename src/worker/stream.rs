@@ -1088,7 +1088,7 @@ impl<'a> Run<'a> {
                     self.record_positions(&merge);
                     return Err(self.stop_and_release("budget_exhausted").map_or_else(|e| e, Stop::Done));
                 }
-                if (self.last_ck.elapsed() >= self.pol.ck_every || self.bytes_since_ck >= self.pol.ck_bytes) {
+                if self.last_ck.elapsed() >= self.pol.ck_every || self.bytes_since_ck >= self.pol.ck_bytes {
                     self.st.group =
                         Some(GroupProg { file_ids: g.iter().map(|f| f.file_id).collect(), acc_start: acc_start.clone(), dedup: merge.state.clone() });
                     self.record_positions(&merge);
