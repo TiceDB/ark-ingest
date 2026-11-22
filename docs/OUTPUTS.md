@@ -18,7 +18,7 @@ summary line / `--stats-json` report `mode=kafka|clickhouse|es`. The lease worke
 waits for the same counters before it completes a lease. Retry settings are shared with the ES sink:
 `esRetryForever` (default true: retry until accepted), `esMaxAttempts` (when not forever),
 `deadLetterDir` (`<sink>-deadletter.ndjson`, fsynced). Worker-only ES features (drafts, re-parse delete
-by query) still act on ES and are not meaningful with Kafka/ClickHouse.
+by query) need Elasticsearch sessions: the worker refuses them with Kafka/ClickHouse.
 
 ## Kafka (`--features kafka`)
 
@@ -110,11 +110,48 @@ cluster db to Postgres like dev7 capture/db.pg.c (#4430); the sessions need thei
 
 Client: a small synchronous libpq subset (`src/pgdb.rs`, `postgres-protocol` for the wire messages and
 SCRAM-SHA-256/MD5): URI form only, keys `host` (name, address or unix socket directory), `hostaddr`,
-`port`, `user`, `password`, `dbname`, `sslmode`, `connect_timeout`, `application_name`, the PG*
-environment variables and `~/.pgpass`. There is no TLS: `sslmode=require|verify-*` is refused, and so
-is a remote host without an explicit `sslmode=disable` (dev7 defaults a remote server to `verify-full`);
-use a local socket/loopback (or a TLS proxy). `dbPrefix` must be letters, digits and `_`. The lease
-worker (`ark-ingest worker`, re-enrich) still needs an Elasticsearch cluster db.
+`port`, `user`, `password`, `dbname`, `sslmode`, `sslrootcert`, `connect_timeout`, `application_name`,
+the PG* environment variables (incl. `PGSSLMODE`, `PGSSLROOTCERT`) and `~/.pgpass`. `dbPrefix` must be
+letters, digits and `_`.
+
+TLS (rustls, ring) follows libpq's `sslmode`:
+
+| sslmode | TLS | verified |
+|---|---|---|
+| `disable` | never | - |
+| `allow` | plain first, TLS when the server refuses the plain connection (`hostssl`) | no |
+| `prefer` (default) | when the server offers it (SSLRequest); a failed handshake retries plain | no |
+| `require` | always, else an error | no, unless a root certificate is given or `~/.postgresql/root.crt` exists (then as verify-ca) |
+| `verify-ca` | always | chain against the root certificate |
+| `verify-full` | always | chain and host name (DNS name or IP address in the certificate) |
+
+`sslrootcert` is a PEM file (several certificates allowed) or `system` (the OS store: `SSL_CERT_FILE`,
+else the distribution bundle such as `/etc/ssl/certs/ca-certificates.crt`); without it the verify modes
+use `~/.postgresql/root.crt` and fail when it is missing. `sslrootcert=system` only with `verify-full`
+(libpq 16). Like dev7 db.pg.c, a remote host (not loopback or a socket) without `sslmode` gets
+`sslmode=verify-full` and `sslrootcert=system`. Unix sockets never use TLS. Client certificates
+(`sslcert`/`sslkey`), `sslnegotiation=direct` and channel binding (`SCRAM-SHA-256-PLUS`) are not
+supported. Tested with `tests/pg_tls.rs` against a Postgres 18 cluster with `ssl = on` and a `hostssl`-only
+pg_hba (a throwaway cluster: `pg_createcluster 18 arktls -p 5544`, a self-signed CA + server certificate
+for `localhost` in `ssl_cert_file`/`ssl_key_file`, then `ARK_TEST_PG_TLS=postgres://u:p@localhost:5544/db
+ARK_TEST_PG_TLS_CA=ca.crt ARK_TEST_PG_TLS_OTHER_CA=other.crt cargo test --release --test pg_tls`):
+require, prefer, allow (falls back to TLS), disable (refused by `hostssl`), verify-full by name and its
+refusal for an IP the certificate doesn't name, verify-ca, require with a root certificate, a wrong CA
+refused in every verifying mode, and the cluster db tables over verify-full.
+
+The lease worker (`ark-ingest worker`) runs with a Postgres cluster db too: files docs (in place, per
+pcapng section, rewritten outputs), the `fn-<node>` sequence, fields and stats go to Postgres, the
+sessions to `sessionsDbUrl` (Elasticsearch or ClickHouse). Replays keep an existing in-place files doc
+(`INSERT ... ON CONFLICT DO NOTHING`), the crash cleanup of partial rewritten outputs reads and deletes
+their Postgres rows, and the merged session counters of a partitioned batch are written by the
+coordinator when its `elasticsearch.clusterDbUrl` names the cluster db, else by the worker that completes
+the last partition.
+Drafts and re-parse leases (and `ark-ingest reenrich`) need Elasticsearch sessions. The coordinator's
+node delete job removes the node's Postgres rows (files docs, `fn-<node>`, stats, dstats) when
+`elasticsearch.clusterDbUrl` names the cluster db (it connects without TLS, like to its own database:
+`ssl*` url parameters are dropped); `crates/coordinator/tests/delete_es.rs`
+`delete_interface_job_pg_cluster`.
+Tested by `tests/worker/wtest.py --only pgsplit,pgpart,pgchaos` (see PROGRESS.md).
 
 Verified against dev7 capture b4ebe088a built with libpq (`scripts/arkime7-pg-compare.py`, then
 `scripts/arkime7-compare.py --pg-a/--pg-b` for the ClickHouse sessions): same config except the database
@@ -142,8 +179,12 @@ own files doc (same `name`, that section's `interfaceOffsets`, `first` = its fir
 its first written packet; packets are positioned by their absolute file offset and reference their
 section's file number. The close update of each section carries dev7's slot accounting: `packets` and
 `lastTimestamp` of that section, `filesize`/`packetsSize` = the bytes of the 1 MiB read chunks that
-started while the section was current. Compressed pcapng is still rewritten; the lease worker keeps
-rewriting multi-section files.
+started while the section was current. Compressed pcapng is still rewritten. The lease worker does
+the same: the first section's files doc takes the file's ledger number, section k > 0 a number recorded
+with the coordinator under key `sec<k>` before use (shared by the partitions of a partitioned stream,
+which report one session-counter entry per section), `first` of a later section is its first record (read
+from the section's header blocks and first packet block only), and the close updates per section are
+written when the file's group ends.
 
 ## Arkime 7 parser profile (`arkimeVersion=7`)
 
@@ -162,6 +203,18 @@ directions, dcerpc data representation, sip request lines), arp.so loaded by def
 per mProtocol, igmp/pim sessions per address pair and lldp/xid/esis/isis per MAC pair, TCP sessions
 without a handshake synced on their lowest sequence, and the matching field docs. Parity: 100% vs the
 dev7 goldens (`oracle/arkime7/run.sh`, goldens from `oracle/arkime7/gen-goldens.sh`: the corpus plus the
-fragment cases of `oracle/arkime7/mkfrags.py`), while the default profile stays 100% vs the Arkime 6
-goldens. Not ported: dev7's raw UTF-8 DNS labels (kept as sent when visible, `dns:raw-utf8`), which no
-corpus pcap exercises.
+fragment cases of `oracle/arkime7/mkfrags.py` and the raw UTF-8 DNS names of
+`oracle/arkime7/mkdnsutf8.py`), while the default profile stays 100% vs the Arkime 6 goldens.
+
+dev7's raw UTF-8 DNS labels: a label of printable ASCII or valid UTF-8 whose characters are all visible
+(glib `g_unichar_type` not control, format except ZWNJ/ZWJ, unassigned, private use, surrogate, line or
+paragraph separator) is kept as sent instead of `M-`/`^` escaped; a name with such a label is stored
+`g_utf8_strdown`ed (not IDNA mapped) when `g_hostname_to_unicode` accepts it (IDNA dots, punycode
+labels, nameprep's prohibited characters after NFKC), else with `bad-hostname`; plain DNS tags it
+`dns:raw-utf8`, while mDNS and LLMNR (UTF-8 names by RFC) get neither tag. Decoded punycode and the
+fallbacks of answer names and PTR/SRV/NS targets are lowercased too. The glib behaviour comes from
+tables generated from the glib 2.88 that dev7 links (`scripts/gen-glib-unicode.c` ->
+`src/parsers/util/glib_unicode.rs`: visibility, `g_utf8_strdown` incl. final sigma, nameprep).
+`oracle/arkime7/pcap/{dns,mdns,llmnr}-utf8.pcap` (31 names each: raw, uppercase, mixed punycode,
+invalid UTF-8, invisible and prohibited characters, IDNA dots, sigma, dotted I, Kelvin, DNS-SD instance
+names; in queries, answers and CNAME/NS/MX/PTR/SRV/HTTPS rdata) match dev7 100%.

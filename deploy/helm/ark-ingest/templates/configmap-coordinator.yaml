@@ -7,6 +7,9 @@
 {{- $_ = set $es "username" "${ES_USERNAME}" -}}
 {{- $_ = set $es "password" "${ES_PASSWORD}" -}}
 {{- end -}}
+{{- if include "ark.pgCluster" . -}}
+{{- $_ = set $es "clusterDbUrl" "${ARK_CLUSTER_DB_URL}" -}}
+{{- end -}}
 {{- $_ = set $c "elasticsearch" (merge (default dict $c.elasticsearch) $es) -}}
 {{- $m := default dict $c.manifest -}}
 {{- if not $m.allowedPathPrefixes -}}

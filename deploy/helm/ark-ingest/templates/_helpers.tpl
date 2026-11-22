@@ -125,3 +125,19 @@ Convert a Kubernetes memory quantity (e.g. 2Gi, 512Mi, 8G, 1000000) to bytes (in
       optional: true
 {{- end }}
 {{- end -}}
+
+{{/* Arkime 7 Postgres cluster db enabled (non-empty string = true). */}}
+{{- define "ark.pgCluster" -}}
+{{- if or .Values.clusterDb.url .Values.clusterDb.existingSecret -}}true{{- end -}}
+{{- end -}}
+
+{{/* ARK_CLUSTER_DB_URL env var (Postgres cluster db DSN) when enabled. */}}
+{{- define "ark.clusterDbEnv" -}}
+{{- if include "ark.pgCluster" . }}
+- name: ARK_CLUSTER_DB_URL
+  valueFrom:
+    secretKeyRef:
+      name: {{ .Values.clusterDb.existingSecret | default (printf "%s-clusterdb" (include "ark.fullname" .)) }}
+      key: {{ if .Values.clusterDb.existingSecret }}{{ .Values.clusterDb.existingSecretKey }}{{ else }}clusterDbUrl{{ end }}
+{{- end }}
+{{- end -}}

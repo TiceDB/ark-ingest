@@ -930,6 +930,13 @@ async fn complete_partition(
         .flat_map(|fd| if let Some(a) = fd.as_array() { a.clone() } else { vec![fd.clone()] })
         .collect();
     let pg_cluster = parts.iter().any(|p| p.cluster_db.as_deref() == Some("postgres"));
+    let pg_url = st.cfg.elasticsearch.cluster_db_url.as_deref().filter(|u| u.starts_with("postgres"));
+    let written = !pg_cluster || pg_url.is_some();
+    if pg_cluster && let Some(url) = pg_url {
+        if let Err(e) = crate::jobs::pg_cluster_files_sessions(url, &st.cfg.elasticsearch.prefix, &node, &docs).await {
+            tracing::warn!(stream, "files doc session counters (Postgres cluster db): {e:#}");
+        }
+    }
     for fd in docs.iter().filter(|_| !pg_cluster) {
         let (Some(num), Some(a), Some(b)) = (fd["num"].as_i64(), fd["started"].as_i64(), fd["present"].as_i64()) else { continue };
         let path = format!("{}files/_update/{}-{num}", st.cfg.elasticsearch.prefix, node);
@@ -939,7 +946,7 @@ async fn complete_partition(
         }
     }
     Ok(json!({"ok": true, "partition": part, "partitions_pending": 0, "files_updated": updated, "files_returned": returned, "state": merged.state,
-              "files_docs": docs}))
+              "files_docs": docs, "files_docs_written": written}))
 }
 
 /// Merge the partition results of one batch (PLAN §8.1 accounting: `packets_read` once, sessions and
