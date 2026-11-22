@@ -37,6 +37,8 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod flowstream;
+#[path = "../../../src/flows/v9frame.rs"]
+mod v9frame;
 
 static STOP: AtomicBool = AtomicBool::new(false);
 const MAX_RECORD: usize = 256 * 1024;
@@ -68,6 +70,10 @@ struct Counters {
     connections: AtomicU64,
     stream_errors: AtomicU64,
     truncated_tail_bytes: AtomicU64,
+    /// Flow export over TCP: bytes discarded (NetFlow v9 packets that cannot be framed, resyncs).
+    stream_discarded_bytes: AtomicU64,
+    stream_resyncs: AtomicU64,
+    v9_unframed: AtomicU64,
     backpressure_waits: AtomicU64,
     write_retries: AtomicU64,
     udp_malformed: AtomicU64,
@@ -87,6 +93,9 @@ impl Counters {
             ("connections", self.connections.load(Relaxed)),
             ("stream_errors", self.stream_errors.load(Relaxed)),
             ("truncated_tail_bytes", self.truncated_tail_bytes.load(Relaxed)),
+            ("stream_discarded_bytes", self.stream_discarded_bytes.load(Relaxed)),
+            ("stream_resyncs", self.stream_resyncs.load(Relaxed)),
+            ("v9_unframed", self.v9_unframed.load(Relaxed)),
             ("backpressure_waits", self.backpressure_waits.load(Relaxed)),
             ("write_retries", self.write_retries.load(Relaxed)),
             ("udp_malformed", self.udp_malformed.load(Relaxed)),
