@@ -8,6 +8,7 @@
 
 pub mod ckptfile;
 pub mod coord;
+pub mod counters;
 pub mod input;
 pub mod metrics;
 pub mod reenrich;
@@ -148,6 +149,14 @@ pub fn main(args: &[String]) -> i32 {
     {
         eprintln!("WARNING - metrics endpoint {l}: {e}");
     }
+    let counters = match counters::CounterWriter::from_config(&base.raw) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("ERROR - {e}");
+            return 1;
+        }
+    };
+    let pg_cluster = counters.is_some();
     let ctx = Arc::new(Ctx {
         coord: Coordinator::new(&coord_url, &worker_id),
         cfg_text: text,
@@ -158,6 +167,7 @@ pub fn main(args: &[String]) -> i32 {
         budget_released: Mutex::new(HashSet::new()),
         fields_done: Mutex::new(HashSet::new()),
         late_handed_back: Mutex::new(HashSet::new()),
+        counters,
     });
     eprintln!("INFO - worker {worker_id} class {class} streams {streams} coordinator {coord_url}");
     let active = Arc::new(AtomicUsize::new(0));
@@ -168,7 +178,19 @@ pub fn main(args: &[String]) -> i32 {
         handles.retain(|h| !h.is_finished());
         let free = streams.saturating_sub(active.load(Relaxed));
         if free > 0 {
-            match ctx.coord.lease(&class, free as u32, max_files) {
+            let got = ctx.coord.lease(&class, free as u32, max_files, pg_cluster);
+            if let (Ok((_, rows)), Some(cw)) = (&got, &ctx.counters)
+                && !rows.is_empty()
+            {
+                let ids = cw.apply(rows);
+                eprintln!("INFO - wrote {}/{} merged files doc counters handed out by the coordinator", ids.len(), rows.len());
+                if !ids.is_empty()
+                    && let Err(e) = ctx.coord.counters_applied(&ids)
+                {
+                    eprintln!("WARNING - acknowledging files doc counters: {e}");
+                }
+            }
+            match got.map(|(l, _)| l) {
                 Ok(leases) if !leases.is_empty() => {
                     backoff = Duration::from_millis(500);
                     for l in leases {

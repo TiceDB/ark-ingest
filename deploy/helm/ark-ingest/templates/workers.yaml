@@ -111,12 +111,14 @@ spec:
             - { name: tmp, mountPath: /tmp }
             - { name: spill, mountPath: {{ $.Values.worker.spill.mountPath }} }
             - { name: shared, mountPath: {{ $.Values.sharedFs.mountPath }} }
+            {{- if $.Values.postgres.caSecret }}{{ include "ark.pgCaMount" $ | nindent 12 }}{{- end }}
       volumes:
         - name: config
           configMap:
             name: {{ $fullname }}-ingest
         - name: tmp
           emptyDir: { medium: Memory, sizeLimit: 16Mi }
+        {{- if $.Values.postgres.caSecret }}{{ include "ark.pgCaVolume" $ | nindent 8 }}{{- end }}
         - name: spill
           {{- if eq $.Values.worker.spill.type "hostPath" }}
           hostPath:
