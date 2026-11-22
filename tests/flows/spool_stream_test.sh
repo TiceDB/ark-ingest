@@ -11,6 +11,11 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../.." && pwd)
 BIN=${BIN:-$ROOT/target/release/ark-ingest}
 SPOOL=${SPOOL:-$ROOT/crates/spooler/target/release/ark-spool}
+# The spooler is its own crate (not a workspace member): build it on a fresh checkout instead of
+# failing later with "connection refused".
+if [ ! -x "$SPOOL" ]; then
+  (cd "$ROOT/crates/spooler" && cargo build --release --quiet)
+fi
 S=$(mktemp -d)
 trap 'kill $SPID 2>/dev/null || true; rm -rf "$S"' EXIT
 printf '[default]\nelasticsearch=http://127.0.0.1:1\n' > "$S/c.ini"
