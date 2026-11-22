@@ -109,6 +109,22 @@ pub struct FileStats {
 }
 
 // ---------------------------------------------------------------------------
+/// Resumable state of a writer (mid-file progress checkpoints, see [`PcapWriter::snapshot`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WriterState {
+    /// Length of the file prefix that is final: every complete block (compressed) or every byte
+    /// (uncompressed). A resume truncates the file to this length.
+    pub durable: u64,
+    /// Uncompressed bytes of the open block (compressed files), replayed on resume.
+    pub block: Vec<u8>,
+    /// Totals including the open block.
+    pub stats: FileStats,
+    /// Encrypted files: the files-doc key fields (the DEK is unwrapped with the KEK on resume).
+    pub encryption: Option<EncryptionInfo>,
+    /// simpleShortHeader base second.
+    pub short_base: Option<u32>,
+}
+
 struct Sink<W: Write> {
     out: W,
     cipher: Option<FileCipher>,
@@ -275,6 +291,9 @@ pub struct PcapWriter<W: Write> {
     stats: FileStats,
     /// simpleShortHeader base second (`thiszone`).
     short_base: Option<u32>,
+    /// Keep the uncompressed bytes of the open block (`set_resumable`).
+    resumable: bool,
+    block_buf: Vec<u8>,
 }
 
 impl<W: Write> PcapWriter<W> {
@@ -330,6 +349,8 @@ impl<W: Write> PcapWriter<W> {
             meta,
             stats: FileStats::default(),
             short_base,
+            resumable: false,
+            block_buf: Vec::new(),
         };
 
         let mut hdr = [0u8; 20];
@@ -363,6 +384,132 @@ impl<W: Write> PcapWriter<W> {
         &self.meta
     }
 
+    /// Keep the uncompressed bytes of the open block so that [`snapshot`](Self::snapshot) can
+    /// capture a resumable state (one copy of the data, at most one block of memory).
+    pub fn set_resumable(&mut self, on: bool) {
+        self.resumable = on;
+        if !on {
+            self.block_buf = Vec::new();
+        }
+    }
+
+    /// The output (e.g. to fsync the file after [`snapshot`](Self::snapshot)).
+    pub fn get_mut(&mut self) -> &mut W {
+        &mut self.sink.out
+    }
+
+    /// Can this writer be snapshotted? gzip streams are not resumable (zlib state).
+    pub fn resumable(&self) -> bool {
+        match self.comp {
+            Comp::None => true,
+            Comp::Zstd(_) => self.resumable,
+            Comp::Gzip(_) => false,
+        }
+    }
+
+    /// Flush `W` and return the state [`resume`](Self::resume) continues from. The bytes after
+    /// `durable` that `W` already received are rewritten by the resumed writer.
+    pub fn snapshot(&mut self) -> io::Result<WriterState> {
+        if !self.resumable() {
+            return Err(io::Error::other("writer state is not resumable (gzip, or not set_resumable)"));
+        }
+        self.sink.out.flush()?;
+        let durable = if matches!(self.comp, Comp::None) { self.sink.pos } else { self.block_start };
+        Ok(WriterState {
+            durable,
+            block: self.block_buf.clone(),
+            stats: self.stats,
+            encryption: self.meta.encryption.clone(),
+            short_base: self.short_base,
+        })
+    }
+
+    /// Continue a file from a [`snapshot`](Self::snapshot). `out` must be positioned at
+    /// `st.durable` (the caller truncates the file there). The output is byte-identical to a writer
+    /// that was never interrupted (same blocks, same positions).
+    pub fn resume(out: W, opts: WriterOptions, st: &WriterState) -> io::Result<Self> {
+        let mut block_size = opts.block_size;
+        let mut uncompressed_bits = 0;
+        let comp = match opts.compression {
+            Compression::None => Comp::None,
+            Compression::Gzip { .. } => return Err(io::Error::other("gzip output can't be resumed")),
+            Compression::Zstd { level } => Comp::Zstd(Zs::new(level)?),
+        };
+        if !matches!(comp, Comp::None) {
+            if !(8191..=0xfffff).contains(&block_size) {
+                return Err(io::Error::other("block_size must be 8191..=1048575"));
+            }
+            uncompressed_bits = (block_size as f64).log2().ceil() as u32;
+            if 1u32 << uncompressed_bits == block_size {
+                block_size -= 1;
+            }
+        }
+        let cipher = match (&opts.encryption, &st.encryption) {
+            (Some(e), Some(info)) => Some(crypto::resume_cipher(&e.kek.passphrase, info, st.durable)?),
+            (None, None) => None,
+            _ => return Err(io::Error::other("encryption settings differ from the checkpointed file")),
+        };
+        let meta = FileMeta {
+            compression: match opts.compression {
+                Compression::Zstd { .. } => Some("zstd"),
+                _ => None,
+            },
+            uncompressed_bits: (uncompressed_bits != 0).then_some(uncompressed_bits),
+            encryption: st.encryption.clone(),
+            short_header: st.short_base.is_some(),
+        };
+        let mut w = PcapWriter {
+            sink: Sink { out, cipher, pos: st.durable, tmp: Vec::new() },
+            comp,
+            block_size,
+            uncompressed_bits,
+            block_start: st.durable,
+            pos_in_block: 0,
+            meta,
+            stats: st.stats,
+            short_base: st.short_base,
+            resumable: true,
+            block_buf: Vec::new(),
+        };
+        if !matches!(w.comp, Comp::None) {
+            // replay the open block with the same write calls (record header, record data)
+            let b = &st.block;
+            let hl = if st.short_base.is_some() { 6 } else { 16 };
+            let mut i = 0;
+            while i < b.len() {
+                if i + hl > b.len() {
+                    return Err(io::Error::other("corrupt checkpointed block"));
+                }
+                let caplen = if hl == 6 {
+                    u16::from_ne_bytes(b[i..i + 2].try_into().unwrap()) as usize
+                } else {
+                    u32::from_ne_bytes(b[i + 8..i + 12].try_into().unwrap()) as usize
+                };
+                let end = i + hl + caplen;
+                if end > b.len() {
+                    return Err(io::Error::other("corrupt checkpointed block"));
+                }
+                w.feed_block(&b[i..i + hl])?;
+                w.feed_block(&b[i + hl..end])?;
+                i = end;
+            }
+        } else if !st.block.is_empty() {
+            return Err(io::Error::other("uncompressed writer state with block data"));
+        }
+        Ok(w)
+    }
+
+    /// `write_output` of already counted bytes (resume).
+    fn feed_block(&mut self, data: &[u8]) -> io::Result<()> {
+        match &mut self.comp {
+            Comp::Zstd(zs) => zs.feed(&mut self.sink, data, ZSTD_EndDirective::ZSTD_e_continue)?,
+            _ => return Err(io::Error::other("not a resumable compression")),
+        }
+        self.pos_in_block += data.len() as u32;
+        self.block_buf.extend_from_slice(data);
+        Ok(())
+    }
+
     pub fn stats(&self) -> &FileStats {
         &self.stats
     }
@@ -388,6 +535,9 @@ impl<W: Write> PcapWriter<W> {
             Comp::Zstd(zs) => {
                 zs.feed(&mut self.sink, data, ZSTD_EndDirective::ZSTD_e_continue)?;
                 self.pos_in_block += data.len() as u32;
+                if self.resumable {
+                    self.block_buf.extend_from_slice(data);
+                }
             }
         }
         self.stats.packets_size += data.len() as u64;
@@ -403,6 +553,7 @@ impl<W: Write> PcapWriter<W> {
         // All compressed output so far has been handed to the sink.
         self.block_start = self.sink.pos;
         self.pos_in_block = 0;
+        self.block_buf.clear();
         Ok(())
     }
 

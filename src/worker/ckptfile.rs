@@ -18,7 +18,7 @@ use crate::shard::SesRec;
 
 const MAGIC: &[u8; 8] = b"ARKCKPT\x01";
 const PART_MAGIC: &[u8; 8] = b"ARKPART\x01";
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub enum CkKind {
@@ -82,6 +82,22 @@ impl CkDir {
     /// Reference for a new checkpoint of generation `generation`.
     pub fn new_ref(&self, generation: i64, seq: u32) -> String {
         format!("{}/{generation}-{seq}.ckpt", self.stream_dir)
+    }
+
+    /// Remove the partition checkpoint directories (`p<i>of<k>`) of a stream that is no longer
+    /// partitioned.
+    pub fn cleanup_partitions(&self) {
+        let dir = self.root.join(&self.stream_dir);
+        let Ok(rd) = std::fs::read_dir(&dir) else { return };
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let is_part = name.strip_prefix('p').and_then(|r| r.split_once("of")).is_some_and(|(a, b)| {
+                !a.is_empty() && !b.is_empty() && a.bytes().all(|c| c.is_ascii_digit()) && b.bytes().all(|c| c.is_ascii_digit())
+            });
+            if is_part && e.path().is_dir() {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
     }
 
     /// Delete every checkpoint file of the stream except those belonging to `keep`.

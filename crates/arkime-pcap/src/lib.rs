@@ -24,4 +24,6 @@ pub use packetpos::{
     LOCAL_INDEX_MAX_FILES, PacketPosEncoder, PacketPosError, PacketPosMode, decode_local_index, decode_packet_pos, local_index_runs,
 };
 pub use reader::PcapReader;
-pub use writer::{Compression, DEFAULT_BLOCK_SIZE, Encryption, FileMeta, FileStats, MAX_RECORD_CAPLEN, PacketWrite, PcapWriter, WriterOptions};
+pub use writer::{
+    Compression, DEFAULT_BLOCK_SIZE, Encryption, FileMeta, FileStats, MAX_RECORD_CAPLEN, PacketWrite, PcapWriter, WriterOptions, WriterState,
+};
