@@ -467,6 +467,17 @@ pub struct Config {
     pub arkime7: bool,
 }
 
+static ARKIME7: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The process runs the Arkime 7 profile (`arkimeVersion=7`, set by engine::init_globals).
+pub fn arkime7() -> bool {
+    ARKIME7.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn set_arkime7(on: bool) {
+    ARKIME7.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 fn normalize_prefix(mut p: String) -> String {
     if !p.is_empty() && !p.ends_with('_') {
         p.push('_');

@@ -13,6 +13,8 @@ struct Fields {
     filename: FieldId,
     response_code: FieldId,
     banner: FieldId,
+    /// Arkime 7: ftp.responseMsg (NONE in the Arkime 6 profile).
+    response_msg: FieldId,
 }
 static F: OnceLock<Fields> = OnceLock::new();
 fn f() -> &'static Fields {
@@ -92,6 +94,10 @@ impl Ftp {
         }
         let code = (line[0] - b'0') as i32 * 100 + (line[1] - b'0') as i32 * 10 + (line[2] - b'0') as i32;
         s.add_int(f().response_code, code);
+        // dev7: final reply text, skipping the per transfer 150/226 chatter
+        if f().response_msg != FieldId::NONE && line[3] == b' ' && len > 4 && code != 150 && code != 226 {
+            s.add_string(f().response_msg, &line[..len.min(128)]);
+        }
         if !self.saw_banner && code == 220 {
             let mut m = &line[4..];
             while !m.is_empty() && matches!(m[0], b'-' | b' ' | b'\t') {
@@ -185,7 +191,12 @@ pub fn init(c: &mut ParserInit) {
     let banner = r.define("ftp", "termfield", "ftp.banner", "Banner", "ftp.banner", "FTP server welcome banner", StrHash, CNT);
     c.tcp("ftp", "", 0, b"220 ", classify);
     c.tcp("ftp", "", 0, b"220-", classify);
-    let _ = F.set(Fields { command, filename, response_code, banner });
+    let response_msg = if c.cfg.arkime7 {
+        c.fields.define("ftp", "termfield", "ftp.responseMsg", "Response Message", "ftp.responseMsg", "FTP server reply lines", StrHash, CNT)
+    } else {
+        FieldId::NONE
+    };
+    let _ = F.set(Fields { command, filename, response_code, banner, response_msg });
 }
 
 #[cfg(test)]

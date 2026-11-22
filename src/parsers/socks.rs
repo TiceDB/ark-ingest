@@ -11,7 +11,28 @@ struct F {
     port: FieldId,
     user: FieldId,
     host: FieldId,
+    /// Arkime 7 (dev7 socks.c): version, reply status, bound address (None in the Arkime 6 profile).
+    v7: Option<F7>,
 }
+
+struct F7 {
+    version: FieldId,
+    status: FieldId,
+    bound_ip: FieldId,
+    bound_port: FieldId,
+}
+
+const SOCKS5_STATUS: [&str; 9] = [
+    "succeeded",
+    "failure",
+    "not-allowed",
+    "network-unreachable",
+    "host-unreachable",
+    "refused",
+    "ttl-expired",
+    "command-not-supported",
+    "address-type-not-supported",
+];
 static ST: OnceLock<F> = OnceLock::new();
 
 const S4_REPLY: u8 = 0;
@@ -52,6 +73,17 @@ impl Socks {
                     }
                     s.add_int(f.port, self.port as i32);
                     s.add_protocol("socks");
+                    if let Some(v) = &f.v7 {
+                        s.add_int(v.version, 4);
+                        s.add_str(v.status, ["granted", "rejected", "no-identd", "identd-mismatch"][(data[1] - 0x5a) as usize]);
+                        // DSTIP/DSTPORT in the reply are the bound address when the server fills them in
+                        if data[4..8] != [0; 4] {
+                            s.add_ip4(v.bound_ip, [data[4], data[5], data[6], data[7]]);
+                        }
+                        if data[2] != 0 || data[3] != 0 {
+                            s.add_int(v.bound_port, u16::from_be_bytes([data[2], data[3]]) as i32);
+                        }
+                    }
                     if let Some(u) = self.user.take() {
                         s.add_string(f.user, &u);
                     }
@@ -152,6 +184,13 @@ impl Socks {
                         if rem < 22 {
                             return ParserRc::Unregister;
                         }
+                        if f.v7.is_some() {
+                            self.port = u16::from_be_bytes([data[20], data[21]]);
+                            let mut a = [0u8; 16];
+                            a.copy_from_slice(&data[4..20]);
+                            s.add_ip6(f.ip, a);
+                            s.add_int(f.port, self.port as i32);
+                        }
                         22
                     }
                     _ => return ParserRc::Continue,
@@ -162,6 +201,12 @@ impl Socks {
             S5_CONN_REPLY => {
                 if rem < 6 || data[0] != 5 || data[2] != 0 {
                     return ParserRc::Unregister;
+                }
+                if let Some(v) = &f.v7 {
+                    s.add_int(v.version, 5);
+                    if let Some(st) = SOCKS5_STATUS.get(data[1] as usize) {
+                        s.add_str(v.status, st);
+                    }
                 }
                 if data[1] != 0 {
                     s.add_tag("socks:connect-failed");
@@ -176,6 +221,16 @@ impl Socks {
                 };
                 if rem < consumed {
                     return ParserRc::Unregister;
+                }
+                if let Some(v) = &f.v7 {
+                    if data[3] == 1 {
+                        s.add_ip4(v.bound_ip, [data[4], data[5], data[6], data[7]]);
+                    } else if data[3] == 4 {
+                        let mut a = [0u8; 16];
+                        a.copy_from_slice(&data[4..20]);
+                        s.add_ip6(v.bound_ip, a);
+                    }
+                    s.add_int(v.bound_port, u16::from_be_bytes([data[consumed - 2], data[consumed - 1]]) as i32);
                 }
                 classify_tcp(s, &data[consumed..], which);
                 return ParserRc::Consumed(consumed);
@@ -243,10 +298,29 @@ pub fn init(c: &mut ParserInit) {
     fl.define("socks", "lotextfield", "host.socks.tokens", "Hostname Tokens", "socks.hostTokens", "SOCKS Hostname Tokens", Str, FAKE);
     let port = fl.define("socks", "integer", "port.socks", "Port", "socks.port", "SOCKS destination port", Int, 0);
     let user = fl.define("socks", "termfield", "socks.user", "User", "socks.user", "SOCKS authenticated user", Str, 0);
+    let v7 = c.cfg.arkime7.then(|| {
+        let cat = |c: &str| vec![("category".to_string(), c.to_string())];
+        F7 {
+            version: c.fields.define("socks", "integer", "socks.version", "Version", "socks.version", "SOCKS protocol version", IntGHash, CNT),
+            status: c.fields.define("socks", "termfield", "socks.status", "Status", "socks.status", "SOCKS server reply status", StrHash, CNT),
+            bound_ip: c.fields.define_ex("socks", "ip", "socks.bound.ip", "Bound IP", "socks.boundIp", "SOCKS server bound address from the reply", IpGHash, CNT, cat("ip")),
+            bound_port: c.fields.define_ex(
+                "socks",
+                "integer",
+                "socks.bound.port",
+                "Bound Port",
+                "socks.boundPort",
+                "SOCKS server bound port from the reply",
+                IntGHash,
+                CNT,
+                cat("port"),
+            ),
+        }
+    });
     c.tcp("socks5", "", 0, b"\x05", classify5);
     c.tcp("socks4", "", 0, b"\x04\x02", classify4);
     c.tcp("socks4", "", 0, b"\x04\x01", classify4);
-    let _ = ST.set(F { ip, port, user, host });
+    let _ = ST.set(F { ip, port, user, host, v7 });
 }
 
 #[cfg(test)]

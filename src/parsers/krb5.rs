@@ -13,7 +13,28 @@ struct F {
     sname: FieldId,
     etype: FieldId,
     error: FieldId,
+    /// Arkime 7 (dev7 krb5.c): krb5.msgType, krb5.options, krb5.ticketEtype (NONE in the Arkime 6 profile).
+    msg_type: FieldId,
+    options: FieldId,
+    ticket_etype: FieldId,
 }
+
+/// RFC 4120 5.4.1 kdc-options: (byte of the BIT STRING value incl. the unused-bits byte, bit, name)
+const KDC_OPTIONS: &[(usize, u8, &str)] = &[
+    (1, 0x40, "forwardable"),
+    (1, 0x20, "forwarded"),
+    (1, 0x10, "proxiable"),
+    (1, 0x08, "proxy"),
+    (1, 0x04, "allow-postdate"),
+    (1, 0x02, "postdated"),
+    (2, 0x80, "renewable"),
+    (2, 0x01, "canonicalize"),
+    (4, 0x20, "disable-transited-check"),
+    (4, 0x10, "renewable-ok"),
+    (4, 0x08, "enc-tkt-in-skey"),
+    (4, 0x02, "renew"),
+    (4, 0x01, "validate"),
+];
 static FIELDS: OnceLock<F> = OnceLock::new();
 fn f() -> &'static F {
     FIELDS.get().expect("krb5 fields")
@@ -165,6 +186,20 @@ fn parse_req_body(s: &mut Session, data: &[u8]) {
     let ff = f();
     for e in &seq {
         match e.tag {
+            0 if ff.options != FieldId::NONE => {
+                let t = get_tlv(&mut Bsb::new(e.value));
+                if let Some(v) = t.value
+                    && t.tag == 3
+                    && t.len >= 5
+                    && v.len() >= 5
+                {
+                    for &(byte, bit, name) in KDC_OPTIONS {
+                        if v[byte] & bit != 0 {
+                            s.add_str(ff.options, name);
+                        }
+                    }
+                }
+            }
             1 => parse_principal_name(s, ff.cname, e.value),
             2 => {
                 if let Some(v) = sequence_to_string(e)
@@ -243,11 +278,56 @@ fn parse(s: &mut Session, data: &[u8]) {
         return;
     }
     let v = t.value.unwrap_or(&[]);
+    let ff = f();
+    if ff.msg_type != FieldId::NONE {
+        let name = match t.tag {
+            10 => "AS-REQ",
+            12 => "TGS-REQ",
+            11 => "AS-REP",
+            13 => "TGS-REP",
+            30 => "KRB-ERROR",
+            _ => "",
+        };
+        if !name.is_empty() {
+            s.add_str(ff.msg_type, name);
+        }
+    }
     match t.tag {
         10 | 12 => parse_req(s, v),
-        11 | 13 => s.add_protocol("krb5"),
+        11 | 13 => parse_rep(s, v),
         30 => parse_error(s, v),
         _ => {}
+    }
+}
+
+/// `krb5_parse_rep` (dev7 records the ticket's encryption type).
+fn parse_rep(s: &mut Session, data: &[u8]) {
+    s.add_protocol("krb5");
+    let ff = f();
+    if ff.ticket_etype == FieldId::NONE {
+        return;
+    }
+    for e in get_sequence(data, 7, true) {
+        if e.tag != 5 {
+            continue;
+        }
+        // ticket [APPLICATION 1] SEQUENCE { tkt-vno[0], realm[1], sname[2], enc-part[3] { etype[0], kvno[1], cipher[2] } }
+        let t = get_tlv(&mut Bsb::new(e.value));
+        let Some(tv) = t.value.filter(|_| t.pc != 0) else { break };
+        for te in get_sequence(tv, 4, true) {
+            if te.tag != 3 {
+                continue;
+            }
+            for ee in get_sequence(te.value, 3, true) {
+                if ee.tag != 0 {
+                    continue;
+                }
+                if let Some(n) = etype_name(sequence_to_int(&ee)) {
+                    s.add_str(ff.ticket_etype, n);
+                }
+            }
+        }
+        break;
     }
 }
 
@@ -324,7 +404,31 @@ pub fn init(c: &mut ParserInit) {
     let sname = r.define("krb5", "termfield", "krb5.sname", "sname", "krb5.sname", "Kerberos 5 sname", StrGHash, CNT);
     let etype = r.define("krb5", "termfield", "krb5.etype", "Encryption Type", "krb5.etype", "Kerberos 5 encryption type", StrGHash, CNT);
     let error = r.define("krb5", "termfield", "krb5.error", "Error Code", "krb5.error", "Kerberos 5 error code", StrGHash, CNT);
-    let _ = FIELDS.set(F { realm, cname, sname, etype, error });
+    let (mut msg_type, mut options, mut ticket_etype) = (FieldId::NONE, FieldId::NONE, FieldId::NONE);
+    if c.cfg.arkime7 {
+        msg_type = r.define(
+            "krb5",
+            "termfield",
+            "krb5.msgType",
+            "Message Type",
+            "krb5.msgType",
+            "Kerberos message types seen (AS-REQ, AS-REP, TGS-REQ, TGS-REP, KRB-ERROR)",
+            StrHash,
+            CNT,
+        );
+        options = r.define("krb5", "termfield", "krb5.options", "KDC Options", "krb5.options", "Kerberos request kdc-options flags", StrHash, CNT);
+        ticket_etype = r.define(
+            "krb5",
+            "termfield",
+            "krb5.ticketEtype",
+            "Ticket Encryption Type",
+            "krb5.ticketEtype",
+            "Encryption type of the ticket in the KDC reply",
+            StrHash,
+            CNT,
+        );
+    }
+    let _ = FIELDS.set(F { realm, cname, sname, etype, error, msg_type, options, ticket_etype });
 
     c.udp("krb5", "", 7, b"\x03\x02\x01\x05", udp_classify);
     c.udp("krb5", "", 9, b"\x03\x02\x01\x05", udp_classify);
