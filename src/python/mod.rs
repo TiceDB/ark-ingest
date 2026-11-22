@@ -763,9 +763,22 @@ fn run_script(py: Python<'_>, path: &str) -> bool {
         if set_file {
             globals.set_item("__file__", path)?;
         }
-        let builtins = py.import("builtins")?;
-        let code = builtins.call_method1("compile", (src, path, "exec"))?;
-        let r = builtins.call_method1("exec", (code, &globals));
+        // C API compile (not builtins.compile/exec): on a free-threaded build the builtins do not immortalize
+        // code constants, and every shard thread touching the same int/float/bytes constant then contends on
+        // its atomic reference count (2x CPU for 2 threads on a byte loop, bench/RESULTS.md §4b)
+        let csrc = std::ffi::CString::new(src).map_err(|_| pyo3::exceptions::PyValueError::new_err("source code string cannot contain null bytes"))?;
+        let cpath = std::ffi::CString::new(path).map_err(|_| pyo3::exceptions::PyValueError::new_err("path contains a null byte"))?;
+        // SAFETY: attached; both strings outlive the calls; returned references are owned (or NULL + error set)
+        let r = unsafe {
+            let code = pyo3::ffi::Py_CompileStringExFlags(csrc.as_ptr(), cpath.as_ptr(), pyo3::ffi::Py_file_input, std::ptr::null_mut(), -1);
+            if code.is_null() {
+                Err(PyErr::fetch(py))
+            } else {
+                let code = Bound::from_owned_ptr(py, code);
+                let r = pyo3::ffi::PyEval_EvalCode(code.as_ptr(), globals.as_ptr(), globals.as_ptr());
+                if r.is_null() { Err(PyErr::fetch(py)) } else { Ok(Bound::from_owned_ptr(py, r)) }
+            }
+        };
         if set_file {
             let _ = globals.del_item("__file__");
         }
