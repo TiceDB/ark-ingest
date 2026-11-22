@@ -21,7 +21,7 @@ or where Arkime behaviour looks like a bug that we currently *match*.
 | End-of-input flush order | hash bucket order | session creation order |
 | Idle-thread extra timeout sweeps | depend on thread scheduling | exactly one `process_commands` per packet (deterministic) |
 | Timeout clock with several packet threads | each thread uses its own last packet time (idle threads never expire sessions) | the dispatcher's stream clock is broadcast to every shard on each change |
-| Timeout sweep caps (`timeoutMode=exact`, default when `packetThreads>1`) | per packet at most 10 sessions per idle/closing queue, 50 mid-saves, 10 timers | uncapped: every expired session is handled at the same clock value, so output is identical for any shard count. Differs when many sessions expire in the same second: Arkime first mid-saves a session (cap 50) that is also idle-expired (cap 10), producing an extra segment. mixed.pcap `--tests`: Arkime/`arkime` mode 369,164 docs incl. 178,328 spurious mid-save segments, `exact` 280,000 docs (in ES/dry-run mode both emit 280,000 docs since the empty second segment has no packets, but mid-saved docs carry `rootId`/`segmentCnt`). Corpus: only `arkime_synthetic` differs. `timeoutMode=arkime` (default for one shard) keeps Arkime's behaviour |
+| Timeout sweep caps (`timeoutMode=exact`, default when `packetThreads>1`) | per packet at most 10 sessions per idle/closing queue, 50 mid-saves, 10 timers | uncapped: every expired session is handled at the same clock value, so output is identical for any shard count. Differs when many sessions expire in the same second: Arkime first mid-saves a session (cap 50) that is also idle-expired (cap 10), producing an extra segment. mixed.pcap `--tests`: Arkime/`arkime` mode 369,164 docs incl. 178,328 spurious mid-save segments, `exact` 280,000 docs (in ES/dry-run mode both emit 280,000 docs since the empty second segment has no packets, but mid-saved docs carry `rootId`/`segmentCnt`). Corpus: only `arkime_synthetic` differs. `timeoutMode=arkime` (default for one shard) keeps Arkime's behaviour; `timeoutMode=arkime-strict` reproduces it with any shard count (below) |
 | `maxStreams` | per packet thread, oldest session saved early | unchanged (per shard); with a memory budget, spilling makes it unnecessary |
 | `maxMemPercentage` | process exits when host RAM use exceeds it | `memoryBudget` (default 80% of cgroup limit / RAM): spill idle sessions, then block input; never exits |
 | Files doc creation (ES/dry-run) | at the file's first *written* packet | at the file's first dispatched (decoded) packet, so file numbers are assigned in stream order with any shard count (differs only when that packet is not written, e.g. stopped ESP) |
@@ -111,32 +111,43 @@ or where Arkime behaviour looks like a bug that we currently *match*.
 * http.c: X-Forwarded-For parts are passed to `inet_aton` unstripped, so "a, b" drops `b` (leading space).
 * http2.c: HPACK is a Rust reimplementation of nghttp2's inflater (same error/stickiness semantics, header-by-header processing).
 
-## Timeout sweep caps with several shards (why `timeoutMode=arkime` output needs one shard)
+## Timeout sweep caps with several shards (`timeoutMode=arkime-strict`)
 Arkime's single packet thread runs `arkime_session_process_commands` before every packet with
-`lps` = that thread's last packet second (it can go backwards) and, per call, saves at most 10 heads of the
+`lps` = the previous packet's second (it can go backwards) and, per call, saves at most 10 heads of the
 closing queue, 10 heads of each mprotocol LRU queue (`last_sec + timeout < lps` or queue longer than
-`maxStreams`) and mid-saves at most 50 heads of the TCP write queue (`save_time < lps`). The global result
-depends on the global order of those queues and on the packet index at which each capped batch runs. Making
-N shards reproduce it was investigated with the dispatcher computing the sweep (it sees every packet in order
-and could insert explicit close / mid-save commands into the owning shard's channel before packet k):
-* The dispatcher can mirror creation, LRU order (global packet sequence) and idle candidates from the packets
-  alone, but queue membership also changes inside the shards, invisibly to it: FIN/RST moves a session to the
-  closing queue with `save_time = last_packet + tcpClosingTimeout` (TCP state machine), `_closeNow`/rules and
-  parser `mark_for_close` save immediately, maxPackets/JSON-size mid-saves move a session to the TCP queue
-  tail, WISE holds and Python `incref` delay saves, parser timers (`pq`) fire per shard.
-* A capped decision at packet k needs the exact state after packet k-1 for the queue heads involved. Idle
-  heads are at least `timeout` seconds old, so lagged shard feedback would do for them, but closing / mid-save
-  heads and the `maxStreams` count need the shards' events up to k-1: a barrier (all shards drained) at least
-  at every change of `lps`, plus per-packet lockstep whenever a packet hits a session that is a pending sweep
-  candidate or a queue is at `maxStreams`, then a snapshot of every shard's candidate prefixes merged by global
-  sequence, simulated per packet with Arkime's caps.
-* Cost: sparse captures (one packet per second, the common case in the corpus) degenerate to full lockstep,
-  i.e. slower than one shard; dense captures still drain the pipeline once per packet-second. It also needs a
-  second, exact copy of the session-queue bookkeeping in the dispatcher (session identity incl. vlan/tunnel
-  keys, per-mprotocol timeouts, closing/TCP queues) kept bit-identical with the shards.
-Not implemented for that reason: `timeoutMode=exact` (default for >1 shard) gives shard-count-independent
-output (identical to upstream except when caps bind: corpus `arkime_synthetic`, mixed.pcap), and
-`timeoutMode=arkime` with `packetThreads=1` gives upstream's exact output.
+`maxStreams`) and mid-saves at most 50 heads of the TCP write queue (`save_time < lps`), then `arkime_pq_run`
+(10 timers per queue, this packet's second). The result depends on the global order of those queues and on
+the packet index at which each capped batch runs, so per-shard queues (`timeoutMode=arkime` with N > 1) differ
+from upstream when the caps bind (corpus: `arkime_synthetic`; mixed.pcap).
+
+`timeoutMode=arkime-strict` (opt-in) reproduces the single thread with N shards (`src/engine/strict.rs`,
+ARCHITECTURE.md "Threading"): shards log every queue change of a packet (creation/save, list push/remove,
+deadlines, timer set/delete, incl. FIN/RST closing, `_closeNow`/parser `mark_for_close`, maxPackets and
+JSON-size mid-saves made inside the shard) and send them back per batch; the dispatcher replays them in
+packet order on one global copy of the queues, runs the capped sweep "before packet t" once packets < t are
+replayed (`maxStreams` not divided by `packetThreads`), and sends save / mid-save / timer-fire commands to the
+owning shards. Replay lags dispatch; a packet of session X is held back (barrier: all shards drained) only
+when a not-yet-run sweep could act on X: an idle, closing, mid-save or timer deadline of X (or of its
+in-flight packets) below the largest pending clock, or X's queue possibly over `maxStreams` with X possibly
+within reach of the heads (bounded by X's queue rank). Verified: corpus 198/198 with 2 and 4 shards (also
+spill-force), mixed.pcap identical to upstream with 2 and 4 shards, checkpoints restore across 1/2/3 shards.
+
+Cost (mixed.pcap, 1.16M packets, `--dryrun`, `maxPackets=65535`, 2-core box shared with other jobs, load 4-7,
+so +-20%):
+* `maxStreams` not binding (production default 1.5M): 41 / 108 barriers (0.01% of packets), 2 shards 16.9 s,
+  4 shards 17.0 s vs one shard 19.8 s and `exact` 2 shards 15.0 s: about the cost of `exact`.
+* `maxStreams` binding (`oracle/compare.ini` maxStreams=1000 = 64 UDP sessions): every UDP queue head is
+  evicted by count, so 35% of the packets wait for the shards (405,614 barriers): 2 shards 61.8 s, 4 shards
+  82.1 s vs one shard 8.7 s (7-9x slower than one shard; each barrier is a thread round trip).
+Python: `pythonMode=single` forces one shard (strict mode then is plain `arkime`); with `per-shard` (and
+`free-threaded`) Python callbacks run on the shard threads and act on sessions only through the same logged
+paths (`mark_for_close`, mid-save flags, `incref` holds after the session left the queues), so strict holds:
+python oracle 35/35 files, 4657/4657 values with `-o pythonMode=per-shard|free-threaded -o packetThreads=2|4
+-o timeoutMode=arkime-strict` (free-threaded: `target-ft` build on CPython 3.14.4t).
+When to use: parity checks and replays that must equal an upstream `packetThreads=1` capture byte for byte
+with more than one shard. Otherwise `exact` (shard-count independent, uncapped) is the cheaper choice. With
+WISE, Python holds or `_dropBy*` rules, which act asynchronously or across sessions, strict mode is only as
+deterministic as one shard is.
 
 ## Python host (`src/python`, API 608)
 Parity: `oracle/python/run.sh compare` (upstream capture with `disablePython=false` on Arkime's own

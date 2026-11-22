@@ -122,7 +122,16 @@ cargo test --release            # all pass (213 lib tests + integration tests; t
 ## Phase 5 — Memory budget and spill: done
 - `src/mem.rs` (tracking allocator, cgroup-aware `memoryBudget`, pressure levels, admission control),
   `src/spill.rs` (per-shard postcard+zstd spill, LRU), compact sessions (88 B slot), `packetThreads=N`
-  shards with broadcast stream clock (`src/engine*`, `src/shard*`), `timeoutMode` exact/arkime/auto.
+  shards with broadcast stream clock (`src/engine*`, `src/shard*`), `timeoutMode` exact/arkime/auto/arkime-strict.
+- `timeoutMode=arkime-strict` (resolved gap: Arkime's capped per-packet sweeps with N shards): the dispatcher
+  owns the global timeout queues (`src/engine/strict.rs`), shards report queue changes and run its decisions.
+  Verified by: `OPTS="-o packetThreads=2|4 -o timeoutMode=arkime-strict" scripts/parity.sh` 198/198 files,
+  905/905 sessions, 100% (also with spillForce; `arkime` mode with N > 1 gives 197/198); mixed.pcap vs upstream
+  (`-o maxPackets=65535 -o maxPacketsInQueue=40000`) identical with 2 and 4 shards (392905/392905 sessions);
+  tests/shards.rs (strict N = one packet thread, 9 pcaps + all in one stream, maxStreams binding, spill-force),
+  tests/ckpt.rs (strict checkpoints restored into 1, 2, 3 shards). Throughput (mixed, loaded 2-core box):
+  maxStreams not binding 16.9 s (2 shards) / 17.0 s (4) vs 19.8 s one shard; maxStreams binding (compare.ini:
+  35% of packets need a barrier) 61.8 s / 82.1 s vs 8.7 s one shard. Opt-in parity mode, DEVIATIONS.md.
 - Verified by: `--spill-force` corpus byte-identical (unspillable_total = 0); 1/2/4 shards identical sorted
   output (also with spill-force); `scripts/cgroup-run.sh` scan 25%/50%, mixed 50%, scan5 at 2 GB: no OOM,
   identical output (bench/NOTES.md); bench/RESULTS.md §3: scan5 completes at 2 GB / 1 GB / 512 MB
@@ -290,11 +299,6 @@ Inputs
 - sFlow extended router/gateway/MPLS/NAT data and NetFlow/IPFIX fields beyond the session fields (next hops,
   AS paths, post-NAT addresses) have no Arkime field and are not stored. NetFlow v9 over TCP is not framed
   (not standardised; IPFIX only). Encrypted nfcapd files do not exist (no nfdump version implements it).
-Engine / scaling
-- `timeoutMode=arkime` with more than one shard: Arkime's per-packet sweep caps are not reproduced across shards
-  (output differs from upstream when many sessions expire in the same second: corpus with `-o packetThreads=2`
-  or `4` = 197/198 files, only `arkime_synthetic` differs; mixed.pcap); why, and what an exact implementation
-  would need: DEVIATIONS.md, "Timeout sweep caps with several shards".
 Viewer at thousands of nodes (stock viewer, no code change)
 - `/api/dstats` Total/Average fails (`max_result_window`), Parliament lists only 1000 nodes, the retention
   column is 0 (aggregates unlocked files only, 1000 nodes); use `hide=old` and Grafana (docs/DEPLOY.md §4).
