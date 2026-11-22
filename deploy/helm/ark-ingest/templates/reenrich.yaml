@@ -57,10 +57,12 @@ spec:
               volumeMounts:
                 - { name: config, mountPath: /etc/ark-ingest, readOnly: true }
                 - { name: tmp, mountPath: /tmp }
+                {{- if $.Values.postgres.caSecret }}{{ include "ark.pgCaMount" . | nindent 16 }}{{- end }}
           volumes:
             - name: config
               configMap:
                 name: {{ $fullname }}-ingest
             - name: tmp
               emptyDir: { medium: Memory, sizeLimit: 16Mi }
+            {{- if $.Values.postgres.caSecret }}{{ include "ark.pgCaVolume" . | nindent 12 }}{{- end }}
 {{- end }}
