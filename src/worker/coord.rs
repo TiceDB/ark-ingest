@@ -22,6 +22,16 @@ pub struct LeaseFile {
     pub arkime_file_num: Option<i64>,
     pub sha256: Option<String>,
     pub meta: Option<Value>,
+    /// Keyed Arkime file numbers recorded for rewritten outputs of this file.
+    #[serde(default)]
+    pub nums: std::collections::HashMap<String, i64>,
+}
+
+/// Partition `index` of `count` (hash-partitioned stream).
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+pub struct PartitionInfo {
+    pub index: i32,
+    pub count: i32,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -45,6 +55,8 @@ pub struct Lease {
     pub policies: Value,
     pub reparse: Option<Value>,
     pub files: Vec<LeaseFile>,
+    #[serde(default)]
+    pub partition: Option<PartitionInfo>,
 }
 
 #[derive(Debug)]
@@ -123,8 +135,8 @@ impl Coordinator {
         serde_json::from_value(v["leases"].clone()).map_err(|e| CoordError::Status(200, format!("bad lease JSON: {e}")))
     }
 
-    pub fn heartbeat(&self, stream: &str, generation: i64, checkpoint_ref: Option<&str>) -> Result<(), CoordError> {
-        let mut b = json!({"gen": generation, "worker_id": self.worker_id});
+    pub fn heartbeat(&self, stream: &str, generation: i64, part: Option<i32>, checkpoint_ref: Option<&str>) -> Result<(), CoordError> {
+        let mut b = json!({"gen": generation, "worker_id": self.worker_id, "partition": part});
         if let Some(r) = checkpoint_ref {
             b["checkpoint_ref"] = r.into();
         }
@@ -132,8 +144,10 @@ impl Coordinator {
         self.post(&format!("/v1/lease/{}/heartbeat", enc(stream)), &b, Some(Duration::from_secs(20))).map(|_| ())
     }
 
-    pub fn file_num(&self, stream: &str, generation: i64, file_id: i64, num: i64) -> Result<i64, CoordError> {
-        let b = json!({"gen": generation, "worker_id": self.worker_id, "file_id": file_id, "num": num});
+    /// Record file number `num` for `file_id` (`key` None: the file's own number; Some: a rewritten
+    /// output). Returns the stored number (the first one recorded wins).
+    pub fn file_num(&self, stream: &str, generation: i64, part: Option<i32>, file_id: i64, key: Option<&str>, num: i64) -> Result<i64, CoordError> {
+        let b = json!({"gen": generation, "worker_id": self.worker_id, "file_id": file_id, "num": num, "key": key, "partition": part});
         let v = self.post(&format!("/v1/lease/{}/filenum", enc(stream)), &b, Some(Duration::from_secs(60)))?;
         v["num"].as_i64().ok_or_else(|| CoordError::Status(200, format!("no num in {v}")))
     }
@@ -146,11 +160,13 @@ impl Coordinator {
         &self,
         stream: &str,
         generation: i64,
+        part: Option<i32>,
         reason: &str,
         checkpoint_ref: Option<&str>,
         watermark: Option<i64>,
     ) -> Result<Value, CoordError> {
-        let b = json!({"gen": generation, "worker_id": self.worker_id, "reason": reason, "checkpoint_ref": checkpoint_ref, "watermark": watermark});
+        let b = json!({"gen": generation, "worker_id": self.worker_id, "reason": reason, "checkpoint_ref": checkpoint_ref,
+                       "watermark": watermark, "partition": part});
         self.post(&format!("/v1/lease/{}/release", enc(stream)), &b, Some(Duration::from_secs(60)))
     }
 

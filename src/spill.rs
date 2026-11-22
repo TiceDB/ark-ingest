@@ -519,7 +519,14 @@ pub struct SpillFile {
     buf: Vec<u8>,
     /// start of the range not yet written back and dropped from the page cache
     synced: u64,
+    /// Records not yet written: they start at file offset `wbuf_off` (= `end - wbuf.len()`). Spill
+    /// writes are batched into one `pwrite` per `WBUF` bytes.
+    wbuf: Vec<u8>,
+    wbuf_off: u64,
 }
+
+/// Spill write batch size.
+const WBUF: usize = 256 << 10;
 
 /// Write back and drop spill pages from the page cache every this many bytes: dirty/writeback page cache
 /// is charged to the cgroup and cannot be reclaimed quickly, so it must stay small.
@@ -541,6 +548,8 @@ impl SpillFile {
             comp: zstd::bulk::Compressor::new(level)?,
             buf: Vec::new(),
             synced: 0,
+            wbuf: Vec::new(),
+            wbuf_off: 0,
         })
     }
 
@@ -557,9 +566,19 @@ impl SpillFile {
             self.buf.extend_from_slice(data);
         }
         let r = SpillRef::new(self.end, self.buf.len());
-        self.file.write_all_at(&self.buf, r.off())?;
+        if self.wbuf.is_empty() {
+            self.wbuf_off = self.end;
+        }
+        if self.wbuf.len() + self.buf.len() > WBUF {
+            self.flush_wbuf()?;
+            self.wbuf_off = self.end;
+        }
+        self.wbuf.extend_from_slice(&self.buf);
         self.end += r.len() as u64;
-        if self.end - self.synced >= SYNC_EVERY {
+        if self.wbuf.len() >= WBUF {
+            self.flush_wbuf()?;
+        }
+        if self.end - self.synced >= SYNC_EVERY && self.wbuf.is_empty() {
             self.writeback();
         }
         self.live_records += 1;
@@ -578,10 +597,29 @@ impl SpillFile {
         ((r.off() >> REGION_BITS) as usize, ((r.off() + r.len().max(1) as u64 - 1) >> REGION_BITS) as usize)
     }
 
+    /// Write the batched records. On error the batch is kept (and retried with the next write).
+    fn flush_wbuf(&mut self) -> std::io::Result<()> {
+        if self.wbuf.is_empty() {
+            return Ok(());
+        }
+        self.file.write_all_at(&self.wbuf, self.wbuf_off)?;
+        self.wbuf_off += self.wbuf.len() as u64;
+        self.wbuf.clear();
+        if self.wbuf.capacity() > 2 * WBUF {
+            self.wbuf.shrink_to(WBUF);
+        }
+        Ok(())
+    }
+
     /// Read a record back and release its space.
     pub fn take(&mut self, r: SpillRef) -> std::io::Result<Vec<u8>> {
         let mut b = vec![0u8; r.len() as usize];
-        self.file.read_exact_at(&mut b, r.off())?;
+        if !self.wbuf.is_empty() && r.off() >= self.wbuf_off {
+            let s = (r.off() - self.wbuf_off) as usize;
+            b.copy_from_slice(&self.wbuf[s..s + r.len() as usize]);
+        } else {
+            self.file.read_exact_at(&mut b, r.off())?;
+        }
         self.release(r);
         if b.first() == Some(&1) && b.len() >= 5 {
             let n = u32::from_le_bytes([b[1], b[2], b[3], b[4]]) as usize;
@@ -598,6 +636,8 @@ impl SpillFile {
             let _ = self.file.set_len(0);
             self.end = 0;
             self.synced = 0;
+            self.wbuf.clear();
+            self.wbuf_off = 0;
             self.regions.clear();
             return;
         }
@@ -605,7 +645,9 @@ impl SpillFile {
         let cur = (self.end >> REGION_BITS) as usize;
         for k in a..=b {
             self.regions[k] -= 1;
-            if self.regions[k] == 0 && k < cur {
+            // only regions completely on disk (not in the write batch) are punched
+            let written = if self.wbuf.is_empty() { self.end } else { self.wbuf_off };
+            if self.regions[k] == 0 && k < cur && ((k as u64 + 1) << REGION_BITS) <= written {
                 punch(&self.file, (k as u64) << REGION_BITS, 1 << REGION_BITS);
             }
         }

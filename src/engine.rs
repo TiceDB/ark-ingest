@@ -240,6 +240,18 @@ pub struct Engine {
     pub over_budget_admits: u64,
     /// Time spent with admission blocked by memory pressure.
     pub blocked_ms: u64,
+    /// Hash partition `(index, count)` of a partitioned stream lease (PLAN §4.4): every packet is
+    /// decoded and drives the stream clock, but only sessions with `fp[0] % count == index` are
+    /// processed (`partition_of`). Packets that make no session (decode discards) are accounted by
+    /// partition 0.
+    pub partition: Option<(u32, u32)>,
+    /// Decoded packets skipped because their session belongs to another partition.
+    pub part_skipped: u64,
+}
+
+/// Partition of a session fingerprint (see `Engine::partition`).
+pub fn partition_of(fp: &[u64; 2], count: u32) -> u32 {
+    (fp[0] % count.max(1) as u64) as u32
 }
 
 /// Heap/RSS/open sessions at one point in time.
@@ -262,6 +274,9 @@ fn shard_main(k: usize, cfg: Arc<Config>, rx: Receiver<Vec<Msg>>, out: Sender<Ou
     sh.index = k;
     sh.live = live;
     sh.writer = wf.map(|f| f());
+    if let Some(w) = sh.writer.as_mut() {
+        w.set_shard(k);
+    }
     sh.doc_ctx = ctx.for_shard(k);
     let send = |out: &Sender<Out>, docs: &mut Vec<Doc>| {
         if !docs.is_empty() {
@@ -305,10 +320,26 @@ fn shard_main(k: usize, cfg: Arc<Config>, rx: Receiver<Vec<Msg>>, out: Sender<Ou
 }
 
 impl Engine {
-    pub fn new(cfg: Config) -> Result<Engine, String> {
+    pub fn new(mut cfg: Config) -> Result<Engine, String> {
         init_globals(&cfg)?;
+        // `hashPartition=i/k` (tests, CLI): process only the sessions of hash partition i of k
+        let partition = match cfg.raw.str("hashPartition", None) {
+            Some(v) if !v.is_empty() => {
+                let (i, k) = v.split_once('/').ok_or("hashPartition must be i/k")?;
+                let (i, k): (u32, u32) = (i.trim().parse().map_err(|_| "bad hashPartition")?, k.trim().parse().map_err(|_| "bad hashPartition")?);
+                if k == 0 || i >= k {
+                    return Err(format!("hashPartition {v}: need 0 <= i < k"));
+                }
+                cfg.timeout_exact = true;
+                (k > 1).then_some((i, k))
+            }
+            _ => None,
+        };
         mem::set_external_heap(python_heap_bytes);
         let limit = mem::resolve_budget(&cfg.memory_budget);
+        if let Some(m) = cfg.raw.str("memoryRssMargin", None).and_then(|v| v.trim().parse::<f64>().ok()) {
+            mem::set_rss_margin(m);
+        }
         mem::install_budget(limit);
         let mut n = cfg.packet_threads.max(1);
         #[cfg(feature = "python")]
@@ -354,6 +385,8 @@ impl Engine {
             over_budget_admits: 0,
             blocked_ms: 0,
             tap: None,
+            partition,
+            part_skipped: 0,
         };
         if n == 1 {
             let mut sh = Box::new(Shard::new(cfg));
@@ -493,11 +526,10 @@ impl Engine {
         }
     }
 
-    /// Shard of a decoded packet (session fingerprint hash).
-    fn shard_of(&self, p: &Packet) -> usize {
+    /// Session fingerprint of a decoded packet (shard: `fp[1]`, partition: `fp[0]`).
+    fn fp_of(&self, p: &Packet) -> [u64; 2] {
         let id = crate::session::create_session_id(&self.cfg, p);
-        let fp = crate::session::session_fp(p.m.mprotocol.ses(), &id);
-        (fp[1] % self.nshards as u64) as usize
+        crate::session::session_fp(p.m.mprotocol.ses(), &id)
     }
 
     /// Admission control (PLAN §4.6.1): while memory use is above the block threshold, stop reading and
@@ -565,7 +597,9 @@ impl Engine {
         self.decoder.batch(p, &mut self.pending);
         let pend = std::mem::take(&mut self.pending);
         for mut p in pend {
-            if let Some(t) = &mut self.tap {
+            if let Some(t) = &mut self.tap
+                && self.partition.is_none_or(|(i, _)| i == 0)
+            {
                 t.packet(&p, sink);
             }
             self.seq += 1;
@@ -586,6 +620,29 @@ impl Engine {
             let w = p.ts_sec;
             self.wm = w;
             let tick = w != wprev && self.cfg.timeout_exact;
+            let mut fp = None;
+            if let Some((pi, pn)) = self.partition
+                && pn > 1
+            {
+                let f = self.fp_of(&p);
+                fp = Some(f);
+                if partition_of(&f, pn) != pi {
+                    // another partition's session: only the clock advances here
+                    self.part_skipped += 1;
+                    if tick {
+                        if let Some(sh) = self.inline.as_mut() {
+                            sh.on_tick(w);
+                            self.drain_inline(sink);
+                        } else {
+                            self.start_workers();
+                            for x in self.workers.iter_mut() {
+                                x.batch.push(Msg::Tick(w));
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
             if let Some(sh) = self.inline.as_mut() {
                 sh.on_packet(p, wprev, w);
                 if tick {
@@ -595,7 +652,8 @@ impl Engine {
                 continue;
             }
             self.start_workers();
-            let k = self.shard_of(&p);
+            let fp = fp.unwrap_or_else(|| self.fp_of(&p));
+            let k = (fp[1] % self.nshards as u64) as usize;
             self.workers[k].batch.push(Msg::Pkt(p, wprev, w));
             if tick {
                 for x in self.workers.iter_mut() {

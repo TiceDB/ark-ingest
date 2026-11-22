@@ -172,7 +172,24 @@ cargo test --release            # all pass (194 lib tests + integration tests)
   ark-spool), `cargo test --test flows` (fixtures, garbled inputs), `tests/flows/compare_perl.py`
   (vs contrib/netflow2arkime.pl), `tests/spool/spool_test.py`; stock viewer list/detail/spiview/
   connections/unique/tags pass on flow docs.
-- Not done in this phase: see below (hash-partitioned single streams).
+- Hash-partitioned streams (PLAN §4.4): the coordinator splits a batch into K partition leases (interface policy
+  `partitions`, or automatic above `leases.partitionBytesPerHour`); each worker reads every file but keeps the
+  sessions with `fp[0] % K == i` (other partitions' packets only drive the stream clock); merged complete
+  (packets_read once, sessions/discards summed); one in-place files doc per input (summed session counters),
+  per-partition rewritten outputs with keyed numbers. Verified by: `tests/shards.rs` (union of 2/3 partitions,
+  1/2 threads == whole stream), coordinator `tests/partitions.rs`, `wtest.py partition` (mixed slice + mash,
+  K=2, K=3 and K=3 with kill -9 of partition workers == K=1 by `_id`/`_source`, files docs equal, ledger done).
+- Rewrite crash safety: mid-file progress checkpoints with open rewritten outputs (`PcapWriter::snapshot/resume`:
+  durable prefix + the open block, byte-identical continuation, aes-ctr re-seeked), per-shard outputs so
+  positions do not depend on thread interleaving, keyed output numbers recorded with the coordinator before use;
+  at lease start unfinished files docs of this lease's outputs not continued by the checkpoint are removed with
+  their pcap. Verified by: `wtest.py rewritechaos` (pcapWriteMethod=rewrite, 12 kill -9 incl. right after progress
+  checkpoints, packetThreads 1 and 2: same docs as a clean run and every referenced packet reads back identical
+  bytes; no unfinished files docs).
+- Spill throughput: pressure from counted allocator bytes (+ non-heap baseline), RSS only beyond
+  `memoryRssMargin` (15% of the budget); batched spill writes. mixed.pcap at a 50% cgroup limit (68M):
+  134 s -> 27 s (unconstrained 18-22 s on the same loaded box), identical output, maxrss 61 MB; 25% (34M):
+  87 s, identical, no OOM (bench/NOTES.md 2026-11-22).
 
 ## Outputs: Kafka, ClickHouse, Arkime 7 schema 88 (docs/OUTPUTS.md): done
 - `src/sink`: session documents go to ES `_bulk` (default), Kafka (`plugins=kafka.so`, `--features kafka`,
@@ -208,9 +225,8 @@ Inputs
   AS paths, post-NAT addresses) have no Arkime field and are not stored. NetFlow v9 over TCP is not framed
   (not standardised; IPFIX only). Encrypted nfcapd files do not exist (no nfdump version implements it).
 Storage / rewrite
-- Partially rewritten output files after a crash are not cleaned up (files doc without `finishTimestamp`).
-- No mid-file progress checkpoints while an input is being rewritten (crash replays the input; exact positions
-  on replay need `packetThreads=1`).
+- gzip-compressed rewritten outputs (`simpleCompression=gzip`) are not checkpointed mid-file (zlib stream
+  state): a crash replays such an input from the previous checkpoint (zstd / none / aes-256-ctr / xor-2048 resume).
 Parsers / fields
 - ja4plus-only named functions (`tls_process_certificate_wInfo`: ja4x/ja4s), `ssh_counting200`,
   `dtls_process_server_hello` (no open-source provider).
@@ -218,13 +234,10 @@ Python
 - `pythonMode=free-threaded` is implemented but untested: no free-threaded CPython (python3.14t) package in apt
   on the dev box; a GIL build refuses the mode with an error.
 Engine / scaling
-- Hash-partitioned processing of one huge stream across several workers.
 - `timeoutMode=arkime` with more than one shard: Arkime's per-packet sweep caps are not reproduced across shards
   (output differs from upstream when many sessions expire in the same second: corpus with `-o packetThreads=2`
   or `4` = 197/198 files, only `arkime_synthetic` differs; mixed.pcap); why, and what an exact implementation
   would need: DEVIATIONS.md, "Timeout sweep caps with several shards".
-- Throughput penalty of heavy spilling (mixed at a 50% cgroup limit: 8.5x wall time; RSS pressure overshoots
-  because of malloc fragmentation).
 Outputs / targets
 - Arkime 7: Postgres as the cluster db (`dbUrl=postgres://`), `dbPrefix`, per-section files docs for
   multi-section pcapng (rewritten instead); dev7 parser additions are not ported (Arkime 6 parsers).

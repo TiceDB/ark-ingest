@@ -67,6 +67,8 @@ pub trait PcapWriter: Send {
     fn session_started(&mut self, file_idx: u32);
     /// A session already present in another file wrote a packet into `file_idx`.
     fn session_present(&mut self, file_idx: u32);
+    /// This writer belongs to shard `k` (called once on the shard's thread before any packet).
+    fn set_shard(&mut self, _k: usize) {}
 }
 
 /// Result of [`PcapWriter::write`].
@@ -600,7 +602,7 @@ impl Shard {
                 break;
             }
         }
-        if done >= 1024 && self.last_trim.is_none_or(|t| t.elapsed().as_millis() > 250) {
+        if (done >= 1024 || (done > 0 && b.rss_bound())) && self.last_trim.is_none_or(|t| t.elapsed().as_millis() > 250) {
             crate::mem::trim();
             self.last_trim = Some(std::time::Instant::now());
         }

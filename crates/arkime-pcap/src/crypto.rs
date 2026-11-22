@@ -234,6 +234,25 @@ impl FileCipher {
     }
 }
 
+/// The data cipher of an existing file, positioned at file offset `pos` (resume after a checkpoint):
+/// the DEK is unwrapped from the files-doc fields with the KEK.
+pub(crate) fn resume_cipher(passphrase: &str, info: &EncryptionInfo, pos: u64) -> io::Result<FileCipher> {
+    let dek = unwrap_dek(passphrase, info)?;
+    if info.encoding == "xor-2048" {
+        let k: [u8; 256] = dek.as_slice().try_into().map_err(|_| io::Error::other("xor-2048 DEK must be 256 bytes"))?;
+        return Ok(FileCipher::Xor(Box::new(k)));
+    }
+    let iv = hex::decode(&info.iv).map_err(io::Error::other)?;
+    if dek.len() != 32 || iv.len() > 16 {
+        return Err(io::Error::other("bad dek/iv length"));
+    }
+    let mut iv16 = [0u8; 16];
+    iv16[..iv.len()].copy_from_slice(&iv);
+    let mut c = Aes256Ctr::new(dek.as_slice().into(), &iv16.into());
+    ctr::cipher::StreamCipherSeek::try_seek(&mut c, pos).map_err(|e| io::Error::other(e.to_string()))?;
+    Ok(FileCipher::Ctr(Box::new(c)))
+}
+
 /// Build the data cipher and the files-doc fields for a new file.
 pub(crate) fn setup(kek: &Kek, m: &KeyMaterial, de: DekEncoding, dc: DataCipher) -> io::Result<(FileCipher, EncryptionInfo)> {
     let (cipher, dek, iv): (FileCipher, &[u8], String) = match dc {

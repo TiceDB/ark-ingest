@@ -132,6 +132,9 @@ pub fn main(args: &[String]) -> i32 {
         eprintln!("ERROR - {e}");
         return 1;
     }
+    if let Some(m) = base.raw.str("memoryRssMargin", None).and_then(|v| v.trim().parse::<f64>().ok()) {
+        crate::mem::set_rss_margin(m);
+    }
     crate::mem::install_budget(crate::mem::resolve_budget(&base.memory_budget));
 
     // SAFETY: installing async-signal-safe handlers that only store an atomic.
