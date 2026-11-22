@@ -38,6 +38,8 @@ fn es_init(es: &str, prefix: &str, version: u32) {
     );
     let (s, b) = http("PUT", &format!("{es}/_template/{prefix}_sessions3_template"), Some(&t));
     assert!(s < 300, "{b}");
+    let (s, b) = http("PUT", &format!("{es}/{prefix}_fields"), Some(r#"{"settings":{"number_of_replicas":0}}"#));
+    assert!(s < 300, "{b}");
 }
 
 fn es_cleanup(es: &str, prefix: &str) {
@@ -102,9 +104,7 @@ fn clickhouse_sessions_exactly_once() {
         .map(|x| x.parse::<u64>().unwrap())
         .sum();
     assert_eq!(count, 2 * built, "rows and unique _id");
-    let row = q(&format!(
-        "SELECT fields FROM arkime.{prefix}_sessions3 WHERE has(fields.`http.uri`, '/') OR length(fields.`http.uri`) > 0 LIMIT 1 FORMAT JSONEachRow"
-    ));
+    let row = q(&format!("SELECT fields FROM arkime.{prefix}_sessions3 WHERE fields.`http.uri` IS NOT NULL LIMIT 1 FORMAT JSONEachRow"));
     let v: serde_json::Value = serde_json::from_str(row.trim()).unwrap();
     let f = &v["fields"];
     assert!(f["index"].as_str().unwrap().starts_with(&format!("{prefix}_sessions3-")), "{f}");
