@@ -4,6 +4,7 @@
 #   rules       oracle/rules/gen.sh ours      (oracle/rules-goldens: rules, field ops, overrides, custom fields)
 #   python      oracle/python/run.sh compare  (oracle/python-goldens)
 #   filenameops oracle/filenameops/run.sh     (oracle/filenameops/goldens)
+#   magic       oracle/magic/run.sh           (oracle/magic/goldens: magicMode=libmagic|libmagicnotext|both)
 # WISE parity (oracle/wise) needs ES + the stock WISE server and is not run here.
 # Usage: scripts/all-oracles.sh [suite...]   Exit status 0 only when every suite run is 100% identical.
 cd "$(dirname "$0")/.."
@@ -12,7 +13,7 @@ export BIN
 [ -x "$BIN" ] || cargo build --release -j1 || exit 2
 LOGS=out/all-oracles
 mkdir -p "$LOGS"
-SUITES=${*:-corpus rules python filenameops}
+SUITES=${*:-corpus rules python filenameops magic}
 fail=0
 summary=""
 
@@ -24,6 +25,7 @@ run_suite() {
     rules) oracle/rules/gen.sh ours >"$log" 2>&1 && python3 oracle/compare.py oracle/rules-goldens out/rules >>"$log" 2>&1 ;;
     python) oracle/python/run.sh compare >"$log" 2>&1 ;;
     filenameops) oracle/filenameops/run.sh compare >"$log" 2>&1 ;;
+    magic) oracle/magic/run.sh compare >"$log" 2>&1 ;;
     *) echo "unknown suite: $name" >"$log"; return 2 ;;
   esac
 }
