@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Row-level comparison of two Arkime 7 sessions stores written by upstream dev7 capture and ark-ingest.
 
-  scripts/arkime7-compare.py --ch http://localhost:18123 --es http://localhost:19200 A B [--db arkime]
+  scripts/arkime7-compare.py --ch http://localhost:18123 --es http://localhost:19200 A B [--db arkime] [--ignore REGEX]
 
 A and B are prefixes (without `_`): ClickHouse table `<db>.<P>_sessions3` and ES `<P>_files`.
 Sessions are matched by (ipProtocol, firstPacket, source ip:port, destination ip:port, segmentCnt).
@@ -11,6 +11,7 @@ ignored). Prints per-field difference counts; exit 0 when the stores are identic
 """
 import argparse
 import json
+import re
 import sys
 import urllib.parse
 import urllib.request
@@ -42,9 +43,12 @@ def flat(d, p=""):
 
 
 def norm(v):
-    # ClickHouse JSON: absent typed paths read back as null / []
+    # lists are compared as multisets at every level (hash iteration order differs between capture
+    # versions: dev7 dns ip/nameserverHost lists); ClickHouse JSON: absent typed paths read back as null / []
     if isinstance(v, list):
-        return sorted(json.dumps(x, sort_keys=True) for x in v)
+        return sorted(json.dumps(norm(x), sort_keys=True) for x in v)
+    if isinstance(v, dict):
+        return {k: norm(x) for k, x in v.items() if x not in (None, [])}
     return v
 
 
@@ -61,7 +65,10 @@ def main():
     ap.add_argument("--es", default="http://localhost:19200")
     ap.add_argument("--db", default="arkime")
     ap.add_argument("--show", type=int, default=3, help="examples per differing field")
+    ap.add_argument("--ignore", help="regex of fields not compared (e.g. fields only newer parsers set)")
     args = ap.parse_args()
+    ignore = re.compile(args.ignore) if args.ignore else None
+    ignored = Counter()
 
     fa, fb = es_files(args.es, args.a), es_files(args.es, args.b)
     names_a = {n: f["name"] for n, f in fa.items()}
@@ -106,9 +113,16 @@ def main():
                 if fld == "fileId":
                     vx = [names_a.get(n, n) for n in vx or []]
                     vy = [names_b.get(n, n) for n in vy or []]
+                elif fld == "packetPos":
+                    # -<file num> entries name the file the following positions are in
+                    vx = [f"file:{names_a.get(-p, p)}" if p < 0 else p for p in vx or []]
+                    vy = [f"file:{names_b.get(-p, p)}" if p < 0 else p for p in vy or []]
+                if ignore and ignore.match(fld):
+                    ignored[fld] += 1
+                    continue
                 if vx in (None, []) and vy in (None, []):
                     continue
-                if norm(vx) != norm(vy):
+                if (vx != vy) if fld == "packetPos" else (norm(vx) != norm(vy)):
                     same = False
                     diffs[fld] += 1
                     examples.setdefault(fld, []).append((vx, vy))
@@ -122,6 +136,8 @@ def main():
                     same = False
             identical += same
     print(f"matched {compared} identical {identical} only_a {len(only_a)} only_b {len(only_b)}")
+    if ignored:
+        print(f"ignored fields ({len(ignored)}): {' '.join(sorted(ignored))}")
     for fld, n in diffs.most_common():
         print(f"field {fld}: {n}")
         for vx, vy in examples.get(fld, [])[: args.show]:
