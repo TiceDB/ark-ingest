@@ -118,10 +118,8 @@ impl Streams {
         let flags = l4[13];
         let (syn, fin, rst) = (flags & 2 != 0, flags & 1 != 0, flags & 4 != 0);
         let mut data = &l4[doff..];
-        if syn {
-            if let Some(old) = self.tcp.remove(&key) {
-                out.push(Ev::End { exporter: src, session: old.session });
-            }
+        if syn && let Some(old) = self.tcp.remove(&key) {
+            out.push(Ev::End { exporter: src, session: old.session });
         }
         if !self.tcp.contains_key(&key) {
             if (data.is_empty() && !syn) || self.tcp.len() >= MAX_CONNS {
@@ -416,7 +414,7 @@ mod tests {
             c.extend_from_slice(d);
             let l = c.len() as u16;
             c[2..4].copy_from_slice(&l.to_be_bytes());
-            while c.len() % 4 != 0 {
+            while !c.len().is_multiple_of(4) {
                 c.push(0);
             }
             c

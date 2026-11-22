@@ -207,9 +207,18 @@ def main():
             if not name.endswith('.pcap'):
                 continue
             v = bytearray()
-            for f in flows_of(os.path.join(td, name)):
-                for _, p in f['segs']:
-                    v += struct.pack('>H', len(p)) + p
+            if name.startswith('ipfix-'):
+                # IPFIX over TCP / SCTP: whole transport packets, flagged 0x8000, selector byte 1 = TCP
+                for dlt, b in records(os.path.join(td, name)):
+                    ver, ip = l3(dlt, b)
+                    if ver != 4 or ip[9] not in (6, 132):
+                        continue
+                    l4b = ip[(ip[0] & 15) * 4:]
+                    v += struct.pack('>H', 0x8000 | (len(l4b) + 1)) + bytes([1 if ip[9] == 6 else 0]) + l4b
+            else:
+                for f in flows_of(os.path.join(td, name)):
+                    for _, p in f['segs']:
+                        v += struct.pack('>H', len(p)) + p
             write(out, 'flow_export', bytes(v[:MAX_SEED]))
     # WISE replies: ver 0 and ver 2 with field definitions and one result per item
     defs = [b'field:tags;db:tags;kind:termfield;count:true\0', b'field:wise.str;kind:lotermfield\0']

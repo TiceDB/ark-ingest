@@ -163,18 +163,7 @@ struct Conn {
 impl Conn {
     fn new(sp: Spool, src: SocketAddr, dst: SocketAddr, proto: Proto, conn: u64) -> Conn {
         let isn = (conn as u32).wrapping_mul(0x9e37_79b9);
-        Conn {
-            sp,
-            src,
-            dst,
-            proto,
-            seq: isn,
-            tsn: isn,
-            ssn: BTreeMap::new(),
-            tpl: TplCache::default(),
-            pkt: Vec::new(),
-            rec: Vec::new(),
-        }
+        Conn { sp, src, dst, proto, seq: isn, tsn: isn, ssn: BTreeMap::new(), tpl: TplCache::default(), pkt: Vec::new(), rec: Vec::new() }
     }
 
     fn write_pkt(&mut self) -> io::Result<()> {
