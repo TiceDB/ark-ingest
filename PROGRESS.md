@@ -190,7 +190,28 @@ cargo test --release            # all pass (194 lib tests + integration tests)
   `memoryRssMargin` (15% of the budget); batched spill writes. mixed.pcap at a 50% cgroup limit (68M):
   134 s -> 27 s (unconstrained 18-22 s on the same loaded box), identical output, maxrss 61 MB; 25% (34M):
   87 s, identical, no OOM (bench/NOTES.md 2026-11-22).
-- Not done in this phase: Kafka/other sinks, Arkime 7 schema (see below).
+
+## Outputs: Kafka, ClickHouse, Arkime 7 schema 88 (docs/OUTPUTS.md): done
+- `src/sink`: session documents go to ES `_bulk` (default), Kafka (`plugins=kafka.so`, `--features kafka`,
+  payloads as capture/plugins/kafka.c `bulk|bulk1|doc`) or the dev7 ClickHouse sessions store
+  (`sessionsDbUrl=clickhouse://`, db.ch.c INSERT, Arkime 7 doc layout with `index`/`_id` and `*Tokens`, incl.
+  `hostTokens` inside dns objects); files/stats/sequence/fields stay in ES. All outputs are lossless and drive
+  the same docs_ok/dup/dead-letter accounting (Kafka: idempotent producer, delivery reports; ClickHouse:
+  retry until 200, `insert_deduplication_token`).
+- Schema >= 88 (`schemaVersion` caps it): uncompressed single-section pcapng whose IDBs precede the first packet
+  stays in place in `auto` mode, with `interfaceOffsets` in its files doc (others are still rewritten).
+- Verified against dev7 capture b4ebe088a (30 pcaps incl. 2- and 3-interface pcapng, same config, ES prefix d7a
+  vs d7b, `scripts/arkime7-compare.py`): files docs 30/30 identical (both pcapng with dev7's
+  `interfaceOffsets`, same packetPos); ClickHouse rows 81 matched, 79 identical after ignoring fields only dev7's
+  newer parsers set (ntlm.*, smb host/user/domain, http request/responseBodyLen, socks bound*, ldap op/result,
+  email reply/date/header*, mqtt payloadLen, dhcp lease/server, tls.group, cert exponent/keyLength, protocol
+  `ntlm`); the other 2 rows plus 8 dev7-only rows are igmp.pcap/pim.pcap, which dev7 splits into one session
+  per group (89 vs 81 rows). `email.sha256` (2 rows) is missing on our side because the fields index marks it
+  `disabled` (main capture honours that, dev7 does not). Output layer (index, `_id` format, tokens, packetPos,
+  fileId): no differences.
+- `tests/sinks.rs` (env-gated): ClickHouse exactly once (rows = unique `_id` = docs_built, tokens present, no
+  ES sessions index); schema 90 vs 86 `interfaceOffsets`; Kafka 3.9 (KRaft) `bulk`/`bulk1`/`doc`, two runs:
+  every `_id` exactly once per run, message key = `_id` of its first doc.
 
 ## Benchmark (bench/RESULTS.md, bench/NOTES.md)
 2-core ARM box, same config for both tools. Parse only (`--dryrun`, 1 thread): scan 4.4 vs 9.1 s, mixed 12.2 vs
@@ -218,7 +239,8 @@ Engine / scaling
   or `4` = 197/198 files, only `arkime_synthetic` differs; mixed.pcap); why, and what an exact implementation
   would need: DEVIATIONS.md, "Timeout sweep caps with several shards".
 Outputs / targets
-- Kafka and ClickHouse sinks; Arkime 7 targets (schema 88) — only schema 86 / template >= 83 today.
+- Arkime 7: Postgres as the cluster db (`dbUrl=postgres://`), `dbPrefix`, per-section files docs for
+  multi-section pcapng (rewritten instead); dev7 parser additions are not ported (Arkime 6 parsers).
 Viewer at thousands of nodes (stock viewer, no code change)
 - `/api/dstats` Total/Average fails (`max_result_window`), Parliament lists only 1000 nodes, the retention
   column is 0 (aggregates unlocked files only, 1000 nodes); use `hide=old` and Grafana (docs/DEPLOY.md §4).
