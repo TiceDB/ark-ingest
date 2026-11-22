@@ -13,6 +13,8 @@ struct Fields {
     dst: FieldId,
     subject: FieldId,
     folder: FieldId,
+    /// Arkime 7: email.id from the Message-ID header (NONE in the Arkime 6 profile).
+    id: FieldId,
 }
 static F: OnceLock<Fields> = OnceLock::new();
 fn f() -> &'static Fields {
@@ -93,6 +95,18 @@ fn parse_header_line(s: &mut Session, line: &[u8]) {
             i += 1;
         }
         s.add_string(fl.subject, &line[i..]);
+    } else if fl.id != FieldId::NONE && len > 11 && ci(line, b"Message-ID:") {
+        // dev7: stored without the angle brackets like smtp
+        let (mut a, mut e) = (11, len);
+        while a < e && (c_isspace(line[a]) || line[a] == b'<') {
+            a += 1;
+        }
+        while e > a && (c_isspace(line[e - 1]) || line[e - 1] == b'>') {
+            e -= 1;
+        }
+        if e > a {
+            s.add_string(fl.id, &line[a..e]);
+        }
     }
 }
 
@@ -228,8 +242,13 @@ pub fn init(c: &mut ParserInit) {
     let dst = r.define("email", "lotermfield", "email.dst", "Receiver", "email.dst", "Email to address", StrHash, CNT);
     let subject = r.define("email", "termfield", "email.subject", "Subject", "email.subject", "Email subject header", StrHash, CNT | FORCE_UTF8);
     let folder = r.define("email", "termfield", "email.folder", "Folder", "email.folder", "Email folder/mailbox name", StrHash, CNT);
+    let id = if c.cfg.arkime7 {
+        r.define("email", "termfield", "email.message-id", "Id", "email.id", "Email Message-Id header", StrHash, CNT)
+    } else {
+        FieldId::NONE
+    };
     c.tcp("imap", "", 0, b"* OK ", classify);
-    let _ = F.set(Fields { src, dst, subject, folder });
+    let _ = F.set(Fields { src, dst, subject, folder, id });
 }
 
 #[cfg(test)]

@@ -125,6 +125,27 @@ pub fn decode(s: &mut Session, data: &[u8]) {
         }
     }
 
+    // dev7: the challenge's target info AV_PAIR list (u16 id, u16 len, unicode value, ends with MsvAvEOL)
+    if mtype == 2
+        && f.ntlm_av[1] != FieldId::NONE
+        && data.len() >= 48
+        && let Some(sb) = secbuf(data, 40)
+    {
+        let mut o = 0;
+        while sb.len() - o >= 4 {
+            let id = u16::from_le_bytes([sb[o], sb[o + 1]]) as usize;
+            let l = u16::from_le_bytes([sb[o + 2], sb[o + 3]]) as usize;
+            o += 4;
+            if id == 0 || l > sb.len() - o {
+                break;
+            }
+            if (1..=5).contains(&id) && l > 0 {
+                add_string(s, f.ntlm_av[id], &sb[o..o + l], true);
+            }
+            o += l;
+        }
+    }
+
     if flags & NTLM_NEGOTIATE_VERSION != 0 && version_pos != 0 && data.len() >= version_pos + 8 {
         let v = &data[version_pos..];
         let build = u16::from_le_bytes([v[2], v[3]]);

@@ -943,8 +943,16 @@ impl super::Parser for Http {
     }
 }
 
-fn classify(s: &mut Session, _d: &[u8], _w: usize, _uw: &'static str) {
+fn classify(s: &mut Session, d: &[u8], _w: usize, _uw: &'static str) {
     if s.has_protocol("http") {
+        return;
+    }
+    // dev7: SIP shares the method names, its request line ends in SIP/2.0
+    if crate::config::arkime7()
+        && let Some(p) = memchr::memmem::find(&d[..d.len().min(200)], b"\r\n")
+        && p >= 8
+        && &d[p - 8..p] == b" SIP/2.0"
+    {
         return;
     }
     s.add_protocol("http");

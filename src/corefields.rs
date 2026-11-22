@@ -38,6 +38,8 @@ pub struct CoreFields {
     pub ntlm_target: FieldId,
     pub ntlm_version: FieldId,
     pub ntlm_type: FieldId,
+    /// Arkime 7: challenge target info AV pairs 1..=5 (NONE in the Arkime 6 profile).
+    pub ntlm_av: [FieldId; 6],
     pub asset: FieldId,
 }
 
@@ -77,6 +79,21 @@ pub fn define_pre_parsers(r: &mut FieldRegistry) -> CoreFields {
     let ntlm_target = d(r, "ntlm", "termfield", "ntlm.targetName", "ntlm.targetName", StrHash, CNT);
     let ntlm_version = d(r, "ntlm", "termfield", "ntlm.version", "ntlm.version", StrHash, CNT);
     let ntlm_type = d(r, "ntlm", "integer", "ntlm.type", "ntlm.type", IntGHash, CNT);
+    let mut ntlm_av = [FieldId::NONE; 6];
+    if crate::config::arkime7() {
+        for (i, (e, fr, what)) in [
+            ("ntlm.nbComputerName", "NTLM NetBIOS Computer", "NetBIOS computer name"),
+            ("ntlm.nbDomainName", "NTLM NetBIOS Domain", "NetBIOS domain name"),
+            ("ntlm.dnsComputerName", "NTLM DNS Computer", "DNS computer name"),
+            ("ntlm.dnsDomainName", "NTLM DNS Domain", "DNS domain name"),
+            ("ntlm.dnsTreeName", "NTLM DNS Tree", "DNS tree name"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            ntlm_av[i + 1] = r.define("ntlm", "termfield", e, fr, e, &format!("NTLMSSP server {what} from the challenge target info"), StrHash, CNT);
+        }
+    }
     // core mprotocol "parsers"
     let arp_mac = d(r, "arp", "lotermfield", "arp.mac", "arp.mac", StrHash, CNT);
     let arp_oui = d(r, "arp", "termfield", "arp.oui", "arp.oui", StrHash, CNT);
@@ -124,6 +141,7 @@ pub fn define_pre_parsers(r: &mut FieldRegistry) -> CoreFields {
         ntlm_target,
         ntlm_version,
         ntlm_type,
+        ntlm_av,
         asset: FieldId::NONE,
     }
 }

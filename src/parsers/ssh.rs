@@ -19,6 +19,22 @@ struct F {
     key: FieldId,
     hassh: FieldId,
     hassh_server: FieldId,
+    /// Arkime 7 (dev7 ssh.c): client/server version and the negotiated kex, host key, cipher, mac and
+    /// compression (None in the Arkime 6 profile).
+    v7: Option<([FieldId; 2], [FieldId; 5])>,
+}
+
+/// RFC 4253 7.1: the chosen algorithm is the first on the client's list that the server also lists.
+fn negotiate_one(s: &mut Session, field: FieldId, client: &str, server: &str) {
+    for c in client.split(',') {
+        if c.is_empty() || c.starts_with("ext-info-") || c.starts_with("kex-strict-") {
+            continue;
+        }
+        if server.split(',').any(|x| x == c) {
+            s.add_str(field, c);
+            return;
+        }
+    }
 }
 
 static FIELDS: OnceLock<F> = OnceLock::new();
@@ -81,6 +97,50 @@ struct Ssh {
     counts: [[u16; 2]; 2],
     done: bool,
     done_rs: bool,
+    /// dev7: the side whose KEXINIT name-lists are held, and the lists (kex, host key, cipher, mac, compression).
+    lists: Option<(usize, [Option<String>; 5])>,
+}
+
+impl Ssh {
+    /// dev7 ssh_negotiate.
+    fn negotiate(&mut self, s: &mut Session, data: &[u8], which: usize, nf: &[FieldId; 5]) {
+        // KEXINIT: cookie[16] then name-lists kex, hostkey, enc c2s, enc s2c, mac c2s, mac s2c, comp c2s, comp s2c
+        const WANTED: [usize; 5] = [0, 1, 2, 4, 6];
+        let mut lists: [Option<String>; 5] = Default::default();
+        let mut b = Bsb::new(data);
+        b.skip(16);
+        let mut w = 0;
+        for i in 0..8 {
+            if w >= 5 {
+                break;
+            }
+            let len = b.u32().unwrap_or(0) as usize;
+            let v = b.ptr(len);
+            if b.is_error() || len > 4096 {
+                break;
+            }
+            if i == WANTED[w] {
+                // g_strndup stops at a NUL
+                let v = v.unwrap_or(&[]);
+                let v = &v[..memchr::memchr(0, v).unwrap_or(v.len())];
+                lists[w] = Some(String::from_utf8_lossy(v).into_owned());
+                w += 1;
+            }
+        }
+        match self.lists.take() {
+            Some((lw, held)) if lw != which => {
+                for i in 0..5 {
+                    let (client, server) = if which == 0 { (&lists[i], &held[i]) } else { (&held[i], &lists[i]) };
+                    if let (Some(c), Some(sv)) = (client, server) {
+                        negotiate_one(s, nf[i], c, sv);
+                    }
+                }
+                // the held side stays, its lists are gone
+                self.lists = Some((lw, Default::default()));
+            }
+            _ => self.lists = Some((which, lists)),
+        }
+    }
 }
 
 impl Parser for Ssh {
@@ -115,6 +175,9 @@ impl Parser for Ssh {
                     n -= 1;
                 }
                 s.add_string_lower(f().ver, &data[..n]);
+                if let Some((v, _)) = &f().v7 {
+                    s.add_string_lower(v[which], &data[..n]);
+                }
             }
             return ParserRc::Continue;
         }
@@ -138,6 +201,10 @@ impl Parser for Ssh {
             let code = b.u8().unwrap_or(0);
             if code == 20 {
                 parse_keyinit(s, &b.work()[..ssh_len - 2], which == 1);
+                if let Some((_, nf)) = &f().v7 {
+                    let d = b.work()[..ssh_len - 2].to_vec();
+                    self.negotiate(s, &d, which, nf);
+                }
             } else if code == 33 {
                 self.done = true;
                 let key_len = b.u32().unwrap_or(0) as usize;
@@ -160,7 +227,7 @@ fn classify(s: &mut Session, _d: &[u8], _w: usize, _uw: &'static str) {
     s.add_protocol("ssh");
     s.register_parser(
         "ssh",
-        Box::new(Ssh { buf: [Vec::new(), Vec::new()], packets: [0; 2], counts: [[0; 2]; 2], done: false, done_rs: false }),
+        Box::new(Ssh { buf: [Vec::new(), Vec::new()], packets: [0; 2], counts: [[0; 2]; 2], done: false, done_rs: false, lists: None }),
     );
 }
 
@@ -173,7 +240,20 @@ pub fn init(c: &mut ParserInit) {
     let key = r.define("ssh", "termfield", "ssh.key", "Key", "ssh.key", "SSH Key", h, cnt);
     let hassh = r.define("ssh", "lotermfield", "ssh.hassh", "HASSH", "ssh.hassh", "SSH HASSH field", h, cnt);
     let hassh_server = r.define("ssh", "lotermfield", "ssh.hasshServer", "HASSH Server", "ssh.hasshServer", "SSH HASSH Server field", h, cnt);
-    let _ = FIELDS.set(F { ver, key, hassh, hassh_server });
+    let v7 = c.cfg.arkime7.then(|| {
+        let sh = FieldType::StrHash;
+        let cs = r.define("ssh", "lotermfield", "ssh.ver.src", "Client Version", "ssh.clientVersion", "SSH client software version", sh, cnt);
+        let sv = r.define("ssh", "lotermfield", "ssh.ver.dst", "Server Version", "ssh.serverVersion", "SSH server software version", sh, cnt);
+        let n = [
+            r.define("ssh", "termfield", "ssh.kex", "KEX Algorithm", "ssh.kex", "SSH negotiated key exchange algorithm", sh, cnt),
+            r.define("ssh", "termfield", "ssh.hostKeyAlg", "Host Key Algorithm", "ssh.hostKeyAlg", "SSH negotiated host key algorithm", sh, cnt),
+            r.define("ssh", "termfield", "ssh.cipher", "Cipher", "ssh.cipher", "SSH negotiated client to server cipher", sh, cnt),
+            r.define("ssh", "termfield", "ssh.mac", "MAC", "ssh.mac", "SSH negotiated client to server MAC algorithm", sh, cnt),
+            r.define("ssh", "termfield", "ssh.compression", "Compression", "ssh.compression", "SSH negotiated client to server compression algorithm", sh, cnt),
+        ];
+        ([cs, sv], n)
+    });
+    let _ = FIELDS.set(F { ver, key, hassh, hassh_server, v7 });
     c.tcp("ssh", "", 0, b"SSH", classify);
 }
 
@@ -190,7 +270,7 @@ mod tests {
     #[test]
     fn hassh_and_version() {
         let mut s = testutil::session_proto(6);
-        let mut p = Ssh { buf: [Vec::new(), Vec::new()], packets: [0; 2], counts: [[0; 2]; 2], done: false, done_rs: false };
+        let mut p = Ssh { buf: [Vec::new(), Vec::new()], packets: [0; 2], counts: [[0; 2]; 2], done: false, done_rs: false, lists: None };
         p.parse(&mut s, b"SSH-2.0-OpenSSH_7.4\r\n", 0);
         assert_eq!(testutil::strs(&s, "ssh.ver"), vec!["ssh-2.0-openssh_7.4"]);
         let mut body = vec![20u8];
@@ -212,7 +292,7 @@ mod tests {
         let mut seed = 77u64;
         for i in 0..500usize {
             let mut s = testutil::session_proto(6);
-            let mut p = Ssh { buf: [Vec::new(), Vec::new()], packets: [0; 2], counts: [[0; 2]; 2], done: false, done_rs: false };
+            let mut p = Ssh { buf: [Vec::new(), Vec::new()], packets: [0; 2], counts: [[0; 2]; 2], done: false, done_rs: false, lists: None };
             for j in 0..20 {
                 let mut d = testutil::rand_bytes(&mut seed, (i * 7 + j * 13) % 300);
                 if d.len() > 6 && j % 3 == 0 {
