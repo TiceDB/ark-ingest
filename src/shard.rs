@@ -1349,6 +1349,12 @@ impl Shard {
                 s.add_protocol(name);
             }
         }
+        if p.m.tunnel2 & crate::packet::TUNNEL2_AH != 0 {
+            s.add_protocol("ah");
+        }
+        if p.m.tunnel2 & crate::packet::TUNNEL2_ERSPAN != 0 {
+            s.add_protocol("erspan");
+        }
     }
 
     fn ip_dir(s: &Session, p: &Packet) -> bool {

@@ -761,7 +761,10 @@ impl Config {
             geo_asn: raw.str_list("geoLite2ASN", None).unwrap_or_default(),
             rir_file: raw.str("rirFile", None),
             oui_file: raw.str("ouiFile", None),
-            disable_parsers: raw.str_list("disableParsers", Some("arp.so")).unwrap_or_default(),
+            // dev7 loads every parser (arp.so too) by default
+            disable_parsers: raw
+                .str_list("disableParsers", Some(if raw.str("arkimeVersion", None).is_some_and(|v| v.trim() == "7") { "" } else { "arp.so" }))
+                .unwrap_or_default(),
             extra_tags: Vec::new(),
             extra_ops: Vec::new(),
             arkime7: match raw.str("arkimeVersion", Some("6")).unwrap_or_default().trim() {

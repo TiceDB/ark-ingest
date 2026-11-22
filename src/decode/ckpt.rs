@@ -41,7 +41,7 @@ impl PktRec {
                 m.tunnel,
                 m.direction,
                 m.tunnel_depth,
-                (m.v6 as u8) | (m.outerv6 as u8) << 1 | (m.wasfrag as u8) << 2 | (m.vlan_copy as u8) << 3,
+                (m.v6 as u8) | (m.outerv6 as u8) << 1 | (m.wasfrag as u8) << 2 | (m.vlan_copy as u8) << 3 | (m.tunnel2 & 3) << 4,
             ],
             vni: m.vni,
             orig_len: p.orig_len,
@@ -66,6 +66,7 @@ impl PktRec {
         m.outerv6 = f & 2 != 0;
         m.wasfrag = f & 4 != 0;
         m.vlan_copy = f & 8 != 0;
+        m.tunnel2 = (f >> 4) & 3;
         m.vni = self.vni;
         p
     }

@@ -85,6 +85,9 @@ pub const TUNNEL_GTP: u8 = 0x10;
 pub const TUNNEL_VXLAN: u8 = 0x20;
 pub const TUNNEL_VXLAN_GPE: u8 = 0x40;
 pub const TUNNEL_GENEVE: u8 = 0x80;
+/// Arkime 7 tunnel bits (dev7 ARKIME_PACKET_TUNNEL_AH 0x100 / _ERSPAN 0x200), kept in `Meta::tunnel2`.
+pub const TUNNEL2_AH: u8 = 0x01;
+pub const TUNNEL2_ERSPAN: u8 = 0x02;
 
 /// Scalar packet state; cheap to copy so decoders can snapshot/restore it like Arkime's `*packet = saved`.
 #[derive(Clone, Copy, Debug, Default)]
@@ -98,6 +101,8 @@ pub struct Meta {
     pub ether_offset: u16,       // 11 bits
     pub outer_ether_offset: u16, // 11 bits
     pub tunnel: u8,
+    /// `TUNNEL2_*` (Arkime 7 profile only)
+    pub tunnel2: u8,
     pub direction: u8,
     pub v6: bool,
     pub outerv6: bool,
