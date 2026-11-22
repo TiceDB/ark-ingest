@@ -2,7 +2,7 @@
 //!
 //! Arkime's named functions are plain functions here:
 //! * `process_client_hello` = "tls_process_client_hello" (handshake message incl. 4 byte header; quic, openvpn)
-//! * `process_server_hello` = "tls_process_server_hello" (ServerHello body; openvpn)
+//! * `process_server_hello` = "tls_process_server_hello" (ServerHello body; openvpn), plus JA4S when `ja4plus=true`
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -191,6 +191,7 @@ pub fn process_server_hello(s: &mut Session, data: &[u8]) {
 }
 
 fn server_hello(s: &mut Session, data: &[u8]) {
+    super::ja4plus::ja4s(s, data, false);
     let f = f();
     let mut b = Bsb::new(data);
     let ver = b.u16().unwrap_or(0);

@@ -1,5 +1,6 @@
 //! SSH (parsers/ssh.c): version banner, HASSH / HASSH server, host key, reverse-shell heuristic.
-//! The "ssh_counting200" named function has no open source provider, so packet length counting is not kept.
+//! The "ssh_counting200" named function (closed ja4plus plugin) is `ja4plus::Ja4Ssh`: with `ja4plus=true`
+//! the payload lengths are kept and `ssh.ja4ssh` is added every 200 packets and on save.
 
 use std::sync::OnceLock;
 
@@ -99,6 +100,9 @@ struct Ssh {
     done_rs: bool,
     /// dev7: the side whose KEXINIT name-lists are held, and the lists (kex, host key, cipher, mac, compression).
     lists: Option<(usize, [Option<String>; 5])>,
+    /// ja4plus: the SSHInfo_t packets200/lens window
+    #[serde(default)]
+    ja4: Option<Box<super::ja4plus::Ja4Ssh>>,
 }
 
 impl Ssh {
@@ -147,6 +151,9 @@ impl Parser for Ssh {
     fn parse(&mut self, s: &mut Session, data: &[u8], which: usize) -> ParserRc {
         let remaining = data.len();
         self.packets[which] = self.packets[which].wrapping_add(1);
+        if let Some(j) = &mut self.ja4 {
+            j.packet(s, remaining, which);
+        }
 
         // packets 6-16: more 50-99 byte packets than <50 in both directions looks like a reverse shell
         if !self.done_rs && self.packets[which] > 5 {
@@ -218,6 +225,12 @@ impl Parser for Ssh {
         }
         ParserRc::Continue
     }
+
+    fn save(&mut self, s: &mut Session, _final: bool) {
+        if let Some(j) = &self.ja4 {
+            j.save(s);
+        }
+    }
 }
 
 fn classify(s: &mut Session, _d: &[u8], _w: usize, _uw: &'static str) {
@@ -225,9 +238,10 @@ fn classify(s: &mut Session, _d: &[u8], _w: usize, _uw: &'static str) {
         return;
     }
     s.add_protocol("ssh");
+    let ja4 = super::ja4plus::on().map(|_| Box::new(super::ja4plus::Ja4Ssh::new()));
     s.register_parser(
         "ssh",
-        Box::new(Ssh { buf: [Vec::new(), Vec::new()], packets: [0; 2], counts: [[0; 2]; 2], done: false, done_rs: false, lists: None }),
+        Box::new(Ssh { buf: [Vec::new(), Vec::new()], packets: [0; 2], counts: [[0; 2]; 2], done: false, done_rs: false, lists: None, ja4 }),
     );
 }
 
@@ -270,7 +284,7 @@ mod tests {
     #[test]
     fn hassh_and_version() {
         let mut s = testutil::session_proto(6);
-        let mut p = Ssh { buf: [Vec::new(), Vec::new()], packets: [0; 2], counts: [[0; 2]; 2], done: false, done_rs: false, lists: None };
+        let mut p = Ssh { buf: [Vec::new(), Vec::new()], packets: [0; 2], counts: [[0; 2]; 2], done: false, done_rs: false, lists: None, ja4: None };
         p.parse(&mut s, b"SSH-2.0-OpenSSH_7.4\r\n", 0);
         assert_eq!(testutil::strs(&s, "ssh.ver"), vec!["ssh-2.0-openssh_7.4"]);
         let mut body = vec![20u8];
@@ -292,7 +306,7 @@ mod tests {
         let mut seed = 77u64;
         for i in 0..500usize {
             let mut s = testutil::session_proto(6);
-            let mut p = Ssh { buf: [Vec::new(), Vec::new()], packets: [0; 2], counts: [[0; 2]; 2], done: false, done_rs: false, lists: None };
+            let mut p = Ssh { buf: [Vec::new(), Vec::new()], packets: [0; 2], counts: [[0; 2]; 2], done: false, done_rs: false, lists: None, ja4: None };
             for j in 0..20 {
                 let mut d = testutil::rand_bytes(&mut seed, (i * 7 + j * 13) % 300);
                 if d.len() > 6 && j % 3 == 0 {
