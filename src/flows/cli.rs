@@ -113,7 +113,16 @@ pub fn run(cfg: Config, files: &[String], mode: OutMode, stats_json: Option<&str
             match r {
                 Ok(st) => note(
                     mode,
-                    format!("INFO - {f}: nfcapd blocks={} records={} v3={} skipped={}", st.blocks, st.records, st.v3_records, st.skipped_records),
+                    format!(
+                        "INFO - {f}: nfcapd layout={} compression={}{} blocks={} records={} flow_records={} skipped={}",
+                        st.layout,
+                        st.compression,
+                        if st.big_endian { " big-endian" } else { "" },
+                        st.blocks,
+                        st.records,
+                        st.v3_records,
+                        st.skipped_records
+                    ),
                 ),
                 Err(e) => {
                     note(mode, format!("ERROR - {e}"));
