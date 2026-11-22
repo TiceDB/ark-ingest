@@ -1400,11 +1400,12 @@ const AGG_SUM_FIELDS: &[&str] = &[
 ];
 
 /// Scripted upsert of one writer's contribution to an aggregate slot: a newer slot (the 1440-slot ring
-/// wrapped, or the next stats period) replaces the doc, the same slot adds, an older one is ignored.
+/// wrapped, or the next stats period) replaces the doc, the same slot adds (as long: JSON numbers below
+/// 2^31 arrive as Integer and would wrap), an older one is ignored.
 pub const AGG_SCRIPT: &str = "def d = params.d; def c = ctx._source.currentTime; \
 if (c == null || c < d.currentTime) { ctx._source.clear(); ctx._source.putAll(d); ctx._source.writers = 1; } \
 else if (c == d.currentTime) { for (k in params.add) { def v = d[k]; if (v != null) { def o = ctx._source[k]; \
-ctx._source[k] = o == null ? v : o + v; } } ctx._source.writers = (ctx._source.writers == null ? 0 : ctx._source.writers) + 1; } \
+ctx._source[k] = o == null ? v : ((Number) o).longValue() + ((Number) v).longValue(); } } ctx._source.writers = (ctx._source.writers == null ? 0 : ctx._source.writers) + 1; } \
 else { ctx.op = 'noop'; }";
 
 impl StatsState {
