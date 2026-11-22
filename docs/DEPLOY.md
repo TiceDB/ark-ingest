@@ -62,6 +62,17 @@ Worker settings in the ini (`[default]`, or per interface in the coordinator's `
 | `lateFilePolicy` | `separate` | late files: own mini-stream tagged `late-data`, or `reparse-window` (coordinator re-parse job) |
 | `lateSlackSeconds` | 60 | watermark reported to the coordinator = newest packet − slack (files starting earlier are late) |
 | `dedupOverlap` | true | drop exact duplicate packets (same time + bytes) across overlapping inputs (`duplicate_overlap`) |
+| `partitions` (policy only) | — | hash-partition every batch of this interface into K partition leases (1 = never; see below) |
+| `memoryRssMargin` | 0.15 | RSS may exceed the counted bytes by this fraction of the budget before RSS drives the memory pressure |
+
+**One huge stream on several workers.** If one interface delivers more than a worker can parse, set the
+interface policy `partitions: K` (`PATCH /v1/interfaces/<id>` `{"policies": {"partitions": 4}}` or the
+coordinator config `interfaces.<id>.policies`), or let the coordinator decide: `leases.partitionBytesPerHour`
+(bytes of pcap per hour of packet time; 0 = off) and `leases.maxPartitions` (16). Each batch is then processed
+by K partition leases, taken by any K workers; each reads all files of the batch (K× read I/O) and keeps a
+hash partition of the sessions. Output equals a single worker (`timeoutMode=exact` is forced for them). While
+sessions are held across batches K stays fixed; it can change after the stream is finalized (and a stream
+held unpartitioned can always be split).
 
 Metrics: `GET :9300/metrics` (`arkworker_*`: packets/bytes read, sessions, docs by result
 emitted/acked/dup_409/dead_lettered/draft, memory by subsystem vs budget, pressure, blocked seconds, spill,
@@ -319,6 +330,9 @@ spill, checkpoint latency, ES pending/retries, lease states and events, files by
 own schema `wk_<name>` and ES prefix, deleted by exact name afterwards):
 `split` (2–10 hourly files == unsplit), `chaos` (kill -9 at ≥ 20 points), `dups`, `overlap`, `finalize`
 (max-wait and `final:true`), `multi` (3 workers, 20 interfaces, kills), `late`, `drafts`, `sigterm`, `grouped` (lease group -> `indexGroup`),
+`partition` (K=2, 3 and 3 with kill -9 of partition workers == K=1 by `_id`/`_source`, files docs equal),
+`rewritechaos` (`pcapWriteMethod=rewrite`, kill -9 during rewriting with 1 and 2 packet threads: docs and every
+referenced packet equal a clean run, no unfinished files docs),
 `budget` (a standard worker stuck at its memory budget with only unspillable sessions releases `budget_exhausted`,
 the stream is promoted to `large`, a large worker resumes from the checkpoint).
 `wise` (re-enrich backfill, §8; stock WISE server via node). ES: `ES_URL` (use a throw-away ES).
