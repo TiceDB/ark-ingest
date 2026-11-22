@@ -82,7 +82,17 @@ fn hash_partitions_union_equals_whole_stream() {
 #[test]
 fn arkime_strict_matches_one_packet_thread() {
     let dir = "/home/ubuntu/arkime/tests/pcap";
-    let names = ["arkime_synthetic", "http-content-gzip", "smtp-starttls", "dns-tcp", "bt-tcp", "long-session", "sctp-www", "cloudshark-bgp-md5", "y2038-bgp"];
+    let names = [
+        "arkime_synthetic",
+        "http-content-gzip",
+        "smtp-starttls",
+        "dns-tcp",
+        "bt-tcp",
+        "long-session",
+        "sctp-www",
+        "cloudshark-bgp-md5",
+        "y2038-bgp",
+    ];
     let pcaps: Vec<String> = names.iter().map(|n| format!("{dir}/{n}.pcap")).filter(|p| std::path::Path::new(p).exists()).collect();
     if pcaps.is_empty() {
         return;
