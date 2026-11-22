@@ -2,6 +2,7 @@
 pub mod asn1;
 pub mod bsb;
 pub mod glib;
+pub mod glib_unicode;
 pub mod gstr;
 pub mod hpack;
 pub mod http_parser;
