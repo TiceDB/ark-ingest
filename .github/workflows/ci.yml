@@ -19,7 +19,7 @@ env:
   RUST_TOOLCHAIN: "1.93.1"
   # Upstream Arkime commit the oracle goldens were generated from.
   ARKIME_PIN: da152a668
-  # Test data (tests/pcap, GeoLite/OUI/RIR files) and configs refer to the upstream checkout by this path.
+  # Test data (tests/pcap; GeoLite/OUI/RIR files via scripts/fetch-test-data.sh) and configs refer to the upstream checkout by this path.
   ARKIME: /home/ubuntu/arkime
 
 jobs:
@@ -72,13 +72,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
-      - run: sudo apt-get update -qq && sudo apt-get install -y -qq python3-dev
+      # libpcap is dlopen()ed at runtime to compile BPF filters (rules tests)
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq python3-dev libpcap-dev
       - name: upstream test corpus (tests/ only)
         run: |
           git clone --filter=blob:none --no-checkout https://github.com/arkime/arkime.git "$RUNNER_TEMP/arkime"
           git -C "$RUNNER_TEMP/arkime" sparse-checkout set tests
           git -C "$RUNNER_TEMP/arkime" checkout -q "$ARKIME_PIN"
           sudo mkdir -p "$(dirname "$ARKIME")" && sudo ln -sfn "$RUNNER_TEMP/arkime" "$ARKIME"
+          scripts/fetch-test-data.sh
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
@@ -134,12 +136,17 @@ jobs:
         run: |
           ARKIME="$RUNNER_TEMP/arkime" scripts/build-oracle.sh --deps
           sudo mkdir -p "$(dirname "$ARKIME")" && sudo ln -sfn "$RUNNER_TEMP/arkime" "$ARKIME"
+          scripts/fetch-test-data.sh
       - name: goldens are reproducible (upstream capture vs oracle/goldens)
         run: |
           oracle/gen-goldens.sh "$RUNNER_TEMP/goldens"
           python3 oracle/compare.py oracle/goldens "$RUNNER_TEMP/goldens"
       - run: cargo build --release
-      - name: all oracles (corpus, rules, python, filenameops)
+      # magicMode output depends on the system libmagic version (checked-in goldens: file-5.46; ubuntu-24.04
+      # ships 5.45), so compare against goldens made by upstream capture with the runner's libmagic.
+      - name: regenerate magic goldens with the runner's libmagic
+        run: oracle/magic/run.sh golden
+      - name: all oracles (corpus, rules, python, filenameops, magic, arkime7)
         run: scripts/all-oracles.sh
       - if: failure()
         uses: actions/upload-artifact@v4

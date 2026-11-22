@@ -766,7 +766,8 @@ fn run_script(py: Python<'_>, path: &str) -> bool {
         // C API compile (not builtins.compile/exec): on a free-threaded build the builtins do not immortalize
         // code constants, and every shard thread touching the same int/float/bytes constant then contends on
         // its atomic reference count (2x CPU for 2 threads on a byte loop, bench/RESULTS.md §4b)
-        let csrc = std::ffi::CString::new(src).map_err(|_| pyo3::exceptions::PyValueError::new_err("source code string cannot contain null bytes"))?;
+        let csrc =
+            std::ffi::CString::new(src).map_err(|_| pyo3::exceptions::PyValueError::new_err("source code string cannot contain null bytes"))?;
         let cpath = std::ffi::CString::new(path).map_err(|_| pyo3::exceptions::PyValueError::new_err("path contains a null byte"))?;
         // SAFETY: attached; both strings outlive the calls; returned references are owned (or NULL + error set)
         let r = unsafe {

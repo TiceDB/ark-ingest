@@ -153,6 +153,7 @@ dev/down.sh -v   # stop and delete the volumes
 - `DEVIATIONS.md` — every intentional difference from Arkime, and Arkime quirks matched for parity.
 - `docs/DEPLOY.md` — architecture, images, Helm, viewer config (incl. thousands of nodes), sizing, kind, WISE backfill, monitoring, worker tests.
 - `docs/INPUTS.md` — flow sources and the spooler.
+- `docs/CI.md` — running `.github/workflows/ci.yml` locally with nektos/act (`dev/act.sh`), per-job results.
 - `docs/DELETION.md` — shared vs grouped index layout and per-interface deletion benchmark.
 - `docs/PARSER-PORTING-BRIEF.md` — rules for porting an Arkime parser.
 - `bench/RESULTS.md`, `bench/NOTES.md` — benchmark against upstream; `oracle/large/RESULTS.md` — large differential runs.

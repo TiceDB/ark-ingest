@@ -1,0 +1,6 @@
+-P ubuntu-24.04=catthehacker/ubuntu:act-24.04
+--env GIT_CONFIG_COUNT=2
+--env GIT_CONFIG_KEY_0=url./home/ubuntu/arkime-src.insteadOf
+--env GIT_CONFIG_VALUE_0=https://github.com/arkime/arkime.git
+--env GIT_CONFIG_KEY_1=safe.directory
+--env GIT_CONFIG_VALUE_1=*
