@@ -199,6 +199,9 @@ tcpControlBits, systemInitTime-relative times and v5 First/Last decoded; NetFlow
 the sampling interval (`flowScaleSampling`); dedup (`flowDedup`, off) uses an exact key instead of the
 start minute; tags add `ipfix`/`nfcapd`/`sflow`/`sampled`; index suffix from `lastPacket` with `rotateIndex`
 (script: daily from `firstPacket`).
+Transport: IPFIX and NetFlow v9 also over TCP and SCTP (the script reads UDP only); NetFlow v9 over TCP
+has no length field and is framed by parsing, so a v9 packet whose template is not yet known on that
+connection is skipped and counted (`stream_unframed`) instead of buffered as over UDP/SCTP.
 `flow.*` fields (`flowExtraFields=true`, default; no Arkime equivalent, the script drops these values): next hop,
 BGP next hop, src/dst/prev/next AS, in/out ifIndex, masks, ToS, end reason, NAT addresses/ports/event, in/out
 VLAN, MPLS labels, sampling rate, exporter, domain id, sFlow AS path/communities/local pref (docs/INPUTS.md);
