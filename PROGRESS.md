@@ -64,6 +64,19 @@ cargo test --release            # all pass (194 lib tests + integration tests)
   e2e `e2e/run-e2e.sh ... ingest-ark.sh` vs `e2e/baselines/upstream-sample10.json`: 19/19 sessions, 0 hard,
   0 soft differences; rewrite modes (zstd, both aes DEK variants, `auto`) vs `baselines/upstream-rewrite12.json`:
   0 hard (soft: rewritten file names only). Re-ingest: 19/19 duplicates, doc count unchanged.
+- Storage options (`src/writer.rs`, `crates/arkime-pcap`): `simpleEncoding=xor-2048`, `simpleShortHeader`,
+  `localPcapIndex` (index files + `[-file, offset, len]` triples), `simpleMaxQ` as a bounded disk queue
+  (back-pressure, no drops), several `pcapDir` entries with `pcapDirAlgorithm` round-robin / max-free-percent /
+  max-free-bytes. Packet dedup (`src/dedup.rs`, `enablePacketDedup`, off by default, packet-time window).
+  Verified by: `oracle/storage/compare-upstream.sh` (upstream `capture --copy` of arkime_synthetic.pcap, 9 option
+  sets: xor-2048 none/zstd/gzip, short header none/zstd/aes+gzip, localPcapIndex none/zstd/short+xor+zstd):
+  all files byte-identical, 1781/1781 positions and all 282 sessions' packetPos / local index bytes identical;
+  crate `viewer_compat` (stock pcap.js + db.js fixPacketPos incl. localIndex: 13 file modes, all packets);
+  e2e rewrite runs vs `baselines/upstream-rewrite12.json` with two pcapDirs: xor+zstd+short+localIndex
+  (round-robin), xor+none+localIndex+simpleMaxQ=50 (max-free-percent), aes-gcm+gzip+short (max-free-bytes):
+  22/22 sessions, 0 hard differences each; `oracle/dedup/run.sh`: 8 pcaps with every packet duplicated (half
+  with TTL-1) 17/17 sessions, 1038/1038 values identical to upstream; replayed 1 h later in packet time:
+  identical to a run without dedup (upstream drops the replay: 6 sessions fewer).
 
 ## Phase 3 — Protocol parsers: done
 - All 58 parser modules in `src/parsers/` (http/http2/websocket/socks, tls/certs/dtls/quic/ssh/openvpn,
@@ -163,12 +176,9 @@ Inputs
 - nfcapd: layout 1 (nfdump 1.6), LZO and BZ2 block compression, encrypted files, big-endian writers.
 - sFlow enterprise (non-standard) records; NetFlow v1/v7; IPFIX over TCP/SCTP (UDP and files only).
 Storage / rewrite
-- writer-simple options `simpleEncoding=xor-2048`, `simpleShortHeader`, `localPcapIndex`, `simpleMaxQ`.
-- Only the first `pcapDir` entry is used for rewritten files.
 - Partially rewritten output files after a crash are not cleaned up (files doc without `finishTimestamp`).
 - No mid-file progress checkpoints while an input is being rewritten (crash replays the input; exact positions
   on replay need `packetThreads=1`).
-- Packet dedup (`enablePacketDedup`) not implemented.
 Parsers / fields
 - ja4plus-only named functions (`tls_process_certificate_wInfo`: ja4x/ja4s), `ssh_counting200`,
   `dtls_process_server_hello` (no open-source provider).
