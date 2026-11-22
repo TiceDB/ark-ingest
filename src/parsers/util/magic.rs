@@ -1,9 +1,13 @@
 //! `arkime_parsers_magic` (capture/parsers.c): content type sniffing for bodies/attachments.
 //!
-//! Only `magicMode=basic` (Arkime's built-in table) is implemented. `both`/`libmagic`/`libmagicnotext`
-//! fall back to the basic table (libmagic is not linked); `none` disables sniffing.
+//! `magicMode`: `basic` (Arkime's built-in table), `both` (built-in table, then libmagic; the default),
+//! `libmagic`, `libmagicnotext` (libmagic with `MAGIC_NO_CHECK_TEXT`) and `none`. libmagic is loaded with
+//! `dlopen` at runtime (same flags and default database as upstream, one cookie per thread); when it is
+//! absent the libmagic modes fall back to the built-in table with a warning.
 
-use std::sync::OnceLock;
+use std::collections::HashSet;
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::sync::{Mutex, OnceLock};
 
 use crate::config::Config;
 use crate::field::FieldId;
@@ -13,28 +17,175 @@ use crate::session::Session;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MagicMode {
     Basic,
+    Both,
+    LibMagic,
     None,
 }
 
-static MODE: OnceLock<MagicMode> = OnceLock::new();
+static MODE: OnceLock<(MagicMode, c_int)> = OnceLock::new();
+
+const MAGIC_MIME: c_int = 0x10 | 0x400;
+const MAGIC_NO_CHECK_TEXT: c_int = 0x0020000;
+// MAGIC_NO_CHECK_COMPRESS | TAR | APPTYPE | ELF | TOKENS | CDF (all defined by any libmagic >= 5.x)
+const MAGIC_NO_CHECKS: c_int = 0x0001000 | 0x0002000 | 0x0008000 | 0x0010000 | 0x0100000 | 0x0040000;
 
 /// Read `magicMode` once (idempotent; every parser using magic may call it from its `init`).
 pub fn init(cfg: &Config) {
+    if MODE.get().is_some() {
+        return;
+    }
     let m = cfg.raw.str("magicMode", Some("both")).unwrap_or_default();
-    let mode = if m == "none" { MagicMode::None } else { MagicMode::Basic };
-    let _ = MODE.set(mode);
+    let mut flags = MAGIC_MIME | MAGIC_NO_CHECKS;
+    let mode = match m.as_str() {
+        "libmagic" => MagicMode::LibMagic,
+        "libmagicnotext" => {
+            flags |= MAGIC_NO_CHECK_TEXT;
+            MagicMode::LibMagic
+        }
+        "molochmagic" => {
+            println!("WARNING - magicMode of `molochmagic` no longer supported, switching to `both`");
+            MagicMode::Both
+        }
+        "basic" => MagicMode::Basic,
+        "both" => MagicMode::Both,
+        "none" => MagicMode::None,
+        other => {
+            println!("ERROR - Unknown magicMode '{other}'");
+            std::process::exit(1);
+        }
+    };
+    let mode = match mode {
+        MagicMode::Both | MagicMode::LibMagic if libmagic().is_none() => {
+            println!("WARNING - magicMode={m}: libmagic (libmagic.so.1) not found, using the built-in table (magicMode=basic)");
+            MagicMode::Basic
+        }
+        x => x,
+    };
+    let _ = MODE.set((mode, flags));
 }
 
-fn mode() -> MagicMode {
-    *MODE.get().unwrap_or(&MagicMode::Basic)
+fn mode() -> (MagicMode, c_int) {
+    *MODE.get().unwrap_or(&(MagicMode::Basic, 0))
+}
+
+type Open = unsafe extern "C" fn(c_int) -> *mut c_void;
+type Load = unsafe extern "C" fn(*mut c_void, *const c_char) -> c_int;
+type Buffer = unsafe extern "C" fn(*mut c_void, *const c_void, usize) -> *const c_char;
+type Error = unsafe extern "C" fn(*mut c_void) -> *const c_char;
+
+struct LibMagic {
+    open: Open,
+    load: Load,
+    buffer: Buffer,
+    error: Error,
+}
+
+fn libmagic() -> Option<&'static LibMagic> {
+    static LIB: OnceLock<Option<LibMagic>> = OnceLock::new();
+    LIB.get_or_init(|| {
+        for name in ["libmagic.so.1", "libmagic.so", "libmagic.1.dylib", "libmagic.dylib"] {
+            let c = CString::new(name).unwrap();
+            // SAFETY: dlopen/dlsym with valid NUL-terminated names; symbols have the libmagic signatures.
+            unsafe {
+                let h = libc::dlopen(c.as_ptr(), libc::RTLD_NOW);
+                if h.is_null() {
+                    continue;
+                }
+                let sym = |n: &str| {
+                    let cn = CString::new(n).unwrap();
+                    libc::dlsym(h, cn.as_ptr())
+                };
+                let (a, b, c2, d) = (sym("magic_open"), sym("magic_load"), sym("magic_buffer"), sym("magic_error"));
+                if a.is_null() || b.is_null() || c2.is_null() || d.is_null() {
+                    continue;
+                }
+                return Some(LibMagic {
+                    open: std::mem::transmute::<*mut c_void, Open>(a),
+                    load: std::mem::transmute::<*mut c_void, Load>(b),
+                    buffer: std::mem::transmute::<*mut c_void, Buffer>(c2),
+                    error: std::mem::transmute::<*mut c_void, Error>(d),
+                });
+            }
+        }
+        None
+    })
+    .as_ref()
+}
+
+/// Per-thread cookie (libmagic cookies are not thread safe; upstream has one per packet thread).
+/// Never closed: threads live for the whole run.
+struct Cookie(*mut c_void);
+
+thread_local! {
+    static COOKIE: Cookie = {
+        let (_, flags) = mode();
+        match libmagic() {
+            // SAFETY: plain libmagic calls; a NULL database path loads the default database.
+            Some(lib) => unsafe {
+                let c = (lib.open)(flags);
+                if c.is_null() {
+                    println!("Error with libmagic (magic_open failed)");
+                } else if (lib.load)(c, std::ptr::null()) != 0 {
+                    let e = (lib.error)(c);
+                    if !e.is_null() {
+                        println!("Error with libmagic {}", CStr::from_ptr(e).to_string_lossy());
+                    }
+                }
+                Cookie(c)
+            },
+            None => Cookie(std::ptr::null_mut()),
+        }
+    };
+}
+
+/// `g_intern_string`: libmagic results are kept by callers past the call.
+fn intern(s: &str) -> &'static str {
+    static SET: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
+    let mut set = SET.get_or_init(Default::default).lock().unwrap();
+    if let Some(&x) = set.get(s) {
+        return x;
+    }
+    let x: &'static str = Box::leak(s.to_owned().into_boxed_str());
+    set.insert(x);
+    x
+}
+
+/// libmagic on the first 50 bytes; returns the mime type up to the first `;`.
+pub fn magic_lib(data: &[u8]) -> Option<&'static str> {
+    let lib = libmagic()?;
+    COOKIE.with(|c| {
+        if c.0.is_null() {
+            return None;
+        }
+        // SAFETY: valid cookie owned by this thread; buffer pointer/len from a slice.
+        let r = unsafe { (lib.buffer)(c.0, data.as_ptr() as *const c_void, data.len().min(50)) };
+        if r.is_null() {
+            return None;
+        }
+        // SAFETY: libmagic returns a NUL-terminated string valid until the next call on this cookie.
+        let b = unsafe { CStr::from_ptr(r) }.to_bytes();
+        let b = match memchr::memchr(b';', b) {
+            Some(i) => &b[..i],
+            None => b,
+        };
+        Some(intern(&String::from_utf8_lossy(b)))
+    })
 }
 
 /// `arkime_parsers_magic`: adds the detected type to `field` and returns it.
 pub fn magic(s: &mut Session, field: FieldId, data: &[u8]) -> Option<&'static str> {
-    if data.len() < 5 || mode() == MagicMode::None {
+    if data.len() < 5 {
         return None;
     }
-    let r = magic_basic(data)?;
+    let r = match mode().0 {
+        MagicMode::None => return None,
+        MagicMode::Basic => magic_basic(data)?,
+        MagicMode::Both => match magic_basic(data) {
+            Some(r) => r,
+            None => magic_lib(data)?,
+        },
+        MagicMode::LibMagic => magic_lib(data)?,
+    };
     s.add_str(field, r);
     Some(r)
 }
@@ -303,5 +454,13 @@ mod tests {
         assert_eq!(magic_basic(b"PK\x03\x04abc"), Some("application/zip"));
         assert_eq!(magic_basic(b"hello world"), None);
         assert_eq!(magic_basic(b"\x1f\x8b\x08\x00\x00"), Some("application/x-gzip"));
+    }
+
+    #[test]
+    fn libmagic_mime() {
+        if super::libmagic().is_none() {
+            return;
+        }
+        assert_eq!(super::magic_lib(b"hello world, plain text here\n"), Some("text/plain"));
     }
 }

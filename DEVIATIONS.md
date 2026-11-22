@@ -9,7 +9,7 @@ or where Arkime behaviour looks like a bug that we currently *match*.
 | `caplen != len` | process exits unless `readTruncatedPackets` | packets are always read (decoded as far as captured bytes allow); counted in reader stats |
 | Unknown magic / unsupported DLT | exits | warning, rest of that file skipped (unsupported DLT -> corrupt sessions if `saveUnknownPackets` has `corrupt`) |
 | pcapng with several IDBs | error on mixed linktypes, last IDB's tsresol for all EPBs | per-interface linktype and tsresol (identical for single-IDB files) |
-| Packet dedup (`enablePacketDedup`) | on by default, keyed by wall clock | not implemented (warning) |
+| Packet dedup (`enablePacketDedup`) | on by default; window keyed by the monotonic wall clock (an offline pcap read fast drops a flow replayed an hour later in packet time; a slow read misses duplicates) | off by default (all input is offline); same key/window/capacity, keyed by the highest packet time seen so far: identical result when duplicates are within the window in both clocks (`oracle/dedup/run.sh`), a replay 1 h later is kept; counted as discard `duplicate_dropped` |
 | Document `_id` / `rootId` | random uuid, bulk `index` | ES mode: `idMode=deterministic` (default) `<suffix>-`+base64url(blake3(node, session key, first packet ts, input-file quick fingerprint + offset, segment))[..24], bulk `create` (409 = duplicate, counted); `idMode=arkime` = random like upstream. `--tests`: stable stand-in (only visible as `rootId`) |
 | ES write failures | bulk dropped after `esMaxRetries`, files close update and stats "droppable" | es-sink retries forever (default); per-item 400s dead-lettered; exit code 4 if anything was dead-lettered; files create/update and fields bulk are synchronous and checked |
 | Fields registration | `_bulk` of docs of loaded parsers whose db field is missing | same docs, from `src/arkime_fields.tsv` (Arkime's own field docs, so unported parsers' fields exist too) + registry fields not in it; parsers in `disableParsers` skipped by field group |
@@ -30,9 +30,12 @@ or where Arkime behaviour looks like a bug that we currently *match*.
 | PCAP storage default | offline `-r`: in place (`--copy` = writer-simple) | `pcapWriteMethod=auto`: in place for uncompressed classic pcap, writer-simple rewrite for pcapng, `.gz`/`.zst` inputs and (from that record on) inputs with caplen > 65535; `inplace`/`rewrite` force one. Viewer can't read pcapng or compressed originals, so Arkime's in-place output for those is unreadable |
 | Records with caplen > 65535 | skipped | `auto`/`rewrite`: kept, decoded and stored cut to 65535, session tagged `pcap-truncated-for-viewer` (`inplace`/`--tests`: skipped like Arkime) |
 | Rewritten record header | writer-simple writes `pktlen` as caplen and orig_len | orig_len from the input record kept (lossless; caplen==len gives identical bytes) |
-| Rewrite file layout | one file per packet thread, rotates by `maxFileSizeG` / wall-clock `maxFileTimeM` | one file per (input file, linktype) (pcapng with several linktypes -> several files), rotation by `maxFileSizeG` and *packet-time* `maxFileTimeM`; `<pcapDir>/<node>/` (`rewriteNodeDir=false` = `<pcapDir>/`), first `pcapDir` entry only |
+| Rewrite file layout | one file per packet thread, rotates by `maxFileSizeG` / wall-clock `maxFileTimeM` | one file per (input file, linktype) (pcapng with several linktypes -> several files), rotation by `maxFileSizeG` and *packet-time* `maxFileTimeM`; `<pcapDir>/<node>/` (`rewriteNodeDir=false` = `<pcapDir>/`); `pcapDir` entries chosen per file by `pcapDirAlgorithm` |
 | Rewrite durability | close update "droppable", no fsync | per input: finish stream -> fsync file + dir -> files close update (retried) before the input is done; partial files = files doc without `finishTimestamp` |
-| Rewrite options not supported | `simpleEncoding=xor-2048`, `simpleShortHeader`, `localPcapIndex`, `simpleMaxQ` | rejected / ignored (`aes-256-ctr` with `simpleDEKEncoding` aes-192-cbc (default) or aes-256-gcm is supported) |
+| `simpleMaxQ` | packets are not saved while more than simpleMaxQ buffers wait for the disk thread | bounded queue of simpleMaxQ `pcapWriteSize` buffers: a full queue blocks the writer (back-pressure, input slows down), nothing is dropped |
+| `simpleShortHeader` time overflow | packet before the file's base second stored with only its usec (wrong time); maxFileTimeM by wall clock | a packet that doesn't fit the 12 bit seconds field (earlier than first-60 s, or >= 4096 s later) starts a new file; maxFileTimeM capped at 60 like Arkime but on packet time |
+| `localPcapIndex` | any writer-simple file | needs `pcapWriteMethod=rewrite` (sessions of in-place inputs can't have an index); index files in the first pcapDir's output dir (`<pcapDir>/<node>/` with `rewriteNodeDir`); appended (unbuffered) before the document is emitted, fsynced when an input finishes; a checkpoint replay appends the runs again (old bytes stay valid, unreferenced) |
+| `pcapDirAlgorithm` free-space modes | a missing pcapDir entry can't be measured and is never chosen | entries are created before measuring |
 | `everyPacket` rules | parsed, never run | run for every packet (BPF on the raw packet, ops on its session) |
 | WISE failures | request retried once, then results dropped silently | retried with backoff until `wiseMaxHold` (600 s); then the document is saved with tag `wise-failed`, recorded in the coordinator's `wise_retry` table and backfilled later by `ark-ingest reenrich` (document re-indexed with the WISE fields, tag removed; docs/DEPLOY.md §8) |
 | Field limit (WISE runtime fields) | `LOGEXIT` "Max Fields is too large" when a definition would exceed ARKIME_FIELDS_MAX (1024) | the definition is ignored with an error line (`field::RUNTIME_FIELDS_MAX`); capture keeps running |
@@ -44,7 +47,7 @@ or where Arkime behaviour looks like a bug that we currently *match*.
 | BPF compile | libpcap linked | libpcap `dlopen`ed when a BPF is configured; Rust cBPF interpreter |
 | Rules `log: true` | logs matched field values | logs rule name and endpoints |
 | Rules reload on file change | every 10 s, size-stable check, parse error exits | same check every `rulesReloadSeconds` (10, 0 = off); a reload that fails to parse keeps the old rules (error logged); old rule sets stay allocated |
-| `filenameOps` regex | glib PCRE | Rust `regex` (no look-around / back-references); expansion supports `\0`-`\9`, `\g<n>`, `\g<name>` and character escapes |
+| `filenameOps` regex | glib GRegex (PCRE2, UTF + UCP) | PCRE2 (`pcre2` crate, UTF + UCP); replacement is a port of `g_match_info_expand_references` (`\0`-`\99`, octal, `\x`, `\g<>`, `\l\u\L\U\E`, broken replacement = no op). Parity: oracle/filenameops `pcre-*` |
 | Sessions index names | `<prefix>sessions3-<suffix>` | same with `indexMode=shared` (default); `indexMode=grouped` writes `<prefix>g<NNN>_sessions3-<suffix>` (viewer reads them via `queryExtraIndices`; ids become `x@<index>:<id>`; tags/hunts on them become searchable after the index refresh interval because the viewer only refreshes its own `sessions3*` pattern; `db.pl expire` ignores them -> `scripts/grouped-indices.py retention`) |
 | Per-node cleanup (`db.pl rm-node`) | manual | coordinator delete job: sessions (delete_by_query or dropping dedicated group indices), files, `sequence fn-<node>`, `stats`, `dstats`, ledger, optional pcaps |
 
@@ -56,6 +59,10 @@ or where Arkime behaviour looks like a bug that we currently *match*.
 * Re-decoded reassembled fragments keep tunnel/offset state from the first decode pass (we replicate by reusing `Meta`).
 * `firstPacket` < 10 s is shifted by +10 s at save time (and permanently for later segments).
 * Unregistered parsers still count towards the 31-parser limit.
+* viewer/pcap.js caches decompressed blocks by the cipher-aligned read start (256 bytes for xor-2048, 16 for
+  aes-256-ctr): two compressed blocks starting within the same window (blocks that compress below 256 bytes)
+  collide and the second is read from the first one's data. Files are byte-identical to writer-simple, so
+  Arkime's own xor-2048 + compression files have the same problem.
 * ESP sessions save only the first packet's position (`stopSaving=1`) and are tagged `truncated-pcap`.
 * `arp.so` is disabled by default, so ARP becomes `unknown-ether` sessions.
 * smb.c: SMB1 TREE_CONNECT_ANDX reads PasswordLength big-endian (`BSB_IMPORT_u16`); the field is little-endian.
@@ -90,7 +97,7 @@ or where Arkime behaviour looks like a bug that we currently *match*.
 * synchrophasor.c: the UDP parser unregisters on the first datagram that is shorter than 16 bytes or lacks the 0xAA sync.
 * opcua.c: SenderCertificate parsing needs the certs parser to register "tls_process_single_certificate" via
   `add_named_func` (until then `cert` fields from OPN messages are missing).
-* http.c: `magicMode` both/libmagic/libmagicnotext fall back to the built-in basic table (libmagic is not linked); `none` disables.
+* http.c / smtp.c / http2.c `magicMode`: libmagic is `dlopen`ed (`libmagic.so.1`, upstream flags and default database, one cookie per thread); without it `both`/`libmagic`/`libmagicnotext` fall back to the built-in table with a warning. Parity: `oracle/magic/run.sh` (73 pcaps x 3 modes).
 * http.c: header names are truncated to 39 bytes (`char header[40]`) before lookup/tagging; a header line without a colon is
   appended to the next header's name (http_parser only calls on_header_field again).
 * http.c: `g_base64_decode_inplace` does not NUL terminate, so a Basic credential without ':' keeps trailing base64 text.
@@ -100,13 +107,40 @@ or where Arkime behaviour looks like a bug that we currently *match*.
 * http.c: X-Forwarded-For parts are passed to `inet_aton` unstripped, so "a, b" drops `b` (leading space).
 * http2.c: HPACK is a Rust reimplementation of nghttp2's inflater (same error/stickiness semantics, header-by-header processing).
 
+## Timeout sweep caps with several shards (why `timeoutMode=arkime` output needs one shard)
+Arkime's single packet thread runs `arkime_session_process_commands` before every packet with
+`lps` = that thread's last packet second (it can go backwards) and, per call, saves at most 10 heads of the
+closing queue, 10 heads of each mprotocol LRU queue (`last_sec + timeout < lps` or queue longer than
+`maxStreams`) and mid-saves at most 50 heads of the TCP write queue (`save_time < lps`). The global result
+depends on the global order of those queues and on the packet index at which each capped batch runs. Making
+N shards reproduce it was investigated with the dispatcher computing the sweep (it sees every packet in order
+and could insert explicit close / mid-save commands into the owning shard's channel before packet k):
+* The dispatcher can mirror creation, LRU order (global packet sequence) and idle candidates from the packets
+  alone, but queue membership also changes inside the shards, invisibly to it: FIN/RST moves a session to the
+  closing queue with `save_time = last_packet + tcpClosingTimeout` (TCP state machine), `_closeNow`/rules and
+  parser `mark_for_close` save immediately, maxPackets/JSON-size mid-saves move a session to the TCP queue
+  tail, WISE holds and Python `incref` delay saves, parser timers (`pq`) fire per shard.
+* A capped decision at packet k needs the exact state after packet k-1 for the queue heads involved. Idle
+  heads are at least `timeout` seconds old, so lagged shard feedback would do for them, but closing / mid-save
+  heads and the `maxStreams` count need the shards' events up to k-1: a barrier (all shards drained) at least
+  at every change of `lps`, plus per-packet lockstep whenever a packet hits a session that is a pending sweep
+  candidate or a queue is at `maxStreams`, then a snapshot of every shard's candidate prefixes merged by global
+  sequence, simulated per packet with Arkime's caps.
+* Cost: sparse captures (one packet per second, the common case in the corpus) degenerate to full lockstep,
+  i.e. slower than one shard; dense captures still drain the pipeline once per packet-second. It also needs a
+  second, exact copy of the session-queue bookkeeping in the dispatcher (session identity incl. vlan/tunnel
+  keys, per-mprotocol timeouts, closing/TCP queues) kept bit-identical with the shards.
+Not implemented for that reason: `timeoutMode=exact` (default for >1 shard) gives shard-count-independent
+output (identical to upstream except when caps bind: corpus `arkime_synthetic`, mixed.pcap), and
+`timeoutMode=arkime` with `packetThreads=1` gives upstream's exact output.
+
 ## Python host (`src/python`, API 608)
 Parity: `oracle/python/run.sh compare` (upstream capture with `disablePython=false` on Arkime's own
 `tests/plugins/python*.py` + our parsers in `oracle/python/plugins`) — 28/28 files identical.
 
 | Area | Arkime | ark-ingest |
 |---|---|---|
-| Interpreters | one sub-interpreter per packet thread and per reader thread, every script run in each | `pythonMode=single`: one interpreter, scripts run once (module globals shared by packet and session callbacks) |
+| Interpreters | one sub-interpreter per packet thread and per reader thread, every script run in each | `pythonMode=single` (default): one interpreter, scripts run once (module globals shared by packet and session callbacks), forces one shard. `pythonMode=per-shard` (Python >= 3.12): the thread that started Python (decoder: packet callbacks, single inline shard) uses the main interpreter; every other callback thread (shard threads) gets an isolated sub-interpreter with its own GIL (`_PyInterpreterConfig_INIT`) running every script, pooled and reused by later threads; scripts' module globals are per interpreter like Arkime. Python objects are released on their own thread (sub-interpreter modules are built with plain `setattr`, never through pyo3's cross-thread deferred-decref pool or its interned `__all__`). `pythonMode=free-threaded`: one interpreter without GIL, only on a `Py_GIL_DISABLED` build (refused otherwise) |
 | Callback registry key | `"<name>:<__name__>"`: a second registration with the same key (e.g. a loop registering one function on several patterns, or two scripts both naming their hook `pre_save`) is silently dropped and the first registration calls the newest function | keyed by registration (every call registers); `pythonCallbackNameKeys=true` restores Arkime's behaviour (covered by the `*-namekeys` parity cases) |
 | Handles | raw pointers as ints; any int is dereferenced | opaque ids validated on every call: sessions while one of their callbacks runs or while held by `incref`, parser-buf/packet/batch handles during their callback; anything else raises `ValueError("Invalid Arkime handle")` |
 | memoryviews | point into packet memory; a kept view reads freed memory later | view of a private copy, `release()`d after the callback (a kept view raises `ValueError`) |
@@ -119,8 +153,8 @@ Parity: `oracle/python/run.sh compare` (upstream capture with `disablePython=fal
 | `decref` without `incref` | uint16 wraps, session never saved | ignored with a warning |
 | Parser return < -1 | added to the uint8 `consumed` counter | treated as 0 |
 | Packet callback returning an out-of-range PacketRC | out-of-bounds stats write | treated as CORRUPT with a warning; `DONT_PROCESS_OR_FREE` == `DONT_PROCESS` |
-| Getter fields of other parsers (`dns.host`, `cert.alt`, ...) | supported | not yet (core getters `ip.*`, `port.*`, `tcpflags.*`, `tcp.synSet`, `packets.*`, `databytes.*`, `communityId`, `dst.ip:port` are) |
-| `arkime_packet.get` `readerPos`, `writerFileNum`, `writerFilePos`, `copied` | reader index / writer state | 0 |
+| Internal field positions (`field_get("dns.host")`, `field_get("x.cnt")`) | counted down from 1024 in registration order | same numbers: `.cnt` of every non-fake CNT define call and parser getters are allocated in Arkime's order (`protocols.cnt` last, nothing for a disabled `arp.so`); `get()` of a `.cnt` position is None like Arkime |
+| `arkime_packet.get` `writerFileNum`, `writerFilePos`, `copied` | writer state (0 when packet callbacks run: before the writer) | 0; `readerPos` = reader slot of the input file (1 for the first) |
 | `.py` in `parsersDir` | loaded interleaved with `.so` files | loaded after the Rust parsers (sorted), plugins after `[custom-fields]` like Arkime |
 * dns.c: puny names are looked up by the raw name but stored lower-cased, so an upper-case `XN--` name repeats in `dns.puny`;
   CAA `valueLen` is `rdlength - tagLen - 2` as uint16 (wraps); svcb (HTTPS) compression pointers are relative to the rdata;
@@ -132,7 +166,6 @@ Parity: `oracle/python/run.sh compare` (upstream capture with `disablePython=fal
 * g_hostname_to_unicode does not validate punycode output: invalid code points produce glib's loose UTF-8 (5/6-byte forms).
 
 ## Approximations (no effect on the corpus goldens)
-* `magicMode=both|libmagic`: only the built-in basic sniffer is used (`util/magic.rs`); libmagic is not consulted.
 * smtp RFC 2047 charsets: utf-8, iso-8859-1, us-ascii and CP1252 are exact ports of glibc iconv; any other charset is decoded
   with encoding_rs (WHATWG tables, e.g. gb2312 as GBK); charsets unknown to encoding_rs fall back to the raw value like an
   iconv error.

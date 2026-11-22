@@ -1,17 +1,25 @@
 #!/usr/bin/env python3
-"""Deterministic NetFlow v5 / v9 / IPFIX / sFlow v5 export generator for ark-ingest flow tests.
+"""Deterministic NetFlow v1 / v5 / v7 / v9 / IPFIX / sFlow v5 export generator for ark-ingest flow tests.
 
 Writes classic pcaps (Ethernet/IPv4/UDP, exporter -> collector) whose UDP payloads are export
 datagrams, plus a JSON ground truth of the flows they describe.
 
   flowgen.py OUTDIR [--flows N] [--seed S]
     OUTDIR/netflow5.pcap  exporter 192.0.2.1 -> 192.0.2.100:2055
+    OUTDIR/netflow1.pcap  exporter 192.0.2.5 -> :2055 (NetFlow v1)
+    OUTDIR/netflow7.pcap  exporter 192.0.2.6 -> :2055 (NetFlow v7, Catalyst)
     OUTDIR/netflow9.pcap  exporter 192.0.2.2 -> :2055 (templates, options template, IPv6, a data set
                           sent before its template on source id 2)
     OUTDIR/ipfix.pcap     exporter 192.0.2.3 -> :4739 (templates, options template w/ systemInitTime,
                           sysUpTime-relative times, varlen + enterprise fields, RFC 5103 biflow)
+    OUTDIR/ipfix-tcp.pcap 192.0.2.7 -> :4739 the IPFIX messages over TCP (segmentation, reordering,
+                          retransmission; a second connection whose data set has no template)
+    OUTDIR/ipfix-sctp.pcap 192.0.2.8 -> :4739 the IPFIX messages over SCTP (streams, bundling,
+                          fragmentation, retransmission)
     OUTDIR/sflow.pcap     agent 192.0.2.4 -> :6343 (flow samples w/ raw Ethernet headers, expanded
-                          samples, sampled-IPv4 records, counter samples), sampling rate 100
+                          samples, sampled-IPv4/Ethernet records, extended switch/router/gateway/user/url/mpls/nat/
+                          VNI records, an unknown enterprise record, counter + host-sflow counter
+                          samples, enterprise samples), sampling rate 100
     OUTDIR/truth.json     the generated flows
 """
 import argparse
@@ -50,13 +58,24 @@ class Pcap:
         self.f.write(struct.pack('<IIII', ts_ms // 1000, (ts_ms % 1000) * 1000, len(data), len(data)))
         self.f.write(data)
 
-    def udp(self, ts_ms, src, dst, sport, dport, payload, ident=[0]):
+    def udp(self, ts_ms, src, dst, sport, dport, payload):
+        self.ip(ts_ms, src, dst, 17, struct.pack('!HHHH', sport, dport, 8 + len(payload), 0) + payload)
+
+    def ip(self, ts_ms, src, dst, proto, l4, ident=[0]):
         ident[0] += 1
-        udp = struct.pack('!HHHH', sport, dport, 8 + len(payload), 0) + payload
-        iph = struct.pack('!BBHHHBBH4s4s', 0x45, 0, 20 + len(udp), ident[0] & 0xffff, 0, 64, 17, 0, ip4(src), ip4(dst))
+        iph = struct.pack('!BBHHHBBH4s4s', 0x45, 0, 20 + len(l4), ident[0] & 0xffff, 0, 64, proto, 0, ip4(src), ip4(dst))
         iph = iph[:10] + struct.pack('!H', csum(iph)) + iph[12:]
         eth = bytes.fromhex('00d02bd17600') + bytes.fromhex('001122334401') + b'\x08\x00'
-        self.frame(ts_ms, eth + iph + udp)
+        self.frame(ts_ms, eth + iph + l4)
+
+    def tcp(self, ts_ms, src, dst, sport, dport, seq, flags, data=b''):
+        self.ip(ts_ms, src, dst, 6, struct.pack('!HHIIBBHHH', sport, dport, seq, 1, 0x50, flags, 65535, 0, 0) + data)
+
+    def sctp(self, ts_ms, src, dst, sport, dport, chunks):
+        body = b''
+        for c in chunks:
+            body += c + b'\0' * ((4 - len(c) % 4) % 4)
+        self.ip(ts_ms, src, dst, 132, struct.pack('!HHII', sport, dport, 1, 0) + body)
 
     def close(self):
         self.f.close()
@@ -103,26 +122,39 @@ def v4_flows(flows):
     return [f for f in flows if not f['v6']]
 
 
-# ---------------------------------------------------------------------------- NetFlow v5
-def netflow5(flows, path):
+# ---------------------------------------------------------------------------- NetFlow v1 / v5 / v7
+def netflow5(flows, path, ver=5, exporter='192.0.2.1', sport=50001):
+    """v1: 16-byte header, 24 records max; v5: 24/48, 30 max; v7: 24/52 (Catalyst), 28 max."""
     pc = Pcap(path)
     up0 = 3_600_000  # router booted one hour before T0
     recs = v4_flows(flows)
     seq = 0
-    for i in range(0, len(recs), 30):
-        chunk = recs[i:i + 30]
+    per = {1: 24, 5: 30, 7: 28}[ver]
+    for i in range(0, len(recs), per):
+        chunk = recs[i:i + per]
         export_ms = max(f['last'] for f in chunk) + 1000
         uptime = up0 + export_ms - T0 * 1000
-        hdr = struct.pack('!HHIIIIBBH', 5, len(chunk), uptime, export_ms // 1000, (export_ms % 1000) * 1_000_000, seq, 0, 1, 0)
+        if ver == 1:
+            hdr = struct.pack('!HHIII', 1, len(chunk), uptime, export_ms // 1000, (export_ms % 1000) * 1_000_000)
+        elif ver == 5:
+            hdr = struct.pack('!HHIIIIBBH', 5, len(chunk), uptime, export_ms // 1000, (export_ms % 1000) * 1_000_000, seq, 0, 1, 0)
+        else:
+            hdr = struct.pack('!HHIIIII', 7, len(chunk), uptime, export_ms // 1000, (export_ms % 1000) * 1_000_000, seq, 0)
         body = b''
         for f in chunk:
             first = uptime - (export_ms - f['first'])
             last = uptime - (export_ms - f['last'])
-            body += struct.pack('!4s4s4sHHIIIIHHBBBBHHBBH', ip4(f['src']), ip4(f['dst']), ip4('192.0.2.254'), 1, 2,
-                                f['packets'], f['bytes'], first, last, f['sport'], f['dport'], 0, f['flags'],
-                                f['proto'], 0, 64512, 64513, 24, 24, 0)
+            common = struct.pack('!4s4s4sHHIIIIHH', ip4(f['src']), ip4(f['dst']), ip4('192.0.2.254'), 1, 2,
+                                 f['packets'], f['bytes'], first, last, f['sport'], f['dport'])
+            if ver == 1:
+                body += common + struct.pack('!HBBB7s', 0, f['proto'], 0, f['flags'], b'')
+            elif ver == 5:
+                body += common + struct.pack('!BBBBHHBBH', 0, f['flags'], f['proto'], 0, 64512, 64513, 24, 24, 0)
+            else:
+                body += common + struct.pack('!BBBBHHBBHI', 0, f['flags'], f['proto'], 0, 64512, 64513, 24, 24, 0,
+                                             0xc0000201)
         seq += len(chunk)
-        pc.udp(export_ms, '192.0.2.1', COLLECTOR, 50001, 2055, hdr + body)
+        pc.udp(export_ms, exporter, COLLECTOR, sport, 2055, hdr + body)
     pc.close()
 
 
@@ -238,7 +270,7 @@ def ipfix(flows, path):
     otset = fset(3, struct.pack('!HHH', 303, 2, 1) + struct.pack('!HHHH', 149, 4, 160, 8), pad4=False)
     odata = fset(303, struct.pack('!IQ', 1, sys_init), pad4=False)
     e = T0 * 1000 + 400
-    pc.udp(e, '192.0.2.3', COLLECTOR, 50003, 4739, msg(e, [tset, otset, odata]))
+    msgs = [(e, msg(e, [tset, otset, odata]))]
     # biflow records (already bidirectional) for the first pair, sysUpTime-relative for the scan flow
     for i in range(0, len(flows), 20):
         chunk = [(j, f) for j, f in enumerate(flows[i:i + 20], start=i)]
@@ -255,8 +287,80 @@ def ipfix(flows, path):
             s = flows[6]   # the scan flow: sysUpTime-relative times
             sets.append(fset(304, struct.pack('!4s4sHHBIIII', ip4(s['src']), ip4(s['dst']), s['sport'], s['dport'], 6,
                                               s['bytes'], s['packets'], s['first'] - sys_init, s['last'] - sys_init), pad4=False))
-        pc.udp(export_ms, '192.0.2.3', COLLECTOR, 50003, 4739, msg(export_ms, sets))
+        msgs.append((export_ms, msg(export_ms, sets)))
+    for ts, m in msgs:
+        pc.udp(ts, '192.0.2.3', COLLECTOR, 50003, 4739, m)
     pc.close()
+    # a data set for template 300 without its template (sent on a new TCP connection: must not be
+    # decoded with the previous connection's template)
+    orphan = msg(e, [fset(300, b'\0' * 52 + b'\0\0', pad4=False)])
+    return msgs, orphan
+
+
+def ipfix_tcp(msgs, orphan, path, src='192.0.2.7', sport=50007):
+    """The IPFIX messages over one TCP connection (RFC 7011 §10.4): segments that cut messages
+    anywhere, one pair delivered out of order, one retransmission; then a second connection on the same
+    4-tuple carrying only a data set whose template belonged to the first connection."""
+    pc = Pcap(path)
+    stream = b''.join(m for _, m in msgs)
+    isn = 1000
+    t = msgs[0][0]
+    pc.tcp(t, src, COLLECTOR, sport, 4739, isn, 0x02)
+    sizes = [700, 1300, 200, 1460, 37, 999]
+    segs, o, k = [], 0, 0
+    while o < len(stream):
+        n = sizes[k % len(sizes)]
+        segs.append((o, stream[o:o + n]))
+        o += n
+        k += 1
+    segs[3], segs[4] = segs[4], segs[3]
+    segs.insert(8, segs[6])
+    for i, (o, d) in enumerate(segs):
+        pc.tcp(msgs[min(i * len(msgs) // len(segs), len(msgs) - 1)][0], src, COLLECTOR, sport, 4739, isn + 1 + o, 0x18, d)
+    t = msgs[-1][0] + 10
+    pc.tcp(t, src, COLLECTOR, sport, 4739, isn + 1 + len(stream), 0x11)
+    pc.tcp(t + 10, src, COLLECTOR, sport, 4739, 50000, 0x02)
+    pc.tcp(t + 11, src, COLLECTOR, sport, 4739, 50001, 0x18, orphan)
+    pc.tcp(t + 12, src, COLLECTOR, sport, 4739, 50001 + len(orphan), 0x11)
+    pc.close()
+    return {'tcp_sessions': 2, 'no_template': 1, 'stream_resyncs': 0, 'stream_skipped_bytes': 0,
+            'stream_messages': len(msgs) + 1}
+
+
+def ipfix_sctp(msgs, path, src='192.0.2.8', sport=50008):
+    """The IPFIX messages over one SCTP association: templates on stream 0, data on streams 1-3,
+    bundled DATA chunks, one message fragmented over three chunks, one retransmitted chunk, SHUTDOWN."""
+    pc = Pcap(path)
+    tsn = 7
+
+    def data(flags, sid, d):
+        nonlocal tsn
+        c = struct.pack('!BBHIHHI', 0, flags, 16 + len(d), tsn, sid, 0, 0) + d
+        tsn += 1
+        return c
+
+    t = msgs[0][0]
+    pc.sctp(t, src, COLLECTOR, sport, 4739, [struct.pack('!BBHIIHHI', 1, 0, 20, 1, 65536, 4, 4, tsn)])
+    pc.sctp(t, src, COLLECTOR, sport, 4739, [data(3, 0, msgs[0][1])])
+    i = 1
+    while i < len(msgs):
+        ts, m = msgs[i]
+        if i == 2:   # fragmented: B, middle (next packet), E
+            a, b = len(m) // 3, 2 * len(m) // 3
+            c1, c2, c3 = data(2, 1, m[:a]), data(0, 1, m[a:b]), data(1, 1, m[b:])
+            pc.sctp(ts, src, COLLECTOR, sport, 4739, [c1])
+            pc.sctp(ts, src, COLLECTOR, sport, 4739, [c2, c3])
+            pc.sctp(ts, src, COLLECTOR, sport, 4739, [c2])   # retransmission of the middle piece
+            i += 1
+        elif i + 1 < len(msgs):   # two messages bundled in one packet
+            pc.sctp(ts, src, COLLECTOR, sport, 4739, [data(3, 1 + i % 3, m), data(3, 1 + (i + 1) % 3, msgs[i + 1][1])])
+            i += 2
+        else:
+            pc.sctp(ts, src, COLLECTOR, sport, 4739, [data(3, 1 + i % 3, m)])
+            i += 1
+    pc.sctp(msgs[-1][0] + 10, src, COLLECTOR, sport, 4739, [struct.pack('!BBHI', 7, 0, 8, tsn - 1)])
+    pc.close()
+    return {'sctp_associations': 1, 'stream_messages': len(msgs), 'no_template': 0}
 
 
 # ---------------------------------------------------------------------------- sFlow v5
@@ -286,43 +390,98 @@ def eth_frame(f):
     return frame, full
 
 
+def xdr_str(b):
+    return struct.pack('!I', len(b)) + b + b'\0' * ((4 - len(b) % 4) % 4)
+
+
+def xrec(fmt, body):
+    return struct.pack('!II', fmt, len(body)) + body
+
+
+def sflow_ext(k, f):
+    """Extended flow records for flow k (sFlow v5 + sflow.org structures) and what they should yield."""
+    recs, extra = [], {}
+    if k % 3 == 0:     # extended user
+        recs.append(xrec(1004, struct.pack('!I', 106) + xdr_str(b'user%d' % k) + struct.pack('!I', 106) + xdr_str(b'')))
+        extra['user'] = ['user%d' % k]
+    if k % 4 == 1:     # extended url (relative URL + Host)
+        recs.append(xrec(1005, struct.pack('!I', 1) + xdr_str(b'/p/%d?q=1' % k) + xdr_str(b'Host%d.Example' % k)))
+        extra['host'] = ['host%d.example' % k]
+        extra['uri'] = ['host%d.example/p/%d?q=1' % (k, k)]
+    if k % 5 == 2:     # VNI egress + ingress
+        recs.append(xrec(1029, struct.pack('!I', 5000 + k)))
+        recs.append(xrec(1030, struct.pack('!I', 5000 + k)))
+        extra['vni'] = [5000 + k]
+    if k % 7 == 0:     # router, gateway (AS path + communities), mpls, nat, nat port, decap: parsed, no field
+        recs.append(xrec(1002, struct.pack('!I4sII', 1, ip4('192.0.2.254'), 24, 16)))
+        recs.append(xrec(1003, struct.pack('!I4sIIII', 1, ip4('192.0.2.253'), 64512, 64513, 64514, 1)
+                         + struct.pack('!II', 2, 2) + struct.pack('!II', 64514, 64515)
+                         + struct.pack('!III', 2, 100, 200) + struct.pack('!I', 100)))
+        recs.append(xrec(1006, struct.pack('!I4s', 1, ip4('192.0.2.252')) + struct.pack('!III', 2, 16, 17)
+                         + struct.pack('!I', 0)))
+        recs.append(xrec(1007, struct.pack('!I4sI4s', 1, ip4('198.51.100.1'), 1, ip4('198.51.100.2'))))
+        recs.append(xrec(1020, struct.pack('!II', 1000, 2000)))
+        recs.append(xrec(1028, struct.pack('!I', 50)))
+    if k % 6 == 3:     # an enterprise record of an unknown vendor format: skipped, counted
+        recs.append(xrec((4413 << 12) | 7, b'\1\2\3\4\5\6\7\x08'))
+    return recs, extra
+
+
 def sflow(flows, path, rate=100):
     pc = Pcap(path)
     seq = 0
     samples = []  # (ts_ms, xdr sample)
     sseq = 0
+    unknown_records = 0
     for k, f in enumerate(flows):
         n = max(1, f['packets'] // 10)
+        ext, extra = sflow_ext(k, f)
+        if extra:
+            f['sflow_extra'] = extra
         for j in range(n):
             ts = f['first'] + (f['last'] - f['first']) * j // max(1, n)
             frame, full = eth_frame(f)
             hdr = frame[:128]
             sseq += 1
+            recs = []
             if k == 4 and j == 0:
-                # sampled IPv4 record (format 3) instead of a raw header
-                rec = struct.pack('!II', 3, 32) + struct.pack('!II4s4sIIII', full - 14, f['proto'], ip4(f['src']), ip4(f['dst']),
-                                                                0x08, 0, 0, 0)
+                # sampled IPv4 record (format 3) instead of a raw header, plus sampled Ethernet (format 2)
+                recs.append(struct.pack('!II', 3, 32) + struct.pack('!II4s4sIIII', full - 14, f['proto'], ip4(f['src']),
+                                                                      ip4(f['dst']), 0, 0, 0, 0))
+                recs.append(xrec(2, struct.pack('!I6sxx6sxxI', full, frame[6:12], frame[0:6], 0x0800)))
             else:
                 pad = b'\0' * ((4 - len(hdr) % 4) % 4)
                 raw = struct.pack('!IIII', 1, full + 4, 4, len(hdr)) + hdr + pad   # FCS counted, stripped=4
-                rec = struct.pack('!II', 1, len(raw)) + raw
-            sw = struct.pack('!II', 1001, 16) + struct.pack('!IIII', 0, 0, 0, 0)
+                recs.append(struct.pack('!II', 1, len(raw)) + raw)
+            recs.append(struct.pack('!II', 1001, 16) + struct.pack('!IIII', 0, 0, 0, 0))
+            recs += ext
+            unknown_records += sum(1 for r in ext if struct.unpack('!I', r[:4])[0] >> 12)
+            rb = b''.join(recs)
             if k % 2:
-                body = struct.pack('!IIIIIIIIIII', sseq, 0, 3, rate, sseq * rate, 0, 0, 1, 0, 2, 2) + rec + sw
+                body = struct.pack('!IIIIIIIIIII', sseq, 0, 3, rate, sseq * rate, 0, 0, 1, 0, 2, len(recs)) + rb
                 samples.append((ts, struct.pack('!II', 3, len(body)) + body))
             else:
-                body = struct.pack('!IIIIIIII', sseq, 3, rate, sseq * rate, 0, 1, 2, 2) + rec + sw
+                body = struct.pack('!IIIIIIII', sseq, 3, rate, sseq * rate, 0, 1, 2, len(recs)) + rb
                 samples.append((ts, struct.pack('!II', 1, len(body)) + body))
     samples.sort(key=lambda x: x[0])
+    unknown_samples = 0
     for i in range(0, len(samples), 8):
         chunk = samples[i:i + 8]
         ts = chunk[-1][0] + 50
+        # generic interface counters + a host-sflow counter sample (host cpu 2003): counted, ignored
         counters = struct.pack('!II', 2, 12 + 8 + 4) + struct.pack('!III', seq, 3, 1) + struct.pack('!II', 1, 4) + b'\0\0\0\1'
-        body = b''.join(s for _, s in chunk) + counters
-        h = struct.pack('!II4sIIII', 5, 1, ip4('192.0.2.4'), 0, seq, 3_600_000 + ts - T0 * 1000, len(chunk) + 1)
+        host = struct.pack('!III', seq, 0x02000001, 1) + struct.pack('!II', 2003, 8) + b'\0' * 8
+        counters += struct.pack('!II', 4, len(host)) + host
+        extra = []
+        if (i // 8) % 10 == 0:   # an enterprise sample type (e.g. a vendor extension): skipped, counted
+            extra.append(struct.pack('!II', (9 << 12) | 1, 8) + b'\0' * 8)
+            unknown_samples += 1
+        body = b''.join(s for _, s in chunk) + counters + b''.join(extra)
+        h = struct.pack('!II4sIIII', 5, 1, ip4('192.0.2.4'), 0, seq, 3_600_000 + ts - T0 * 1000, len(chunk) + 2 + len(extra))
         seq += 1
         pc.udp(ts, '192.0.2.4', COLLECTOR, 50004, 6343, h + body)
     pc.close()
+    return {'sflow_unknown_records': unknown_records, 'sflow_unknown_samples': unknown_samples}
 
 
 def main():
@@ -335,11 +494,15 @@ def main():
     os.makedirs(a.outdir, exist_ok=True)
     flows = make_flows(a.flows, a.seed)
     netflow5(flows, f'{a.outdir}/netflow5.pcap')
+    netflow5(flows, f'{a.outdir}/netflow1.pcap', ver=1, exporter='192.0.2.5', sport=50005)
+    netflow5(flows, f'{a.outdir}/netflow7.pcap', ver=7, exporter='192.0.2.6', sport=50006)
     orphan = netflow9(flows, f'{a.outdir}/netflow9.pcap')
-    ipfix(flows, f'{a.outdir}/ipfix.pcap')
-    sflow(flows, f'{a.outdir}/sflow.pcap')
+    msgs, ipfix_orphan = ipfix(flows, f'{a.outdir}/ipfix.pcap')
+    tcpstats = ipfix_tcp(msgs, ipfix_orphan, f'{a.outdir}/ipfix-tcp.pcap')
+    sctpstats = ipfix_sctp(msgs, f'{a.outdir}/ipfix-sctp.pcap')
+    sfstats = sflow(flows, f'{a.outdir}/sflow.pcap')
     with open(f'{a.outdir}/truth.json', 'w') as f:
-        json.dump({'flows': flows, 'netflow9_orphans': orphan}, f, indent=0)
+        json.dump({'flows': flows, 'netflow9_orphans': orphan, 'stats': {'sflow': sfstats, 'ipfix-tcp': tcpstats, 'ipfix-sctp': sctpstats}}, f, indent=0)
     print(f'{len(flows)} unidirectional flows -> {a.outdir}')
 
 

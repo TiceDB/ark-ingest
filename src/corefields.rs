@@ -135,5 +135,7 @@ pub fn define_post_parsers(r: &mut FieldRegistry, mut c: CoreFields, custom: &[(
     for (k, v) in custom {
         r.define_text(Some(k), v);
     }
+    // session.c defines `protocols` (CNT) after the parsers and custom fields: its `.cnt` internal comes last
+    r.add_internal_pos("protocols.cnt");
     let _ = CORE.set(c);
 }

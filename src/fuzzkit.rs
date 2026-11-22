@@ -270,7 +270,11 @@ pub mod targets {
     pub const ASN1: &[(u8, u16)] = &[(17, 161), (17, 162), (17, 88), (6, 88), (6, 389), (6, 3268), (132, 2905)];
 }
 
-/// NetFlow v5/v9, IPFIX and sFlow export datagrams from one exporter, then the collector's finish.
+/// Flow exports from one exporter: a sequence of `len:u16` items, then the collector's finish.
+/// `len < 0x8000`: a UDP datagram (NetFlow v1/v5/v7/v9, IPFIX, sFlow). `len >= 0x8000`: a transport
+/// packet of `len & 0x7fff` bytes whose first byte selects TCP (odd) or SCTP (even) and the rest is the
+/// TCP / SCTP header + payload (IPFIX over TCP/SCTP reassembly and framing).
+/// Input starting with the nfcapd magic is parsed as an nfcapd file instead (all layouts/compressions).
 pub fn flow_export(data: &[u8]) {
     static CFG: OnceLock<std::sync::Arc<Config>> = OnceLock::new();
     let cfg = CFG.get_or_init(|| {
@@ -280,11 +284,24 @@ pub fn flow_export(data: &[u8]) {
     });
     let mut col = crate::flows::Collector::new(cfg.clone());
     let mut sink = NullSink;
+    if crate::flows::nfcapd::is_nfcapd(data) {
+        let _ = crate::flows::nfcapd::parse(data, &mut |recs| col.records(recs, 0, &mut sink));
+        col.finish(&mut sink);
+        return;
+    }
     let mut i = In(data);
     let mut ms = 1_700_000_000_000i64;
+    let (exporter, collector) = (crate::flows::v4([192, 0, 2, 1]), crate::flows::v4([192, 0, 2, 100]));
     while let Some(n) = i.u16() {
-        let d = i.take(n as usize);
-        col.datagram(crate::flows::v4([192, 0, 2, 1]), d, ms, &mut sink);
+        if n & 0x8000 != 0 {
+            let d = i.take((n & 0x7fff) as usize);
+            if let Some((&sel, l4)) = d.split_first() {
+                col.transport(exporter, collector, if sel & 1 == 1 { 6 } else { 132 }, l4, ms, &mut sink);
+            }
+        } else {
+            let d = i.take(n as usize);
+            col.datagram(exporter, d, ms, &mut sink);
+        }
         ms += 1000;
     }
     col.finish(&mut sink);

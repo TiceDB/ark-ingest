@@ -10,6 +10,10 @@
 //!   with the receive time and the linktype of the TZSP encapsulation.
 //! - `flow,IF,ADDR:PORT`         raw flow export UDP (NetFlow/IPFIX/sFlow); each datagram is written as an
 //!   IPv4/IPv6+UDP packet (linktype RAW) from the exporter to the listener, ready for `ark-ingest --flows`.
+//! - `flow-tcp,IF,ADDR:PORT`     IPFIX over TCP (RFC 7011 §10.4), `flow-sctp,IF,ADDR:PORT` IPFIX / NetFlow
+//!   v9 over SCTP (kernel SCTP socket): one file series per connection, written as synthetic TCP / SCTP
+//!   packets that `ark-ingest --flows` reassembles; templates are replayed at the start of every later
+//!   file (see `flowstream.rs`).
 //!
 //! Files: `DIR/IF/IF-<open epoch ms>-<conn>-<seq>.pcap`, written as `.pcap.tmp`, then flushed, fsynced,
 //! renamed and the directory fsynced. Rotation every `--rotate-secs` (also while idle) or `--rotate-bytes`.
@@ -31,6 +35,8 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+mod flowstream;
 
 static STOP: AtomicBool = AtomicBool::new(false);
 const MAX_RECORD: usize = 256 * 1024;
@@ -193,13 +199,15 @@ struct Spool {
     cur: Option<Cur>,
     ctr: Arc<Counters>,
     reg: Option<Sender<Reg>>,
+    /// Suppress size/age rotation (a template replay and the message after it share a file).
+    hold: bool,
 }
 
 impl Spool {
     fn new(opts: Arc<Opts>, iface: &str, conn: u64, ctr: Arc<Counters>, reg: Option<Sender<Reg>>) -> io::Result<Spool> {
         let dir = opts.dir.join(iface);
         fs::create_dir_all(&dir)?;
-        Ok(Spool { opts, iface: iface.to_string(), dir, conn, seq: 0, header: None, cur: None, ctr, reg })
+        Ok(Spool { opts, iface: iface.to_string(), dir, conn, seq: 0, header: None, cur: None, ctr, reg, hold: false })
     }
 
     /// Wait (blocking the input) until there is room on disk.
@@ -279,12 +287,17 @@ impl Spool {
         r
     }
 
+    /// Would a record of `n` bytes start a new file?
+    fn will_open(&self, n: usize) -> bool {
+        match &self.cur {
+            None => true,
+            Some(c) => c.size > 24 && (c.size + n as u64 > self.opts.rotate_bytes || c.opened.elapsed().as_secs() >= self.opts.rotate_secs),
+        }
+    }
+
     /// Append one complete record (16-byte header + data, already in the stream's byte order).
     fn record(&mut self, rec: &[u8], ts_sec: i64) -> io::Result<()> {
-        if let Some(c) = &self.cur
-            && c.size > 24
-            && (c.size + rec.len() as u64 > self.opts.rotate_bytes || c.opened.elapsed().as_secs() >= self.opts.rotate_secs)
-        {
+        if !self.hold && self.cur.is_some() && self.will_open(rec.len()) {
             self.finish()?;
         }
         if self.cur.is_none() {
@@ -307,6 +320,9 @@ impl Spool {
 
     /// Time-based rotation while idle.
     fn tick(&mut self) -> io::Result<()> {
+        if self.hold {
+            return Ok(());
+        }
         if let Some(c) = &self.cur
             && c.opened.elapsed().as_secs() >= self.opts.rotate_secs
         {
@@ -604,8 +620,18 @@ fn tzsp_linktype(encap: u16) -> u32 {
 
 /// Wrap a flow export datagram into an IP/UDP packet (exporter -> collector).
 fn flow_packet(src: SocketAddr, dst: SocketAddr, payload: &[u8], out: &mut Vec<u8>) {
-    out.clear();
     let ulen = (8 + payload.len()) as u16;
+    ip_header(src, dst, 17, ulen, out);
+    out.extend_from_slice(&src.port().to_be_bytes());
+    out.extend_from_slice(&dst.port().to_be_bytes());
+    out.extend_from_slice(&ulen.to_be_bytes());
+    out.extend_from_slice(&[0, 0]);
+    out.extend_from_slice(payload);
+}
+
+/// IPv4 (with checksum) or IPv6 header for `l4len` bytes of protocol `proto` (clears `out`).
+fn ip_header(src: SocketAddr, dst: SocketAddr, proto: u8, ulen: u16, out: &mut Vec<u8>) {
+    out.clear();
     match (src.ip(), dst.ip()) {
         (IpAddr::V4(s), d) => {
             let d = match d {
@@ -613,7 +639,7 @@ fn flow_packet(src: SocketAddr, dst: SocketAddr, payload: &[u8], out: &mut Vec<u
                 IpAddr::V6(d) => d.to_ipv4_mapped().unwrap_or(std::net::Ipv4Addr::UNSPECIFIED),
             };
             let tl = 20 + ulen;
-            let mut h = [0x45u8, 0, (tl >> 8) as u8, tl as u8, 0, 0, 0x40, 0, 64, 17, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            let mut h = [0x45u8, 0, (tl >> 8) as u8, tl as u8, 0, 0, 0x40, 0, 64, proto, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
             h[12..16].copy_from_slice(&s.octets());
             h[16..20].copy_from_slice(&d.octets());
             let mut sum: u32 = h.chunks(2).map(|c| u16::from_be_bytes([c[0], c[1]]) as u32).sum();
@@ -631,16 +657,11 @@ fn flow_packet(src: SocketAddr, dst: SocketAddr, payload: &[u8], out: &mut Vec<u
             };
             out.extend_from_slice(&[0x60, 0, 0, 0]);
             out.extend_from_slice(&ulen.to_be_bytes());
-            out.extend_from_slice(&[17, 64]);
+            out.extend_from_slice(&[proto, 64]);
             out.extend_from_slice(&s.octets());
             out.extend_from_slice(&d.octets());
         }
     }
-    out.extend_from_slice(&src.port().to_be_bytes());
-    out.extend_from_slice(&dst.port().to_be_bytes());
-    out.extend_from_slice(&ulen.to_be_bytes());
-    out.extend_from_slice(&[0, 0]);
-    out.extend_from_slice(payload);
 }
 
 fn udp_input(opts: Arc<Opts>, iface: String, addr: String, tzsp: bool, ctr: Arc<Counters>, reg: Option<Sender<Reg>>) {
@@ -820,7 +841,7 @@ fn metrics_server(addr: String, all: AllCounters) {
 fn usage() -> ! {
     eprintln!(
         "usage: ark-spool --dir DIR --input KIND,IFACE,ADDR:PORT [--input ...]\n\
-         \x20 KIND: poip-server | poip-client | tzsp | flow\n\
+         \x20 KIND: poip-server | poip-client | tzsp | flow (UDP) | flow-tcp (IPFIX/TCP) | flow-sctp (IPFIX, v9/SCTP)\n\
          \x20 [--rotate-secs 60] [--rotate-mb 1024] [--min-free-mb 1024] [--coordinator http://host:port]\n\
          \x20 [--done-marker] [--discard-tmp] [--no-fsync] [--udp-rcvbuf-mb 32] [--max-conns 64]\n\
          \x20 [--metrics ADDR:PORT] (GET /metrics Prometheus text, GET /stats JSON) [--stats-json PATH]"
@@ -871,7 +892,11 @@ fn main() {
                 let v = val();
                 let mut p = v.splitn(3, ',');
                 let (Some(k), Some(f), Some(a)) = (p.next(), p.next(), p.next()) else { usage() };
-                if !matches!(k, "poip-server" | "poip-client" | "tzsp" | "flow") || f.is_empty() || f.contains('/') || f.starts_with('.') {
+                if !matches!(k, "poip-server" | "poip-client" | "tzsp" | "flow" | "flow-tcp" | "flow-sctp")
+                    || f.is_empty()
+                    || f.contains('/')
+                    || f.starts_with('.')
+                {
                     usage();
                 }
                 inputs.push((k.into(), f.into(), a.into()));
@@ -910,6 +935,8 @@ fn main() {
             "poip-server" => poip_server(o, f, a, ctr, r),
             "poip-client" => poip_client(o, f, a, ctr, r),
             "tzsp" => udp_input(o, f, a, true, ctr, r),
+            "flow-tcp" => flowstream::flow_stream_server(o, f, a, flowstream::Proto::Tcp, ctr, r),
+            "flow-sctp" => flowstream::flow_stream_server(o, f, a, flowstream::Proto::Sctp, ctr, r),
             _ => udp_input(o, f, a, false, ctr, r),
         }));
     }

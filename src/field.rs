@@ -146,11 +146,75 @@ pub struct FieldRegistry {
     /// `...Tokens` field definitions (Arkime 7 field.c). Emitted only by sessions stores without ES's
     /// copy_to + wordSplit analyzer (ClickHouse, `Config::doc_tokens`).
     pub tokens: HashMap<usize, String>,
+    /// Internal (getter / `.cnt`) positions allocated after Arkime's 22 core getters, counted down from
+    /// ARKIME_FIELDS_MAX like `config.minInternalField`: `<exp>.cnt` of every CNT define call and parser
+    /// getters (`arkime_field_by_exp_add_internal`), in registration order. Only used to give scripts the
+    /// same `field_get` numbers as Arkime.
+    internals_used: i32,
+    internal_by_exp: HashMap<String, i32>,
+    internal_by_pos: HashMap<i32, String>,
+    /// Field groups whose `.cnt` internals Arkime never allocates (fields of a disabled `.so`, e.g. arp).
+    pub no_count_groups: Vec<String>,
 }
+
+/// ARKIME_FIELDS_MAX minus the core getters registered by field.c (`ip.src` .. `dst.ip:port`).
+const FIRST_PARSER_INTERNAL: i32 = 1024 - 22 - 1;
 
 impl FieldRegistry {
     pub fn new() -> Self {
         FieldRegistry { protocol: FieldId::NONE, tags: FieldId::NONE, user: FieldId::NONE, ..Default::default() }
+    }
+
+    /// `ARKIME_THREAD_DECRNEW(config.minInternalField)` for `exp` (first registration of a name wins lookups).
+    fn alloc_internal(&mut self, exp: &str) -> i32 {
+        let pos = FIRST_PARSER_INTERNAL - self.internals_used;
+        self.internals_used += 1;
+        self.internal_by_exp.entry(exp.to_string()).or_insert(pos);
+        self.internal_by_pos.insert(pos, exp.to_string());
+        pos
+    }
+
+    /// `arkime_field_by_exp_add_internal` (parser getters such as `dns.host`, `cert.alt`): Arkime's position.
+    pub fn add_internal_pos(&mut self, exp: &str) -> i32 {
+        self.alloc_internal(exp)
+    }
+
+    /// `arkime_field_by_exp_add_special(alias, pos)`.
+    pub fn add_internal_alias(&mut self, alias: &str, pos: i32) {
+        self.internal_by_exp.entry(alias.to_string()).or_insert(pos);
+    }
+
+    /// Arkime position of an internal expression (`dns.host`, `<field>.cnt`), if registered.
+    pub fn internal_pos(&self, exp: &str) -> Option<i32> {
+        self.internal_by_exp.get(exp).copied()
+    }
+
+    /// Expression of the internal at `pos`.
+    pub fn internal_exp(&self, pos: i32) -> Option<&str> {
+        self.internal_by_pos.get(&pos).map(|s| s.as_str())
+    }
+
+    /// field.c: a non-fake CNT/ECS_CNT define allocates `<exp>.cnt` unless the count field is known from ES.
+    fn count_internal(&mut self, expression: &str, db: &str, flags: u32) {
+        if flags & flags::NODB != 0 || expression == "protocols" {
+            return; // protocols.cnt: allocated by corefields::define_post_parsers (session.c order)
+        }
+        if let Some(info) = self.by_db.get(db).map(|&i| &self.infos[i])
+            && self.no_count_groups.contains(&info.group)
+        {
+            return;
+        }
+        let db2 = if flags & flags::CNT != 0 {
+            format!("{db}Cnt")
+        } else if flags & flags::ECS_CNT != 0 {
+            format!("{db}-cnt")
+        } else {
+            return;
+        };
+        if preloaded().is_some_and(|m| m.contains_key(&db2)) {
+            return;
+        }
+        self.alloc_internal(&format!("{expression}.cnt"));
     }
 
     fn valid_name(name: &str) -> bool {
@@ -214,6 +278,8 @@ impl FieldRegistry {
         }
         if let Some(&i) = self.by_db.get(db) {
             // Once storage is assigned the type/flags can't change.
+            let f = self.infos[i].flags;
+            self.count_internal(expression, db, f);
             return FieldId(self.infos[i].pos);
         }
         let (db_group, db_field) = match db.find('.') {
@@ -238,6 +304,7 @@ impl FieldRegistry {
         });
         self.by_db.insert(db.to_string(), pos);
         self.by_exp.insert(expression.to_string(), pos);
+        self.count_internal(expression, db, flags);
         FieldId(pos as i32)
     }
 
