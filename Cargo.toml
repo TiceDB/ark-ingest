@@ -39,6 +39,9 @@ pcre2 = "0.2"
 postgres-protocol = "0.6"
 bytes = "1"
 fallible-iterator = "0.2"
+# TLS for the Postgres client (sslmode=prefer|require|verify-ca|verify-full).
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-pki-types = { version = "1", features = ["std"] }
 
 [build-dependencies]
 pyo3-build-config = { version = "0.30", optional = true }

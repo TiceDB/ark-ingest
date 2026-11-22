@@ -1,6 +1,7 @@
 {{- $fullname := include "ark.fullname" . -}}
 {{- $cfgVars := "ARK_PG_URL" -}}
 {{- if .Values.elasticsearch.existingSecret }}{{ $cfgVars = "ARK_PG_URL ES_USERNAME ES_PASSWORD" }}{{ end -}}
+{{- if include "ark.pgCluster" . }}{{ $cfgVars = printf "%s ARK_CLUSTER_DB_URL" $cfgVars }}{{ end -}}
 {{- range $class, $w := .Values.worker.classes }}
 {{- if $w.enabled }}
 {{- $limit := required (printf "worker.classes.%s.resources.limits.memory is required" $class) $w.resources.limits.memory }}
@@ -67,6 +68,7 @@ spec:
           {{- end }}
           env:
             {{- include "ark.pgEnv" $ | nindent 12 }}
+            {{- include "ark.clusterDbEnv" $ | nindent 12 }}
             {{- include "ark.esEnv" $ | nindent 12 }}
             - name: ARK_CONFIG_TEMPLATE
               value: /etc/ark-ingest/config.ini

@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 use indexmap::IndexSet;
 
 use super::util::bsb::Bsb;
-use super::util::gstr::{ascii_strdown, hostname_to_unicode, inet_ntop6, utf8_ok as utf8_validate};
+use super::util::gstr::{ascii_strdown, dns_hostname7, hostname_to_unicode, inet_ntop6, utf8_label_visible, utf8_ok as utf8_validate, utf8_strdown};
 use super::{ParserBuf, ParserInit, ParserRc, PORT_TCP_DST, PORT_UDP};
 use crate::field::{flags, FieldId, FieldObject, FieldType, FieldVal};
 use crate::geo::geo;
@@ -636,6 +636,8 @@ fn dns_name<'a>(s: &mut Session, full: &'a [u8], bsb: &mut Bsb<'a>) -> Option<Ve
     let mut did_pointer = 0;
     let mut wire_len = 1;
     let mut tmp: Option<Bsb> = None;
+    let v7 = crate::config::arkime7();
+    let mut raw_utf8 = false;
     loop {
         let cur: &mut Bsb = match tmp.as_mut() {
             Some(t) => t,
@@ -681,6 +683,18 @@ fn dns_name<'a>(s: &mut Session, full: &'a [u8], bsb: &mut Bsb<'a>) -> Option<Ve
             }
             continue;
         }
+        if v7 {
+            // dev7: keep a printable ASCII or visible UTF-8 label as sent
+            let label = &cur.work()[..nlen];
+            let high = label.iter().any(|&c| c >= 0x80);
+            let ctl = label.iter().any(|&c| c < 0x20 || c == 0x7f);
+            if !ctl && (!high || utf8_label_visible(label)) {
+                out.extend_from_slice(label);
+                cur.skip(nlen as i64);
+                raw_utf8 |= high;
+                continue;
+            }
+        }
         for _ in 0..nlen {
             let mut c = cur.u8().unwrap_or(0);
             if !c.is_ascii() {
@@ -694,22 +708,53 @@ fn dns_name<'a>(s: &mut Session, full: &'a [u8], bsb: &mut Bsb<'a>) -> Option<Ve
             out.push(c);
         }
     }
+    // dev7: plain DNS sends international names as punycode, so raw UTF-8 is unusual there
+    if raw_utf8 && !utf8_names(s) {
+        s.add_tag("dns:raw-utf8");
+    }
     Some(out)
+}
+
+/// dev7 `dns_utf8_names`: mDNS and LLMNR names are UTF-8 (DNS-SD instance names free-form text).
+fn utf8_names(s: &Session) -> bool {
+    s.has_protocol("mdns") || s.has_protocol("llmnr")
+}
+
+/// `g_hostname_to_unicode` (Arkime 6) or dev7's `dns_hostname` (Arkime 7).
+fn dns_hostname(name: &[u8]) -> Option<Vec<u8>> {
+    if crate::config::arkime7() {
+        dns_hostname7(name)
+    } else {
+        hostname_to_unicode(name)
+    }
+}
+
+/// The stored form of a name that isn't a valid hostname: `g_ascii_strdown` (6), `g_utf8_strdown` (7).
+fn strdown(name: &[u8]) -> Vec<u8> {
+    if crate::config::arkime7() {
+        utf8_strdown(name)
+    } else {
+        ascii_strdown(name)
+    }
+}
+
+/// `bad-punycode` / `bad-hostname` (dev7: no `bad-hostname` in mDNS/LLMNR).
+fn tag_bad_name(s: &mut Session, name: &[u8]) {
+    if name.len() > 4 && super::memstr(name, b"xn--").is_some() {
+        s.add_tag("bad-punycode");
+    } else if !crate::config::arkime7() || !utf8_names(s) {
+        s.add_tag("bad-hostname");
+    }
 }
 
 /// `dns_add_host`: returns false (C 1) when the name can't be stored.
 #[allow(clippy::too_many_arguments)]
 fn add_host(s: &mut Session, dns: &mut Dns, which: HostSet, json_len: &mut u32, string: &[u8]) -> Option<Vec<u8>> {
-    let len = string.len();
-    let mut host = hostname_to_unicode(string);
+    let mut host = dns_hostname(string);
     if host.as_ref().is_none_or(|h| !utf8_validate(h)) {
-        if len > 4 && super::memstr(string, b"xn--").is_some() {
-            s.add_tag("bad-punycode");
-        } else {
-            s.add_tag("bad-hostname");
-        }
+        tag_bad_name(s, string);
         if utf8_validate(string) {
-            host = Some(ascii_strdown(string));
+            host = Some(strdown(string));
         } else {
             return None;
         }
@@ -750,9 +795,18 @@ fn add_puny(dns: &mut Dns, name: &[u8]) {
     }
 }
 
-/// `g_hostname_to_unicode(name)` falling back to the raw name.
+/// `g_hostname_to_unicode(name)` (dev7 `dns_hostname`) falling back to the raw name.
 fn uni_or_raw(name: &[u8]) -> Vec<u8> {
-    hostname_to_unicode(name).unwrap_or_else(|| crate::field::c_strndup(name))
+    dns_hostname(name).unwrap_or_else(|| crate::field::c_strndup(name))
+}
+
+/// Answer names, PTR and SRV targets: like `uni_or_raw`, dev7 lowercases the raw name.
+fn uni_or_lower(name: &[u8]) -> Vec<u8> {
+    if crate::config::arkime7() {
+        dns_hostname7(name).unwrap_or_else(|| utf8_strdown(name))
+    } else {
+        uni_or_raw(name)
+    }
 }
 
 /// `dns_parser_rr_svcb`. `data` is the rdata; compression pointers are relative to it (like C).
@@ -788,7 +842,7 @@ fn parse_svcb(s: &mut Session, data: &[u8]) -> Option<(u16, Vec<u8>, Vec<SvcbVal
     let dname = if name.is_empty() {
         b".".to_vec()
     } else {
-        match hostname_to_unicode(&name) {
+        match dns_hostname(&name) {
             Some(d) => d,
             None => {
                 if !utf8_validate(&name) {
@@ -932,18 +986,14 @@ pub fn dns_parser(s: &mut Session, kind: u8, data: &[u8]) {
         if name.is_empty() {
             hostname = None;
         } else {
-            hostname = match hostname_to_unicode(&name) {
+            hostname = match dns_hostname(&name) {
                 Some(h) => Some(h),
                 None => {
-                    if name.len() > 4 && super::memstr(&name, b"xn--").is_some() {
-                        s.add_tag("bad-punycode");
-                    } else {
-                        s.add_tag("bad-hostname");
-                    }
+                    tag_bad_name(s, &name);
                     if !utf8_validate(&name) {
                         return;
                     }
-                    Some(ascii_strdown(&name))
+                    Some(strdown(&name))
                 }
             };
         }
@@ -1056,7 +1106,7 @@ pub fn dns_parser(s: &mut Session, kind: u8, data: &[u8]) {
             let ans_name: Option<Vec<u8>> = if name.is_empty() {
                 None
             } else {
-                let n = uni_or_raw(&name);
+                let n = uni_or_lower(&name);
                 add_puny(&mut dns, &name);
                 Some(n)
             };
@@ -1122,13 +1172,13 @@ pub fn dns_parser(s: &mut Session, kind: u8, data: &[u8]) {
                             None => continue,
                         }
                     } else {
-                        match hostname_to_unicode(&n) {
+                        match dns_hostname(&n) {
                             Some(h) => Rdata::Ns(h),
                             None => {
                                 if !utf8_validate(&n) {
                                     continue;
                                 }
-                                Rdata::Ns(n)
+                                Rdata::Ns(if crate::config::arkime7() { utf8_strdown(&n) } else { n })
                             }
                         }
                     }
@@ -1144,8 +1194,9 @@ pub fn dns_parser(s: &mut Session, kind: u8, data: &[u8]) {
                 RR_PTR => {
                     let n = dns_name(s, data, &mut rd);
                     let Some(n) = n.filter(|n| !n.is_empty() && !rd.is_error()) else { continue };
-                    json_len += n.len() as u32 + 16;
-                    Rdata::Ptr(uni_or_raw(&n))
+                    let p = uni_or_lower(&n);
+                    json_len += if crate::config::arkime7() { p.len() } else { n.len() } as u32 + 16;
+                    Rdata::Ptr(p)
                 }
                 RR_MX => {
                     let pref = rd.u16().unwrap_or(0);
@@ -1183,8 +1234,9 @@ pub fn dns_parser(s: &mut Session, kind: u8, data: &[u8]) {
                     let port = rd.u16().unwrap_or(0);
                     let n = dns_name(s, data, &mut rd);
                     let Some(n) = n.filter(|n| !n.is_empty() && !rd.is_error()) else { continue };
-                    json_len += n.len() as u32 + 64;
-                    Rdata::Srv(prio, weight, port, uni_or_raw(&n))
+                    let t = uni_or_lower(&n);
+                    json_len += if crate::config::arkime7() { t.len() } else { n.len() } as u32 + 64;
+                    Rdata::Srv(prio, weight, port, t)
                 }
                 RR_HTTPS => match parse_svcb(s, rd.work()) {
                     Some((prio, dname, vals)) => {

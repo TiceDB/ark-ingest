@@ -13,6 +13,10 @@ data:
     {{- if .Values.elasticsearch.existingSecret }}
     elasticsearchBasicAuth=${ES_USERNAME}:${ES_PASSWORD}
     {{- end }}
+    {{- if include "ark.pgCluster" . }}
+    dbUrl=${ARK_CLUSTER_DB_URL}
+    sessionsDbUrl={{ .Values.clusterDb.sessionsDbUrl | default .Values.elasticsearch.url }}
+    {{- end }}
     pcapDir={{ .Values.sharedFs.pcapDir }}
     deadLetterDir={{ .Values.sharedFs.deadletterDir }}
     {{- range $k, $v := .Values.ingestConfig.default }}

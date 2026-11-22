@@ -122,6 +122,26 @@ Key values (all documented in `values.yaml`):
 - `postgres.cnpg.enabled` — CloudNativePG cluster (operator must be installed); DSN from the
   generated `<fullname>-pg-app` Secret.
 - `serviceMonitor.enabled` — prometheus-operator scraping of the coordinator `/metrics`.
+- `clusterDb.url` / `clusterDb.existingSecret` (+`existingSecretKey`) — Arkime 7 cluster db in Postgres
+  (dev7 db.pg.c, docs/OUTPUTS.md): the workers get `dbUrl=<DSN>` (files, stats, dstats, fields, the
+  `fn-<node>` sequence in tables `<elasticsearch.prefix><name>`, created at startup) and
+  `sessionsDbUrl=clusterDb.sessionsDbUrl` (default `elasticsearch.url`; `clickhouse://...` for ClickHouse
+  sessions, then without drafts, re-parse and re-enrich), the coordinator `elasticsearch.clusterDbUrl` for
+  its delete jobs. The DSN reaches the pods as `ARK_CLUSTER_DB_URL` from a Secret. Worker TLS follows
+  libpq (`?sslmode=verify-full&sslrootcert=system`, or a CA file the worker image has); a remote host without `sslmode` is verified against the system store like dev7.
+  The coordinator connects to it without TLS (as to its own database). The viewer must be an Arkime 7
+  viewer configured with the same `dbUrl`; ES sessions need db.pl schema >= 88 for multi-section pcapng in
+  place. Example:
+
+  ```yaml
+  elasticsearch:
+    url: http://elasticsearch:9200   # sessions (db.pl init with the Arkime 7 db.pl)
+    prefix: arkime_                  # sessions indices and the Postgres table prefix
+  clusterDb:
+    existingSecret: arkime-clusterdb   # key clusterDbUrl:
+    # postgres://arkime:pw@pg.db.svc.cluster.local:5432/arkime?sslmode=verify-full&sslrootcert=system
+    sessionsDbUrl: ""                  # = elasticsearch.url
+  ```
 
 Optional operators are only needed for the features that use them: KEDA (`keda.enabled`), CNPG
 (`postgres.cnpg.enabled`), prometheus-operator (`serviceMonitor.enabled`).

@@ -1,6 +1,7 @@
 {{- $fullname := include "ark.fullname" . -}}
 {{- $cfgVars := "ARK_PG_URL" -}}
 {{- if .Values.elasticsearch.existingSecret }}{{ $cfgVars = "ARK_PG_URL ES_USERNAME ES_PASSWORD" }}{{ end -}}
+{{- if include "ark.pgCluster" . }}{{ $cfgVars = printf "%s ARK_CLUSTER_DB_URL" $cfgVars }}{{ end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -35,6 +36,7 @@ spec:
           args: ["sh", "-c", 'exec ark-coordinator --config "$ARK_CONFIG" serve']
           env:
             {{- include "ark.pgEnv" . | nindent 12 }}
+            {{- include "ark.clusterDbEnv" . | nindent 12 }}
             {{- include "ark.esEnv" . | nindent 12 }}
             - name: ARK_CONFIG_TEMPLATE
               value: /etc/ark-coordinator/coordinator.yaml

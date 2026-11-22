@@ -352,10 +352,15 @@ async fn delete_step(st: &AppState, tx: &Transaction<'_>, iface: &str, params: &
                 }
             }
             "aux" => {
-                let files = es.delete_by_query(&format!("{p}files"), &node_q).await?;
-                let seq = es.delete_doc(&format!("{p}sequence"), &format!("fn-{node}")).await?;
-                let stats = es.delete_doc(&format!("{p}stats"), &node).await?;
-                let dstats = es.delete_by_query(&format!("{p}dstats"), &json!({"term": {"nodeName": node}})).await?;
+                let (files, seq, stats, dstats) = match st.cfg.elasticsearch.cluster_db_url.as_deref().filter(|u| u.starts_with("postgres")) {
+                    Some(url) => pg_cluster_delete(url, p, &node).await?,
+                    None => (
+                        es.delete_by_query(&format!("{p}files"), &node_q).await?,
+                        es.delete_doc(&format!("{p}sequence"), &format!("fn-{node}")).await?,
+                        es.delete_doc(&format!("{p}stats"), &node).await?,
+                        es.delete_by_query(&format!("{p}dstats"), &json!({"term": {"nodeName": node}})).await?,
+                    ),
+                };
                 progress["files_docs_deleted"] = json!(files);
                 progress["sequence_deleted"] = json!(seq);
                 progress["stats_deleted"] = json!(stats);
@@ -415,4 +420,61 @@ impl crate::es::EsClient {
         let (_, v) = self.req(reqwest::Method::GET, &format!("_tasks/{task}"), None).await?;
         Ok(v.get("task").and_then(|t| t.get("status")).cloned())
     }
+}
+
+/// The node's rows of an Arkime 7 Postgres cluster db (`elasticsearch.clusterDbUrl`, tables
+/// `<prefix><name>` as dev7 db.pg.c creates them): files docs, the `fn-<node>` sequence, stats, dstats.
+/// A missing table counts as nothing to delete. Returns (files, sequence, stats, dstats) like the ES path.
+async fn pg_cluster_delete(url: &str, prefix: &str, node: &str) -> anyhow::Result<(i64, bool, bool, i64)> {
+    let (client, h) = pg_cluster_connect(url, prefix).await?;
+    let del = |sql: String, arg: String| {
+        let client = &client;
+        async move {
+            match client.execute(sql.as_str(), &[&arg]).await {
+                Ok(n) => Ok(n as i64),
+                Err(e) if e.code() == Some(&tokio_postgres::error::SqlState::UNDEFINED_TABLE) => Ok(0),
+                Err(e) => Err(anyhow::Error::from(e)),
+            }
+        }
+    };
+    let files = del(format!("DELETE FROM {prefix}files WHERE doc->>'node' = $1"), node.to_string()).await?;
+    let seq = del(format!("DELETE FROM {prefix}sequence WHERE id = $1"), format!("fn-{node}")).await? > 0;
+    let stats = del(format!("DELETE FROM {prefix}stats WHERE id = $1"), node.to_string()).await? > 0;
+    let dstats = del(format!("DELETE FROM {prefix}dstats WHERE \"nodeName\" = $1"), node.to_string()).await?;
+    drop(client);
+    let _ = h.await;
+    Ok((files, seq, stats, dstats))
+}
+
+/// Connect to the workers' Postgres cluster db. The coordinator has no TLS client (like its own
+/// database connection): the workers' TLS settings (libpq sslmode values tokio-postgres doesn't know,
+/// root certificates) are dropped.
+async fn pg_cluster_connect(url: &str, prefix: &str) -> anyhow::Result<(tokio_postgres::Client, tokio::task::JoinHandle<()>)> {
+    anyhow::ensure!(prefix.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'), "cluster prefix '{prefix}' isn't a Postgres table prefix");
+    let url = match url.split_once('?') {
+        Some((base, q)) => {
+            let keep: Vec<&str> = q.split('&').filter(|kv| !kv.starts_with("ssl") && !kv.starts_with("requiressl")).collect();
+            if keep.is_empty() { base.to_string() } else { format!("{base}?{}", keep.join("&")) }
+        }
+        None => url.to_string(),
+    };
+    let (client, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await?;
+    let h = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    Ok((client, h))
+}
+
+/// Merged session counters of in-place files docs (`{"num", "started", "present"}`) of a partitioned
+/// batch into the Postgres cluster db's files docs (db.pg.c update: `doc || $2`).
+pub async fn pg_cluster_files_sessions(url: &str, prefix: &str, node: &str, docs: &[Value]) -> anyhow::Result<()> {
+    let (client, h) = pg_cluster_connect(url, prefix).await?;
+    let sql = format!("UPDATE {prefix}files SET doc = doc || $2::text::jsonb, version = version + 1 WHERE id = $1");
+    for d in docs {
+        let (Some(num), Some(a), Some(b)) = (d["num"].as_i64(), d["started"].as_i64(), d["present"].as_i64()) else { continue };
+        client.execute(sql.as_str(), &[&format!("{node}-{num}"), &json!({"sessionsStarted": a, "sessionsPresent": b}).to_string()]).await?;
+    }
+    drop(client);
+    let _ = h.await;
+    Ok(())
 }

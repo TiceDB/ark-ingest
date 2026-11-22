@@ -19,7 +19,7 @@ Parity with upstream `capture --tests` (`scripts/all-oracles.sh`, all identical)
 | rules, field ops, custom fields | 198/198 | 880/880 | 58561/58561 |
 | Python parsers (API 608) | 28/28 | | 4140/4140 |
 | filenameOps | 6/6 | | 959/959 |
-| Arkime 7 profile (`arkimeVersion=7`) vs dev7 capture | 200/200 | 927/927 | 56365/56365 |
+| Arkime 7 profile (`arkimeVersion=7`) vs dev7 capture | 203/203 | 1020/1020 | 60720/60720 |
 
 Large inputs (oracle/large/RESULTS.md): 500k / 2.5M-flow scans, a 1.16M-packet mixed capture and 48 bulk HTTP
 flows give identical sessions; stock-viewer e2e (e2e/): 0 hard, 0 soft differences.
