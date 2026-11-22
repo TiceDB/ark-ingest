@@ -1,0 +1,1 @@
+filenameOps=tags=(?<=/pcap/)gre-(?!sample)(\\w+)%look-\\1;tags=(\\w)\\1%dbl-\\1\\0;tags=/(?<base>[a-z]+)-(?<rest>[^/.]+)\\.pcap$%\\U\\g<base>\\E_\\u\\g<rest>;tags=dns%bad\\q;tags=error%x\\x41\\101\\x{42};tags=(?i)HTTP-(\\d+)(?=-)%code\\g<1>

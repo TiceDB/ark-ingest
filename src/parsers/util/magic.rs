@@ -43,20 +43,20 @@ pub fn init(cfg: &Config) {
             MagicMode::LibMagic
         }
         "molochmagic" => {
-            eprintln!("WARNING - magicMode of `molochmagic` no longer supported, switching to `both`");
+            println!("WARNING - magicMode of `molochmagic` no longer supported, switching to `both`");
             MagicMode::Both
         }
         "basic" => MagicMode::Basic,
         "both" => MagicMode::Both,
         "none" => MagicMode::None,
         other => {
-            eprintln!("ERROR - Unknown magicMode '{other}'");
+            println!("ERROR - Unknown magicMode '{other}'");
             std::process::exit(1);
         }
     };
     let mode = match mode {
         MagicMode::Both | MagicMode::LibMagic if libmagic().is_none() => {
-            eprintln!("WARNING - magicMode={m}: libmagic (libmagic.so.1) not found, using the built-in table (magicMode=basic)");
+            println!("WARNING - magicMode={m}: libmagic (libmagic.so.1) not found, using the built-in table (magicMode=basic)");
             MagicMode::Basic
         }
         x => x,
@@ -124,11 +124,11 @@ thread_local! {
             Some(lib) => unsafe {
                 let c = (lib.open)(flags);
                 if c.is_null() {
-                    eprintln!("Error with libmagic (magic_open failed)");
+                    println!("Error with libmagic (magic_open failed)");
                 } else if (lib.load)(c, std::ptr::null()) != 0 {
                     let e = (lib.error)(c);
                     if !e.is_null() {
-                        eprintln!("Error with libmagic {}", CStr::from_ptr(e).to_string_lossy());
+                        println!("Error with libmagic {}", CStr::from_ptr(e).to_string_lossy());
                     }
                 }
                 Cookie(c)

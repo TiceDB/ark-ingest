@@ -415,6 +415,7 @@ pub fn init(c: &mut ParserInit) {
     let fake = flags::FAKE;
     r.define("cert", "integer", "cert.cnt", "Cert Cnt", "certCnt", "Count of certificates", FieldType::Int, fake);
     r.define("cert", "lotermfield", "cert.alt", "Alt Name", "cert.alt", "Certificate alternative names", FieldType::Int, flags::CNT | fake);
+    r.add_internal_pos("cert.alt");
     r.define("cert", "lotermfield", "cert.serial", "Serial Number", "cert.serial", "Serial Number", FieldType::Int, fake);
     r.define("cert", "lotermfield", "cert.issuer.cn", "Issuer CN", "cert.issuerCN", "Issuer's common name", FieldType::Int, fake);
     r.define("cert", "lotermfield", "cert.subject.cn", "Subject CN", "cert.subjectCN", "Subject's common name", FieldType::Int, fake);
