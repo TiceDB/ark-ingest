@@ -96,6 +96,8 @@ pub struct InputFile {
     pub num: u32,
     pub sessions_started: u32,
     pub sessions_present: u32,
+    /// pcapng IDB offsets (Arkime 7 files-doc `interfaceOffsets`), None for classic pcap.
+    pub interface_offsets: Option<Vec<u64>>,
 }
 
 #[derive(Default)]
@@ -139,7 +141,7 @@ impl PcapWriter for InplaceWriter {
             }
             Some(es) => {
                 let f = t.files[idx].clone();
-                match es.create_file(&f.name, f.size, ts_sec, ts_usec) {
+                match es.create_file_ex(&f.name, f.size, ts_sec, ts_usec, f.interface_offsets.as_deref()) {
                     Ok(n) => n,
                     Err(e) => {
                         eprintln!("ERROR - {e}");
@@ -183,6 +185,8 @@ pub struct EsOptions {
     pub pcap_dirs: Vec<String>,
     /// `disableParsers` without `.so`: fields of these groups are not registered (Arkime never loads them).
     pub disabled_parsers: Vec<String>,
+    /// `schemaVersion`: cap the db layout written (default: the cluster's `molochDbVersion`).
+    pub schema_version: Option<u64>,
 }
 
 impl EsOptions {
@@ -207,6 +211,7 @@ impl EsOptions {
             dstats_intervals,
             pcap_dirs: raw.str_list("pcapDir", None).unwrap_or_default(),
             disabled_parsers: cfg.disable_parsers.iter().map(|d| d.trim_end_matches(".so").to_string()).collect(),
+            schema_version: raw.str("schemaVersion", None).and_then(|v| v.trim().parse().ok()),
         }
     }
 }
@@ -226,6 +231,11 @@ pub fn system_hostname() -> String {
 pub struct EsClient {
     pub sink: EsSink,
     pub opt: EsOptions,
+    /// Session documents go here instead of ES `_bulk` (Kafka plugin, ClickHouse sessions db);
+    /// files/stats/sequence/fields stay in ES either way.
+    pub docs: Option<Box<dyn crate::sink::DocOutput>>,
+    /// `molochDbVersion` found by `check_db` (decides Arkime 7 files-doc fields such as interfaceOffsets).
+    pub db_version: AtomicU64,
 }
 
 fn status_ok(r: &JsonReply) -> bool {
@@ -262,7 +272,62 @@ impl EsClient {
         ec.dead_letter_dir = raw.str("deadLetterDir", Some("es-deadletter")).unwrap_or_default().into();
         ec.flush_interval = Some(Duration::from_secs(1));
         let sink = EsSink::new(ec).map_err(|e| e.to_string())?;
-        Ok(EsClient { sink, opt })
+        let docs = crate::sink::build(raw)?;
+        Ok(EsClient { sink, opt, docs, db_version: AtomicU64::new(0) })
+    }
+
+    // ---- session documents: ES `_bulk` or the configured alternative output (src/sink)
+
+    pub fn submit_doc(&self, op: Op) {
+        match &self.docs {
+            Some(d) => d.submit(op),
+            None => self.sink.submit(op),
+        }
+    }
+
+    pub fn flush_docs(&self) {
+        match &self.docs {
+            Some(d) => d.flush(),
+            None => self.sink.flush(),
+        }
+    }
+
+    /// Session documents not acknowledged yet.
+    pub fn pending_docs(&self) -> u64 {
+        match &self.docs {
+            Some(d) => d.pending(),
+            None => self.sink.pending_total(),
+        }
+    }
+
+    /// Counters of the session-document output.
+    pub fn doc_stats(&self) -> es_sink::SinkStats {
+        match &self.docs {
+            Some(d) => d.stats(),
+            None => self.sink.stats(),
+        }
+    }
+
+    /// Name of the session-document output ("es", "kafka", "clickhouse").
+    pub fn doc_output(&self) -> &'static str {
+        self.docs.as_ref().map_or("es", |d| d.name())
+    }
+
+    /// Flush and wait for every session document, stop the output's threads, then the ES sink's.
+    pub fn finish(self) -> es_sink::SinkStats {
+        match self.docs {
+            Some(d) => {
+                let s = d.finish();
+                let _ = self.sink.finish();
+                s
+            }
+            None => self.sink.finish(),
+        }
+    }
+
+    /// Arkime 7 (db.pl >= 88) files-doc fields are written.
+    pub fn arkime7_files(&self) -> bool {
+        self.db_version.load(Ordering::Relaxed) >= 88
     }
 
     fn req(&self, method: &str, path: &str, body: Option<&Value>) -> Result<JsonReply, String> {
@@ -292,6 +357,12 @@ impl EsClient {
         if ver < MIN_DB_VERSION {
             return Err(format!("Database version '{ver}' is too old, needs to be at least ({MIN_DB_VERSION}), run \"db/db.pl host:port upgrade\""));
         }
+        // `schemaVersion=N` pins the layout written (e.g. 86 against an upgraded cluster)
+        let eff = match self.opt.schema_version {
+            Some(p) => p.min(ver),
+            None => ver,
+        };
+        self.db_version.store(eff, Ordering::Relaxed);
         Ok(ver)
     }
 
@@ -371,6 +442,12 @@ impl EsClient {
     /// db.c arkime_db_create_file_full (in-place variant), created with `refresh=true` before any
     /// session referencing it is sent.
     pub fn create_file(&self, name: &str, size: u64, ts_sec: i64, ts_usec: i64) -> Result<u32, String> {
+        self.create_file_ex(name, size, ts_sec, ts_usec, None)
+    }
+
+    /// `create_file` with the Arkime 7 `interfaceOffsets` (pcapng IDB block offsets, writer-inplace.c),
+    /// written only when the cluster is at schema >= 88.
+    pub fn create_file_ex(&self, name: &str, size: u64, ts_sec: i64, ts_usec: i64, interface_offsets: Option<&[u64]>) -> Result<u32, String> {
         let num = self.next_file_num()?;
         let mut b: Vec<u8> = Vec::with_capacity(512);
         b.extend_from_slice(format!("{{\"num\":{num}, \"name\":").as_bytes());
@@ -384,6 +461,9 @@ impl EsClient {
         }
         // reader-scheme.c: offlineInfo.scheme = the reader scheme's name ("file" for local paths)
         b.extend_from_slice(b", \"scheme\": \"file\"");
+        if let Some(offs) = interface_offsets.filter(|o| !o.is_empty() && self.arkime7_files()) {
+            b.extend_from_slice(interface_offsets_field(offs).as_bytes());
+        }
         let first_ms = (ts_sec as u64).wrapping_mul(1000).wrapping_add(ts_usec as u64 / 1000);
         b.extend_from_slice(format!(", \"startTimestamp\":{}, \"firstTimestamp\":{}}}", now_ms(), first_ms).as_bytes());
         let key = format!("/{}files/_doc/{}-{num}?refresh=true", self.p(), path_enc(&self.opt.node));
@@ -447,6 +527,12 @@ impl EsClient {
     pub fn refresh(&self) {
         let _ = self.req("POST", &format!("/{}*/_refresh", self.p()), None);
     }
+}
+
+/// `, "interfaceOffsets": [o1,o2,...]` (packet.c arkime_packet_interface_offsets_json).
+pub fn interface_offsets_field(offs: &[u64]) -> String {
+    let v: Vec<String> = offs.iter().map(|o| o.to_string()).collect();
+    format!(", \"interfaceOffsets\": [{}]", v.join(","))
 }
 
 // ----------------------------------------------------------------------------- fields
@@ -687,7 +773,7 @@ impl DocSink for EsDocSink {
     fn doc(&mut self, d: Doc) {
         self.docs += 1;
         let action = if d.id.is_some() { Action::Create } else { Action::Index };
-        self.es.sink.submit(Op { action, index: d.index, id: d.id, body: d.body, tag: 0 });
+        self.es.submit_doc(Op { action, index: d.index, id: d.id, body: d.body, tag: 0 });
     }
 }
 
@@ -845,7 +931,7 @@ impl StatsState {
             sessions: l.sessions.load(Ordering::Relaxed),
             session_bytes: l.session_bytes.load(Ordering::Relaxed),
             frags_dropped: l.frags_dropped.load(Ordering::Relaxed),
-            es_dropped: self.es.sink.stats().dead_lettered,
+            es_dropped: self.es.doc_stats().dead_lettered,
             cpu_ms: cpu_ms(),
             t: Some(Instant::now()),
         };
@@ -873,7 +959,7 @@ impl StatsState {
             mem,
             mem_p,
             (cur.cpu_ms - last.cpu_ms.min(cur.cpu_ms)) * 10000 / diffms,
-            es.sink.pending_total(),
+            es.pending_docs(),
             l.frags.load(Ordering::Relaxed),
             l.frags.load(Ordering::Relaxed),
             self.base_packets + cur.packets,

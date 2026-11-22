@@ -214,6 +214,33 @@ fn str_hash(out: &mut Vec<u8>, s: &Session, id: field::FieldId, fl: u32, db: &st
     }
 }
 
+/// Key of the `*Tokens` copy of field `pos`, when the sessions store needs capture to write it.
+fn tokens_key<'a>(cfg: &Config, reg: &'a field::FieldRegistry, pos: usize) -> Option<&'a str> {
+    if !cfg.doc_tokens {
+        return None;
+    }
+    reg.tokens.get(&pos).map(|s| s.as_str())
+}
+
+/// Arkime 7 db.c arkime_db_export_tokens_str: ES's wordSplit analyzer (pattern tokenizer on
+/// `[^A-Za-z0-9_]`, lowercased) as `"key":["tok",...],`.
+pub fn tokens<'a>(out: &mut Vec<u8>, key: &str, vals: impl Iterator<Item = &'a [u8]>) {
+    w!(*out, "\"{key}\":[");
+    for v in vals {
+        // C string semantics: the value ends at a NUL
+        let v = &v[..memchr::memchr(0, v).unwrap_or(v.len())];
+        for tok in v.split(|c| !(c.is_ascii_alphanumeric() || *c == b'_')).filter(|t| !t.is_empty()) {
+            out.push(b'"');
+            out.extend(tok.iter().map(|c| c.to_ascii_lowercase()));
+            out.extend_from_slice(b"\",");
+        }
+    }
+    if out.last() == Some(&b',') {
+        rewind(out);
+    }
+    push(out, "],");
+}
+
 /// How session document ids are made.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum IdMode {
@@ -354,12 +381,12 @@ pub fn save_session(cfg: &Config, ctx: &mut DocCtx, s: &mut Session, final_: boo
     s.segments = s.segments.wrapping_add(1);
     let suffix = index_suffix(cfg, s.last_packet.sec);
     let mut id = None;
-    if cfg.auto_generate_id != 1 || s.root_id == RootId::Pending {
+    if cfg.auto_generate_id != 1 || cfg.doc_index_in_doc || s.root_id == RootId::Pending {
         let x = ctx.make_id(&suffix, s);
         if s.root_id == RootId::Pending {
             s.root_id = RootId::Id(x.clone());
         }
-        if cfg.auto_generate_id != 1 {
+        if cfg.auto_generate_id != 1 || cfg.doc_index_in_doc {
             id = Some(x);
         }
     }
@@ -385,6 +412,14 @@ pub fn save_session(cfg: &Config, ctx: &mut DocCtx, s: &mut Session, final_: boo
     w!(out, "\"firstPacket\":{first_ms},\"lastPacket\":{last_ms},\"length\":{diff},\"ipProtocol\":{},", s.ip_protocol);
     if s.ethertype != 0 {
         w!(out, "\"ethertype\":{},", s.ethertype);
+    }
+    let index = format!("{}{}", cfg.sessions_index, suffix);
+    if cfg.doc_index_in_doc {
+        // Arkime 7 db.c sendIndexInDoc (ClickHouse, kafkaMsgFormat=doc)
+        w!(out, "\"index\":\"{index}\",");
+        if let Some(id) = &id {
+            w!(out, "\"_id\":\"{id}\",");
+        }
     }
     if s.ip_protocol == 6 {
         let c = &s.tcp.flag_cnt;
@@ -603,6 +638,9 @@ pub fn save_session(cfg: &Config, ctx: &mut DocCtx, s: &mut Session, final_: boo
                 w!(out, "\"{db}\":");
                 js0n_str(&mut out, v, utf8);
                 out.push(b',');
+                if let Some(k) = tokens_key(cfg, reg, pos) {
+                    tokens(&mut out, k, std::iter::once(v.as_slice()));
+                }
             }
             FieldVal::Float(x) => {
                 w!(out, "\"{db}\":{},", fmt_f(*x as f64));
@@ -644,6 +682,9 @@ pub fn save_session(cfg: &Config, ctx: &mut DocCtx, s: &mut Session, final_: boo
                 }
                 rewind(&mut out);
                 push(&mut out, "],");
+                if let Some(k) = tokens_key(cfg, reg, pos) {
+                    tokens(&mut out, k, m.iter().map(|(v, _)| v.as_slice()));
+                }
             }
             FieldVal::StrGHash(m) => {
                 if cnt {
@@ -656,6 +697,9 @@ pub fn save_session(cfg: &Config, ctx: &mut DocCtx, s: &mut Session, final_: boo
                 }
                 rewind(&mut out);
                 push(&mut out, "],");
+                if let Some(k) = tokens_key(cfg, reg, pos) {
+                    tokens(&mut out, k, m.iter().map(|v| v.as_slice()));
+                }
             }
             FieldVal::IntHash(m) => {
                 if cnt {
@@ -797,7 +841,7 @@ pub fn save_session(cfg: &Config, ctx: &mut DocCtx, s: &mut Session, final_: boo
     out.push(b'}');
     ctx.saved += 1;
     ctx.saved_bytes += out.len() as u64;
-    Some(Doc { index: format!("{}{}", cfg.sessions_index, suffix), id, body: out })
+    Some(Doc { index, id, body: out })
 }
 
 #[cfg(test)]
@@ -828,6 +872,16 @@ mod tests {
         let (x, y) = (r.make_id("231114", &s1), r.make_id("231114", &s1));
         assert_ne!(x, y);
         assert_eq!(x.len(), "231114-".len() + 24);
+    }
+
+    #[test]
+    fn word_split_tokens() {
+        let mut o = Vec::new();
+        tokens(&mut o, "uriTokens", [b"/Foo/bar.PHP?x=1&y_z=%20".as_slice(), b"".as_slice(), b"a\xc3\xa9b".as_slice()].into_iter());
+        assert_eq!(String::from_utf8(o).unwrap(), "\"uriTokens\":[\"foo\",\"bar\",\"php\",\"x\",\"1\",\"y_z\",\"20\",\"a\",\"b\"],");
+        let mut o = Vec::new();
+        tokens(&mut o, "hostTokens", [b"...".as_slice()].into_iter());
+        assert_eq!(o, b"\"hostTokens\":[],");
     }
 
     #[test]

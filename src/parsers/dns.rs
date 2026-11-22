@@ -140,6 +140,8 @@ struct Fields {
     dns: FieldId,
     parse_all: bool,
     output_answers: bool,
+    /// Arkime 7 sessions stores without ES copy_to (ClickHouse): write `hostTokens` (dev7 dns.c).
+    tokens: bool,
 }
 static F: OnceLock<Fields> = OnceLock::new();
 
@@ -436,6 +438,9 @@ impl FieldObject for Dns {
             out.extend_from_slice(format!("\"qt\":\"{t}\",").as_bytes());
         } else if q.type_id != 0 {
             out.extend_from_slice(format!("\"qt\":\"TYPE{}\",", q.type_id).as_bytes());
+        }
+        if !self.hosts.is_empty() && F.get().is_some_and(|f| f.tokens) {
+            crate::db::tokens(out, "hostTokens", self.hosts.iter().map(|h| h.as_slice()));
         }
         save_hosts(out, &self.hosts, "host");
         save_hosts(out, &self.ns_hosts, "nameserverHost");
@@ -1442,7 +1447,7 @@ pub fn init(c: &mut ParserInit) {
     c.port("llmnr", "1", 5355, PORT_UDP, udp_classify);
     c.port("mdns", "2", 5353, PORT_UDP, udp_classify);
 
-    let _ = F.set(Fields { dns, parse_all, output_answers });
+    let _ = F.set(Fields { dns, parse_all, output_answers, tokens: c.cfg.doc_tokens });
 }
 
 #[cfg(test)]

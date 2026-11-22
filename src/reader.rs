@@ -408,6 +408,61 @@ impl PcapReader {
     }
 }
 
+/// Arkime 7 files-doc `interfaceOffsets` of an uncompressed pcapng file the Arkime 7 viewer can read
+/// in place: the file offsets of its Interface Description Blocks (dev7 writer-inplace.c). Some only
+/// when the whole file is one section whose IDBs all precede the first packet block (what dev7
+/// capture records when it creates the files doc at the first packet); None for classic pcap,
+/// compressed or unreadable files, more than one section, an IDB after a packet, or a truncated or
+/// malformed block chain (those are rewritten instead).
+pub fn pcapng_interface_offsets(path: &str) -> Option<Vec<u64>> {
+    let mut r = BufReader::with_capacity(64 * 1024, File::open(path).ok()?);
+    let len = r.get_ref().metadata().ok()?.len();
+    let mut h = [0u8; 12];
+    if read_full(&mut r, &mut h).ok()? < 12 || h[0..4] != [0x0a, 0x0d, 0x0d, 0x0a] {
+        return None;
+    }
+    let swap = match u32::from_le_bytes([h[8], h[9], h[10], h[11]]) {
+        0x1A2B3C4D => false,
+        0x4D3C2B1A => true,
+        _ => return None,
+    };
+    let mut pos = 0u64;
+    let mut tl = rd32(&h[4..8], swap) as u64;
+    let mut consumed = 12u64;
+    let mut offs = Vec::new();
+    let mut packets = false;
+    let mut buf = [0u8; 8];
+    loop {
+        if tl < 12 || !tl.is_multiple_of(4) || pos + tl > len {
+            return None;
+        }
+        // skip the rest of the current block
+        r.seek_relative((tl - consumed) as i64).ok()?;
+        pos += tl;
+        if pos == len {
+            break;
+        }
+        if read_full(&mut r, &mut buf).ok()? < 8 {
+            return None;
+        }
+        consumed = 8;
+        tl = rd32(&buf[4..8], swap) as u64;
+        match rd32(&buf[0..4], swap) {
+            1 if packets => return None,
+            1 => {
+                offs.push(pos);
+                if offs.len() > 0xffff {
+                    return None;
+                }
+            }
+            2 | 3 | 6 => packets = true,
+            0x0A0D0D0A => return None,
+            _ => {}
+        }
+    }
+    Some(offs)
+}
+
 #[inline]
 fn rd32(b: &[u8], swap: bool) -> u32 {
     let v = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
@@ -471,6 +526,41 @@ mod tests {
         let (v, st) = all(b);
         assert_eq!(v.len(), 1);
         assert_eq!(st.truncated_tail_bytes, 18);
+    }
+
+    #[test]
+    fn pcapng_interface_offsets_before_first_packet() {
+        let blk = |t: u32, body: &[u8]| {
+            let pad = (4 - body.len() % 4) % 4;
+            let l = (12 + body.len() + pad) as u32;
+            let mut o = t.to_le_bytes().to_vec();
+            o.extend_from_slice(&l.to_le_bytes());
+            o.extend_from_slice(body);
+            o.extend(std::iter::repeat_n(0u8, pad));
+            o.extend_from_slice(&l.to_le_bytes());
+            o
+        };
+        let mut shb = 0x1a2b3c4du32.to_le_bytes().to_vec();
+        shb.extend_from_slice(&[1, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
+        let mut f = blk(0x0a0d0d0a, &shb);
+        f.extend(blk(1, &[1, 0, 0, 0, 0, 0, 4, 0]));
+        f.extend(blk(1, &[101, 0, 0, 0, 0, 0, 4, 0]));
+        f.extend(blk(6, &[0u8; 24]));
+        let dir = std::env::temp_dir().join(format!("ark-ifo-{}", std::process::id()));
+        std::fs::write(&dir, &f).unwrap();
+        let p = dir.to_str().unwrap();
+        // dev7 writer-inplace: IDB offsets known at the first packet (SHB is 28 bytes, IDBs 20)
+        assert_eq!(pcapng_interface_offsets(p), Some(vec![28, 48]));
+        // an IDB after a packet, a second section or a truncated block: not readable in place
+        for extra in [blk(1, &[1, 0, 0, 0, 0, 0, 4, 0]), blk(0x0a0d0d0a, &shb), blk(6, &[0u8; 24])[..20].to_vec()] {
+            let mut g = f.clone();
+            g.extend(extra);
+            std::fs::write(&dir, &g).unwrap();
+            assert_eq!(pcapng_interface_offsets(p), None);
+        }
+        std::fs::write(&dir, pcap(false, false, &[(b"abcd", 1, 0)])).unwrap();
+        assert_eq!(pcapng_interface_offsets(p), None);
+        let _ = std::fs::remove_file(&dir);
     }
 
     #[test]

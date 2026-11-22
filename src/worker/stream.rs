@@ -75,6 +75,7 @@ impl WFile {
             num: self.num,
             sessions_started: self.sessions_started,
             sessions_present: self.sessions_present,
+            interface_offsets: None,
         }
     }
 }
@@ -349,12 +350,20 @@ impl DocSink for WSink {
         {
             self.wise_failed.push(json!({"index": d.index, "id": d.id, "values": w.doc_lookups(&v)}));
         }
-        self.es.sink.submit(Op { action, index: d.index, id: d.id, body: d.body, tag: 0 });
+        self.es.submit_doc(Op { action, index: d.index, id: d.id, body: d.body, tag: 0 });
     }
 }
 
 /// db.c arkime_db_create_file_full (in place) with a given number; an existing doc is kept (replay).
-fn create_files_doc(es: &EsClient, num: u32, name: &str, size: u64, ts_sec: i64, ts_usec: i64) -> Result<(), String> {
+fn create_files_doc(
+    es: &EsClient,
+    num: u32,
+    name: &str,
+    size: u64,
+    ts_sec: i64,
+    ts_usec: i64,
+    interface_offsets: Option<&[u64]>,
+) -> Result<(), String> {
     let mut b: Vec<u8> = Vec::with_capacity(512);
     b.extend_from_slice(format!("{{\"num\":{num}, \"name\":").as_bytes());
     js0n_str(&mut b, name.as_bytes(), true);
@@ -365,6 +374,9 @@ fn create_files_doc(es: &EsClient, num: u32, name: &str, size: u64, ts_sec: i64,
         b.extend_from_slice(b", \"packetPosEncoding\": \"gap0\"");
     }
     b.extend_from_slice(b", \"scheme\": \"file\"");
+    if let Some(offs) = interface_offsets.filter(|o| !o.is_empty() && es.arkime7_files()) {
+        b.extend_from_slice(esout::interface_offsets_field(offs).as_bytes());
+    }
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
     let first_ms = (ts_sec as u64).wrapping_mul(1000).wrapping_add(ts_usec as u64 / 1000);
     b.extend_from_slice(format!(", \"startTimestamp\":{now}, \"firstTimestamp\":{first_ms}}}").as_bytes());
@@ -477,7 +489,7 @@ impl<'a> Run<'a> {
         let action = if lease.kind == "reparse" { Action::Index } else { Action::Create };
         let sink = WSink { es: es.clone(), action, fenced: fenced.clone(), drafts: HashMap::new(), deletes: vec![], emitted: 0, wise_failed: vec![] };
         let live = Arc::new(LiveCounters::default());
-        let dead0 = es.sink.stats().dead_lettered;
+        let dead0 = es.doc_stats().dead_lettered;
         let part = lease.partition.map(|p| (p.index.max(0) as u32, p.count.max(1) as u32));
         let mut ckdir = CkDir::new(&ctx.ckpt_root, &lease.stream);
         let mut lease_key = lease.stream.clone();
@@ -761,8 +773,8 @@ impl<'a> Run<'a> {
 
     /// Every submitted document resolved (acked, duplicate or dead-lettered), then superseded drafts deleted.
     fn wait_acks(&mut self) -> Result<(), Stop> {
-        self.es.sink.flush();
-        while self.es.sink.pending_total() > 0 {
+        self.es.flush_docs();
+        while self.es.pending_docs() > 0 {
             self.check_fenced()?;
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -782,7 +794,7 @@ impl<'a> Run<'a> {
         let m = self.ctx.metrics;
         let Some(e) = self.engine.as_ref() else { return };
         let t = e.shard_totals();
-        let s = self.es.sink.stats();
+        let s = self.es.doc_stats();
         let cur = (e.totals.packets_read, e.totals.bytes_read, t.saved, self.sink.emitted);
         m.add(&m.packets_read, cur.0.saturating_sub(self.pushed.0));
         m.add(&m.bytes_read, cur.1.saturating_sub(self.pushed.1));
@@ -794,7 +806,7 @@ impl<'a> Run<'a> {
         m.spill_restores.store(t.spill_restores, Relaxed);
         m.spill_bytes.store(t.spill_bytes, Relaxed);
         m.unspillable_bytes.store(t.unspillable_bytes, Relaxed);
-        m.es_pending.store(self.es.sink.pending_total(), Relaxed);
+        m.es_pending.store(self.es.pending_docs(), Relaxed);
         let sc = (s.docs_ok, s.dup, s.dead_lettered, s.bulks, s.retries);
         let p = self.pushed_es;
         m.add(&m.docs_acked, sc.0.saturating_sub(p.0));
@@ -987,7 +999,7 @@ impl<'a> Run<'a> {
         for f in g {
             let (idx, skip) = match (resume, prog.get(&f.file_id)) {
                 (true, Some(p)) => {
-                    let info = writer::sniff_input(&f.path);
+                    let (info, _) = writer::sniff_input_arkime7(&f.path, self.es.arkime7_files());
                     self.alloc.lock().unwrap().insert(p.idx, (f.file_id, f.nums.clone()));
                     storage.set_input(p.idx, info);
                     (p.idx, p.records)
@@ -999,7 +1011,7 @@ impl<'a> Run<'a> {
                     let idx = e.provenance.read().unwrap().len() as u32;
                     e.add_provenance(prov);
                     self.alloc.lock().unwrap().insert(idx, (f.file_id, f.nums.clone()));
-                    let info = writer::sniff_input(&f.path);
+                    let (info, offs) = writer::sniff_input_arkime7(&f.path, self.es.arkime7_files());
                     let rewritten = storage.set_input(idx, info);
                     // rewritten inputs: every output gets a keyed number (the allocator), no files doc
                     let num = if rewritten { 0 } else { self.file_num(f)? };
@@ -1008,13 +1020,21 @@ impl<'a> Run<'a> {
                         if t.files.len() <= idx as usize {
                             t.files.resize(idx as usize + 1, InputFile::default());
                         }
-                        t.files[idx as usize] = InputFile { name: f.path.clone(), size, num, ..Default::default() };
+                        t.files[idx as usize] = InputFile { name: f.path.clone(), size, num, interface_offsets: offs.clone(), ..Default::default() };
                     }
                     if !rewritten && !self.fenced.load(Relaxed) {
                         // in place: the files doc names the input; created before any session refers to it
                         let first = f.first_ts.unwrap_or(0);
-                        create_files_doc(&self.es, num, &f.path, size, first.div_euclid(1_000_000_000), first.rem_euclid(1_000_000_000) / 1000)
-                            .map_err(Stop::Error)?;
+                        create_files_doc(
+                            &self.es,
+                            num,
+                            &f.path,
+                            size,
+                            first.div_euclid(1_000_000_000),
+                            first.rem_euclid(1_000_000_000) / 1000,
+                            offs.as_deref(),
+                        )
+                        .map_err(Stop::Error)?;
                     }
                     (idx, 0)
                 }
@@ -1324,7 +1344,7 @@ impl<'a> Run<'a> {
                         }
                         self.sink.drafts.insert(id_hash(id).to_string(), (d.index.clone(), id.clone()));
                     }
-                    self.es.sink.submit(Op { action: Action::Index, index: d.index, id: d.id, body: d.body, tag: 0 });
+                    self.es.submit_doc(Op { action: Action::Index, index: d.index, id: d.id, body: d.body, tag: 0 });
                 }
                 self.ctx.metrics.add(&self.ctx.metrics.drafts, n as u64);
             }
@@ -1342,7 +1362,7 @@ impl<'a> Run<'a> {
             self.push_metrics();
             st.finish();
         }
-        let s = self.es.sink.stats();
+        let s = self.es.doc_stats();
         let dead = s.dead_lettered - self.dead0;
         let mut files = std::mem::take(&mut self.results);
         let mut deadletters = vec![];
