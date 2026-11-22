@@ -390,7 +390,7 @@ mod tests {
         let d = sh(0x0303, 0xc02f, &[(0x10, b"\x00\x03\x02h2")]);
         assert_eq!(ja4s_compute(b't', &d).unwrap().1, "t1201h2_c02f_0010");
         let d = sh(0xfefd, 0xc02b, &[]);
-        assert_eq!(ja4s_compute(b'd', &d).unwrap(), ("dd2000_c02b_000000000000".into(), "dd2000_c02b_".into()));
+        assert_eq!(ja4s_compute(b'd', &d).unwrap(), ("dd20000_c02b_000000000000".into(), "dd20000_c02b_".into()));
         assert!(ja4s_compute(b't', &[3, 3, 0]).is_none());
     }
 
