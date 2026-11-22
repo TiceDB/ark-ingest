@@ -9,10 +9,15 @@
 //!
 //! The client is a small synchronous libpq subset on top of `postgres-protocol` (wire messages, MD5 and
 //! SCRAM-SHA-256): URI form only (`postgres[ql]://[user[:password]@][host][:port][/dbname][?k=v&...]`,
-//! keys host, hostaddr, port, user, password, dbname, sslmode, connect_timeout, application_name),
-//! PG* environment variables and `~/.pgpass`, TCP or a unix socket. There is no TLS: `sslmode=require`
-//! and `verify-*` are refused, and so is a remote host without an explicit `sslmode=disable` (dev7
-//! defaults a remote server to `verify-full`).
+//! keys host, hostaddr, port, user, password, dbname, sslmode, sslrootcert, connect_timeout,
+//! application_name), PG* environment variables and `~/.pgpass`, TCP or a unix socket.
+//!
+//! TLS (rustls) follows libpq: `sslmode` disable, allow (plain first, TLS when the server refuses),
+//! prefer (the default: TLS when the server offers it, unverified), require (unverified, but verified
+//! like verify-ca when a root certificate is given or `~/.postgresql/root.crt` exists), verify-ca (chain),
+//! verify-full (chain and host name). `sslrootcert` is a PEM file or `system` (the OS store:
+//! SSL_CERT_FILE or the distribution bundle), default `~/.postgresql/root.crt`. Like dev7 db.pg.c, a
+//! remote host without `sslmode` gets `verify-full` with `sslrootcert=system`. Unix sockets never use TLS.
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
@@ -39,6 +44,8 @@ pub struct ConnInfo {
     pub password: Option<String>,
     pub dbname: String,
     pub sslmode: Option<String>,
+    /// PEM root certificate file, or `system`.
+    pub sslrootcert: Option<String>,
     pub connect_timeout: u64,
     pub application_name: String,
 }
@@ -153,6 +160,7 @@ impl ConnInfo {
                 "password" => password = Some(v),
                 "dbname" => dbname = Some(v),
                 "sslmode" => ci.sslmode = Some(v),
+                "sslrootcert" => ci.sslrootcert = Some(v),
                 "connect_timeout" => ci.connect_timeout = v.parse().map_err(|_| format!("bad connect_timeout '{v}'"))?,
                 "application_name" => ci.application_name = v,
                 "requiressl" => ci.sslmode = Some(if v == "1" { "require".into() } else { "prefer".into() }),
@@ -172,21 +180,29 @@ impl ConnInfo {
             ci.sslmode = env("PGSSLMODE");
         }
         ci.password = password.or_else(|| env("PGPASSWORD")).or_else(|| pgpass(&ci));
+        if ci.sslrootcert.is_none() {
+            ci.sslrootcert = env("PGSSLROOTCERT");
+        }
+        // dev7 db.pg.c: a remote server without sslmode is verified against the system store
+        if ci.sslmode.is_none() && !is_local_host(&ci.host) {
+            ci.sslmode = Some("verify-full".into());
+            if ci.sslrootcert.is_none() {
+                ci.sslrootcert = Some("system".into());
+            }
+        }
         match ci.sslmode.as_deref() {
-            None if !is_local_host(&ci.host) => {
-                return Err(format!(
-                    "Postgres dbUrl host {} is remote: ark-ingest's Postgres client has no TLS, add sslmode=disable to use it unencrypted",
-                    ci.host
-                ));
-            }
-            Some("require" | "verify-ca" | "verify-full") => {
-                return Err(format!(
-                    "Postgres sslmode={} needs TLS, which ark-ingest's Postgres client doesn't have",
-                    ci.sslmode.as_deref().unwrap_or("")
-                ));
-            }
-            None | Some("disable" | "allow" | "prefer") => {}
+            None | Some("disable" | "allow" | "prefer" | "require" | "verify-ca" | "verify-full") => {}
             Some(o) => return Err(format!("unknown Postgres sslmode '{o}'")),
+        }
+        // libpq: sslrootcert=system only with verify-full
+        if ci.sslrootcert.as_deref() == Some("system") {
+            match ci.sslmode.as_deref() {
+                None => ci.sslmode = Some("verify-full".into()),
+                Some(m @ ("require" | "verify-ca" | "allow" | "prefer")) => {
+                    return Err(format!("Postgres: weak sslmode \"{m}\" may not be used with sslrootcert=system (use \"verify-full\")"));
+                }
+                _ => {}
+            }
         }
         Ok(ci)
     }
@@ -271,6 +287,16 @@ impl From<io::Error> for PgError {
     }
 }
 
+/// How a TCP connection uses TLS.
+#[derive(Clone, Copy)]
+enum Tls {
+    No,
+    /// SSLRequest, plain when the server declines.
+    Try,
+    /// SSLRequest, error when the server declines.
+    Must,
+}
+
 trait Stream: Read + Write + Send {}
 impl<T: Read + Write + Send> Stream for T {}
 
@@ -304,6 +330,27 @@ fn err_fields(body: &backend::ErrorResponseBody) -> (Option<String>, String) {
 
 impl PgConn {
     pub fn connect(ci: &ConnInfo) -> Result<PgConn, PgError> {
+        let mode = ci.sslmode.as_deref().unwrap_or("prefer");
+        let unix = ci.host.starts_with('/') || ci.host.starts_with('@');
+        if unix || mode == "disable" {
+            return Self::connect_with(ci, Tls::No);
+        }
+        match mode {
+            // plain first, TLS when the server refuses it (pg_hba hostssl)
+            "allow" => match Self::connect_with(ci, Tls::No) {
+                Err(e) if e.code.is_some() => Self::connect_with(ci, Tls::Try),
+                r => r,
+            },
+            // TLS when offered; a failed handshake retries without (libpq)
+            "prefer" => match Self::connect_with(ci, Tls::Try) {
+                Err(e) if e.code.is_none() && e.msg.starts_with("TLS") => Self::connect_with(ci, Tls::No),
+                r => r,
+            },
+            _ => Self::connect_with(ci, Tls::Must),
+        }
+    }
+
+    fn connect_with(ci: &ConnInfo, tls: Tls) -> Result<PgConn, PgError> {
         let t = Duration::from_secs(ci.connect_timeout.max(1));
         let s: Box<dyn Stream> = if ci.host.starts_with('/') {
             let p = format!("{}/.s.PGSQL.{}", ci.host, ci.port);
@@ -336,7 +383,10 @@ impl PgConn {
             s.set_nodelay(true)?;
             s.set_read_timeout(Some(Duration::from_secs(300)))?;
             s.set_write_timeout(Some(Duration::from_secs(300)))?;
-            Box::new(s)
+            match tls {
+                Tls::No => Box::new(s),
+                Tls::Try | Tls::Must => tls::start(ci, s, matches!(tls, Tls::Must))?,
+            }
         };
         let mut c = PgConn { ci: ci.clone(), s, rbuf: BytesMut::with_capacity(8192) };
         c.startup()?;
@@ -508,6 +558,195 @@ impl Drop for PgConn {
         let mut b = BytesMut::new();
         frontend::terminate(&mut b);
         let _ = self.s.write_all(&b);
+    }
+}
+
+// -------------------------------------------------------------------------------------- tls
+
+mod tls {
+    use super::{ConnInfo, PgError, Stream, env};
+    use rustls::client::WebPkiServerVerifier;
+    use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+    use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+    use rustls::{CertificateError, DigitallySignedStruct, RootCertStore, SignatureScheme};
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::sync::Arc;
+
+    fn err(msg: String) -> PgError {
+        PgError { code: None, msg, broken: true }
+    }
+
+    /// The OS trust store (OpenSSL's default file).
+    fn system_bundle() -> Option<String> {
+        if let Some(f) = env("SSL_CERT_FILE") {
+            return Some(f);
+        }
+        ["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/ca-bundle.pem", "/etc/ssl/cert.pem"]
+            .iter()
+            .find(|p| std::path::Path::new(p).is_file())
+            .map(|p| p.to_string())
+    }
+
+    fn roots(path: &str) -> Result<RootCertStore, PgError> {
+        let file = if path == "system" {
+            system_bundle().ok_or_else(|| err("TLS: sslrootcert=system but no system certificate bundle found".into()))?
+        } else {
+            path.to_string()
+        };
+        let mut store = RootCertStore::empty();
+        let certs = CertificateDer::pem_file_iter(&file).map_err(|e| err(format!("TLS: couldn't read root certificate file \"{file}\": {e}")))?;
+        for c in certs {
+            let c = c.map_err(|e| err(format!("TLS: bad certificate in \"{file}\": {e}")))?;
+            let _ = store.add(c);
+        }
+        if store.is_empty() {
+            return Err(err(format!("TLS: no root certificates in \"{file}\"")));
+        }
+        Ok(store)
+    }
+
+    /// prefer / require without a root certificate: encrypted, the certificate isn't checked.
+    #[derive(Debug)]
+    struct NoVerify(WebPkiSupportedAlgorithms);
+
+    impl ServerCertVerifier for NoVerify {
+        fn verify_server_cert(
+            &self,
+            _: &CertificateDer<'_>,
+            _: &[CertificateDer<'_>],
+            _: &ServerName<'_>,
+            _: &[u8],
+            _: UnixTime,
+        ) -> Result<ServerCertVerified, rustls::Error> {
+            Ok(ServerCertVerified::assertion())
+        }
+        fn verify_tls12_signature(
+            &self,
+            m: &[u8],
+            c: &CertificateDer<'_>,
+            d: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls12_signature(m, c, d, &self.0)
+        }
+        fn verify_tls13_signature(
+            &self,
+            m: &[u8],
+            c: &CertificateDer<'_>,
+            d: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls13_signature(m, c, d, &self.0)
+        }
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            self.0.supported_schemes()
+        }
+    }
+
+    /// verify-ca: the chain must lead to a root certificate, any host name.
+    #[derive(Debug)]
+    struct CaOnly(Arc<WebPkiServerVerifier>);
+
+    impl ServerCertVerifier for CaOnly {
+        fn verify_server_cert(
+            &self,
+            ee: &CertificateDer<'_>,
+            im: &[CertificateDer<'_>],
+            name: &ServerName<'_>,
+            ocsp: &[u8],
+            now: UnixTime,
+        ) -> Result<ServerCertVerified, rustls::Error> {
+            // webpki checks the chain before the name
+            match self.0.verify_server_cert(ee, im, name, ocsp, now) {
+                Err(rustls::Error::InvalidCertificate(CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. })) => {
+                    Ok(ServerCertVerified::assertion())
+                }
+                r => r,
+            }
+        }
+        fn verify_tls12_signature(
+            &self,
+            m: &[u8],
+            c: &CertificateDer<'_>,
+            d: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            self.0.verify_tls12_signature(m, c, d)
+        }
+        fn verify_tls13_signature(
+            &self,
+            m: &[u8],
+            c: &CertificateDer<'_>,
+            d: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            self.0.verify_tls13_signature(m, c, d)
+        }
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            self.0.supported_verify_schemes()
+        }
+    }
+
+    /// The verification a mode asks for: None = none, Some(false) = chain, Some(true) = chain + name.
+    fn verification(ci: &ConnInfo) -> Result<(Option<bool>, Option<String>), PgError> {
+        let mode = ci.sslmode.as_deref().unwrap_or("prefer");
+        let default_root = env("HOME").map(|h| format!("{h}/.postgresql/root.crt"));
+        let root = ci.sslrootcert.clone().or_else(|| default_root.clone().filter(|p| std::path::Path::new(p).is_file()));
+        Ok(match mode {
+            "verify-full" | "verify-ca" => {
+                let Some(r) = root else {
+                    return Err(err(format!(
+                        "TLS: sslmode={mode} needs a root certificate: set sslrootcert or put one in {}",
+                        default_root.unwrap_or_else(|| "~/.postgresql/root.crt".into())
+                    )));
+                };
+                (Some(mode == "verify-full"), Some(r))
+            }
+            // libpq verifies require like verify-ca when it has a root certificate
+            "require" if root.is_some() => (Some(false), root),
+            _ => (None, None),
+        })
+    }
+
+    /// SSLRequest and the TLS handshake on a connected socket.
+    pub(super) fn start(ci: &ConnInfo, mut s: TcpStream, must: bool) -> Result<Box<dyn Stream>, PgError> {
+        let (verify, root) = verification(ci)?;
+        // SSLRequest: length 8, code 80877103
+        s.write_all(&[0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f])?;
+        let mut r = [0u8; 1];
+        s.read_exact(&mut r)?;
+        if r[0] != b'S' {
+            if must {
+                return Err(err(format!("server does not support SSL, but sslmode={} requires it", ci.sslmode.as_deref().unwrap_or(""))));
+            }
+            if r[0] == b'N' {
+                return Ok(Box::new(s));
+            }
+            return Err(err("TLS: unexpected answer to SSLRequest".into()));
+        }
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let algs = provider.signature_verification_algorithms;
+        let verifier: Arc<dyn ServerCertVerifier> = match (verify, root) {
+            (Some(full), Some(root)) => {
+                let w = WebPkiServerVerifier::builder_with_provider(Arc::new(roots(&root)?), provider.clone())
+                    .build()
+                    .map_err(|e| err(format!("TLS: {e}")))?;
+                if full { w } else { Arc::new(CaOnly(w)) }
+            }
+            _ => Arc::new(NoVerify(algs)),
+        };
+        let cfg = rustls::ClientConfig::builder_with_provider(provider as Arc<CryptoProvider>)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| err(format!("TLS: {e}")))?
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_no_client_auth();
+        let name = ServerName::try_from(ci.host.clone()).or_else(|_| ServerName::try_from("localhost".to_string()));
+        let name = name.map_err(|e| err(format!("TLS: bad server name {}: {e}", ci.host)))?;
+        let mut conn = rustls::ClientConnection::new(Arc::new(cfg), name).map_err(|e| err(format!("TLS: {e}")))?;
+        while conn.is_handshaking() {
+            conn.complete_io(&mut s).map_err(|e| err(format!("TLS handshake with {}:{}: {e}", ci.host, ci.port)))?;
+        }
+        Ok(Box::new(rustls::StreamOwned::new(conn, s)))
     }
 }
 
@@ -863,10 +1102,14 @@ mod tests {
         assert_eq!((c.host.as_str(), c.user.as_str(), c.dbname.as_str()), ("/tmp/sock", "me", "db"));
         let c = ConnInfo::parse("postgres://u@[::1]:6000/d").unwrap();
         assert_eq!((c.host.as_str(), c.port), ("::1", 6000));
-        // remote without TLS must be explicit
-        assert!(ConnInfo::parse("postgres://u@db.example.com/d").is_err());
-        assert!(ConnInfo::parse("postgres://u@db.example.com/d?sslmode=disable").is_ok());
-        assert!(ConnInfo::parse("postgres://u@localhost/d?sslmode=require").is_err());
+        // dev7: a remote host without sslmode is verify-full against the system store
+        let c = ConnInfo::parse("postgres://u@db.example.com/d").unwrap();
+        assert_eq!((c.sslmode.as_deref(), c.sslrootcert.as_deref()), (Some("verify-full"), Some("system")));
+        assert_eq!(ConnInfo::parse("postgres://u@db.example.com/d?sslmode=disable").unwrap().sslmode.as_deref(), Some("disable"));
+        let c = ConnInfo::parse("postgres://u@localhost/d?sslmode=verify-ca&sslrootcert=/x/ca.pem").unwrap();
+        assert_eq!((c.sslmode.as_deref(), c.sslrootcert.as_deref()), (Some("verify-ca"), Some("/x/ca.pem")));
+        assert!(ConnInfo::parse("postgres://u@localhost/d?sslmode=require&sslrootcert=system").is_err());
+        assert!(ConnInfo::parse("postgres://u@localhost/d?sslmode=bogus").is_err());
         assert!(ConnInfo::parse("postgres://u@localhost/d?bogus=1").is_err());
     }
 
