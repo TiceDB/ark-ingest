@@ -78,6 +78,7 @@ pub fn init_globals(cfg: &Config) -> Result<(), String> {
     if field::try_registry().is_some() {
         return Ok(());
     }
+    crate::config::set_arkime7(cfg.arkime7);
     let mut reg = FieldRegistry::new();
     if !cfg.parser_enabled("arp") {
         reg.no_count_groups.push("arp".into()); // arp fields are core here but come from arp.so in Arkime
