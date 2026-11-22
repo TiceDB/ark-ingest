@@ -320,6 +320,6 @@ Viewer at thousands of nodes (stock viewer, no code change; docs/DEPLOY.md §4)
   to the group viewers until then). Needs Parliament >= Arkime 6.9.0 (older ones stall on thousands of issues).
 - With `dstatsNode` the per-interface Capture Graphs rows are flat (per-interface rates in Grafana).
 Project infrastructure
-- `.github/workflows/ci.yml` has been run job by job with nektos/act 0.2.97 (all six jobs pass, docs/CI.md),
-  not on GitHub (repo not pushed); act ran on aarch64 with a cold cache (rust-cache and upload-artifact cannot
-  reach act's servers from the isolated daemon), so x86_64 runner timing and caching are unverified.
+- CI (`.github/workflows/ci.yml`) is verified with nektos/act 0.2.97: all six jobs pass (docs/CI.md). The user
+  chose act as the CI verification (2026-11-22). A push to the user's Gitea remote
+  x86_64 runner timing and caching are unverified.
