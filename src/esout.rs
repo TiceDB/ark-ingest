@@ -685,11 +685,6 @@ impl EsClient {
         Ok(())
     }
 
-    /// Set the sessions counters of a files doc (partitioned leases: summed over the partitions).
-    pub fn set_files_doc_sessions(&self, num: u32, started: i64, present: i64) -> Result<(), String> {
-        self.update_files_doc(num, &json!({"doc": {"sessionsStarted": started, "sessionsPresent": present}}))
-    }
-
     /// `_update` of a files doc (close-time update), retried a few times: it is the marker that the
     /// file is complete.
     pub fn update_files_doc(&self, num: u32, body: &Value) -> Result<(), String> {
