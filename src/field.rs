@@ -155,6 +155,9 @@ pub struct FieldRegistry {
     internal_by_pos: HashMap<i32, String>,
     /// Field groups whose `.cnt` internals Arkime never allocates (fields of a disabled `.so`, e.g. arp).
     pub no_count_groups: Vec<String>,
+    /// FAKE field definitions (viewer-only docs, no slot): their field docs are registered in the
+    /// Arkime 7 profile (dev7 capture writes them, Arkime 6's come from the field table).
+    pub fakes: Vec<FieldInfo>,
 }
 
 /// ARKIME_FIELDS_MAX minus the core getters registered by field.c (`ip.src` .. `dst.ip:port`).
@@ -263,6 +266,26 @@ impl FieldRegistry {
             return FieldId::NONE;
         }
         if flags & flags::FAKE != 0 {
+            if !self.fakes.iter().any(|f| f.expression == expression) {
+                let (db_group, db_field) = match db.find('.') {
+                    Some(d) => (Some(db[..d].to_string()), db[d + 1..].to_string()),
+                    None => (None, db.to_string()),
+                };
+                self.fakes.push(FieldInfo {
+                    expression: expression.to_string(),
+                    db_full: db.to_string(),
+                    db_field,
+                    db_group,
+                    group: group.to_string(),
+                    kind: kind.to_string(),
+                    ftype,
+                    flags,
+                    pos: -1,
+                    friendly: friendly.to_string(),
+                    help: help.to_string(),
+                    extras: extras.clone(),
+                });
+            }
             // Fake fields are only advertised to the viewer; an existing real field keeps its slot.
             if let Some(&i) = self.by_db.get(db) {
                 return FieldId(self.infos[i].pos);

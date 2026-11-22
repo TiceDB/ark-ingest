@@ -756,6 +756,23 @@ fn pg_field_op(pg: &crate::pgdb::PgCluster, op: &FieldOp) -> Result<(), String> 
     }
 }
 
+/// dev7 capture defines some table fields differently: the answer names are lotermfields, ethertype
+/// has a lookup transform. Returns whether the doc changed.
+fn arkime7_patch(id: &str, v: &mut Value) -> bool {
+    let Some(o) = v.as_object_mut() else { return false };
+    match id {
+        "dns.answer.cname" | "dns.answer.mx" | "dns.answer.name" | "dns.answer.ns" | "dns.answer.ptr" | "dns.answer.srv" => {
+            o.insert("type".into(), json!("lotermfield"));
+            true
+        }
+        "ethertype" => {
+            o.insert("transform".into(), json!("ethertypeLookup"));
+            true
+        }
+        _ => false,
+    }
+}
+
 fn bulk_line(out: &mut Vec<u8>, action: &str, prefix: &str, id: &str) {
     out.extend_from_slice(format!("{{\"{action}\": {{\"_index\": \"{prefix}fields\", \"_id\": ").as_bytes());
     js0n_str(out, id.as_bytes(), true);
@@ -814,7 +831,14 @@ pub fn fields_ops(existing: &HashMap<String, ExistingField>, disabled_groups: &[
             continue;
         }
         let Some((id, src)) = line.split_once('\t') else { continue };
-        let Ok(v) = serde_json::from_str::<Value>(src) else { continue };
+        let Ok(mut v) = serde_json::from_str::<Value>(src) else { continue };
+        let patched;
+        let src = if crate::config::arkime7() && arkime7_patch(id, &mut v) {
+            patched = v.to_string();
+            patched.as_str()
+        } else {
+            src
+        };
         let Some((db, e)) = existing_from_source(id, &v) else { continue };
         if v.get("group").and_then(|g| g.as_str()).is_some_and(|g| disabled_groups.iter().any(|d| d == g)) {
             continue;
@@ -838,6 +862,10 @@ pub fn fields_ops(existing: &HashMap<String, ExistingField>, disabled_groups: &[
                 }
             };
             if ex.expression == id {
+                // dev7 field.c: termfield/lotermfield/uptermfield only differ in search casing, switched in place
+                if crate::config::arkime7() && e.kind != ex.kind && e.kind.ends_with("termfield") && ex.kind.ends_with("termfield") {
+                    upd("type", &Some(e.kind.clone()), &Some(ex.kind.clone()));
+                }
                 upd("category", &e.category, &ex.category);
                 upd("transform", &e.transform, &ex.transform);
                 upd("aliases", &e.aliases, &ex.aliases);
@@ -854,9 +882,11 @@ pub fn fields_ops(existing: &HashMap<String, ExistingField>, disabled_groups: &[
         added += 1;
     }
 
-    // 2. Fields of our registry Arkime's table doesn't know (custom-fields, new parsers).
+    // 2. Fields of our registry Arkime's table doesn't know (custom-fields, new parsers); in the Arkime 7
+    // profile also the viewer-only (FAKE) definitions, which dev7 capture writes itself.
     let reg = field::registry();
-    for info in &reg.infos {
+    let fakes = if crate::config::arkime7() { &reg.fakes[..] } else { &[] };
+    for info in reg.infos.iter().chain(fakes) {
         if disabled_groups.contains(&info.group) {
             continue;
         }
