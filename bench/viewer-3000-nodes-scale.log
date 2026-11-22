@@ -1,0 +1,32 @@
+11:04:23 populating 3000 nodes
+11:04:48   dstats: 500 nodes, 191263 docs
+11:05:14   dstats: 1000 nodes, 382533 docs
+11:05:41   dstats: 1500 nodes, 573803 docs
+11:06:07   dstats: 2000 nodes, 765038 docs
+11:06:32   dstats: 2500 nodes, 956277 docs
+11:06:57   dstats: 3000 nodes, 1147550 docs
+11:07:09 populated {'stats': 3001, 'dstats': 2820, 'files': 72000, 'sessions3-*': 30000, 'dstatsraw': 1062960}
+OK vsux_dstats max_result_window=100000 (+ template vsux_dstats_scale)
+OK Parliament prefix vsux_parl_: vsux_parl_stats = vsux_stats filtered by {"terms":{"nodeName":["fleet"]}} (1 docs)
+11:07:15 PASS dstats Total deltaPackets 60s/24h: viewer 347481639751 == ES sum over 345712 per-interface docs 347481639751 (1385 fleet docs, 57 ms)
+11:07:15 PASS dstats Average deltaPackets 60s/24h: viewer 347481639751 == ES sum over 345712 per-interface docs 347481639751 (1385 fleet docs, 34 ms)
+11:07:15 PASS dstats fleet deltaPackets 60s/24h: viewer 347481639751 == ES sum over 345712 per-interface docs 347481639751 (1385 fleet docs, 59 ms)
+11:07:15 PASS dstats Total deltaBytes 60s/24h: viewer 191014192861885 == ES sum over 345712 per-interface docs 191014192861885 (1385 fleet docs, 31 ms)
+11:07:15 PASS dstats Average deltaBytes 60s/24h: viewer 191014192861885 == ES sum over 345712 per-interface docs 191014192861885 (1385 fleet docs, 37 ms)
+11:07:15 PASS dstats fleet deltaBytes 60s/24h: viewer 191014192861885 == ES sum over 345712 per-interface docs 191014192861885 (1385 fleet docs, 35 ms)
+11:07:15 PASS fleet docs 60s = per-interface sum: 347481639751 == 347481639751
+11:07:15 PASS dstats Total deltaPackets 600s/240h: viewer 719793885614 == ES sum over 717248 per-interface docs 719793885614 (1435 fleet docs, 36 ms)
+11:07:15 PASS dstats Average deltaPackets 600s/240h: viewer 719793885614 == ES sum over 717248 per-interface docs 719793885614 (1435 fleet docs, 35 ms)
+11:07:15 PASS dstats fleet deltaPackets 600s/240h: viewer 719793885614 == ES sum over 717248 per-interface docs 719793885614 (1435 fleet docs, 32 ms)
+11:07:15 PASS dstats Total deltaBytes 600s/240h: viewer 395684830686162 == ES sum over 717248 per-interface docs 395684830686162 (1435 fleet docs, 33 ms)
+11:07:15 PASS dstats Average deltaBytes 600s/240h: viewer 395684830686162 == ES sum over 717248 per-interface docs 395684830686162 (1435 fleet docs, 35 ms)
+11:07:15 PASS dstats fleet deltaBytes 600s/240h: viewer 395684830686162 == ES sum over 717248 per-interface docs 395684830686162 (1435 fleet docs, 42 ms)
+11:07:15 PASS fleet docs 600s = per-interface sum: 719793885614 == 719793885614
+11:07:15 PASS retention column: 1000 of 3001 rows have retention (files terms agg size 1000: at most 1000 nodes, first ['if-ux0001'] last ['if-ux2995']), 246 ms
+11:07:15 PASS Capture Graphs fleet row: filter fleet$ -> ['fleet']
+11:07:15 PASS main viewer /api/parliament (stock cap): 1000 of 3001 stats docs
+11:07:15 PASS Parliament viewer /api/parliament: nodes=['fleet'] recordsTotal=1 esNodes=1 deltaPacketsPerSec=990017 (37 ms)
+11:07:43 PASS ark-ingest writers: 41700 packets read by 12 processes; fleet dstats sums {1: 41700, 60: 41700} over {1: 17, 60: 1} docs; locked files=0
+11:07:46 ark-ux-viewer-8131 log: 0 error lines
+11:07:46 ark-ux-viewer-8132 log: 0 error lines
+EXIT 0

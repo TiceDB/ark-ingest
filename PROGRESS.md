@@ -159,7 +159,12 @@ cargo test --release            # all pass (213 lib tests + integration tests; t
   0 -> 3 -> 0 -> 1 -> 0, stock viewer: ledger 500/500 done, 0 dead letters, 202 694 docs = local reference,
   no duplicate ids, viewer counts + pcap download OK. `tests/worker/kindtest.py` (20x3 workload with a pod kill).
 - Viewer with 3000 nodes: `tests/viewer_ux/nodes_ux.py --nodes 3000` (docs/DEPLOY.md §4): stats 245 ms,
-  sessions ~50 ms; limitations listed under Known gaps.
+  sessions ~50 ms. Stock viewer, no code change: `dstatsNode=fleet` (aggregate dstats by scripted upsert into
+  aligned slots) + `scripts/viewer-scale.sh dstats` (`max_result_window`) make Total/Average exact;
+  `viewer-scale.sh parliament` (filtered-alias prefix for a Parliament-only viewer) and `noLockPcap=true`
+  (retention). Verified by `nodes_ux.py --nodes 3000 --scale` (`bench/viewer-3000-nodes-scale.log`, all PASS:
+  Total/Average/fleet = ES sums of 345 k/717 k per-interface points; 12 concurrent ark-ingest writers sum to
+  the packets read); remaining limits under Known gaps.
 
 ## Phase 8 — WISE, rules, field ops, custom fields: done
 - `src/rules.rs` (all `when` types incl. `everyPacket`, BPF via dlopened libpcap + Rust cBPF VM, reload every
@@ -300,9 +305,11 @@ Inputs
 - sFlow extended router/gateway/MPLS/NAT data and NetFlow/IPFIX fields beyond the session fields (next hops,
   AS paths, post-NAT addresses) have no Arkime field and are not stored. NetFlow v9 over TCP is not framed
   (not standardised; IPFIX only). Encrypted nfcapd files do not exist (no nfdump version implements it).
-Viewer at thousands of nodes (stock viewer, no code change)
-- `/api/dstats` Total/Average fails (`max_result_window`), Parliament lists only 1000 nodes, the retention
-  column is 0 (aggregates unlocked files only, 1000 nodes); use `hide=old` and Grafana (docs/DEPLOY.md §4).
+Viewer at thousands of nodes (stock viewer, no code change; docs/DEPLOY.md §4)
+- Hard limits in the viewer code: `/api/parliament` reads at most 1000 `stats` docs (`size: 1000`) and the
+  Capture Stats retention column covers at most 1000 nodes (files terms agg `size: 1000`); Parliament is
+  served by a second viewer on a filtered `stats` alias (the `fleet` pseudo-node), not per interface.
+- With `dstatsNode` the per-interface Capture Graphs rows are flat (per-interface rates in Grafana).
 Project infrastructure
 - `.github/workflows/ci.yml` has been run job by job with nektos/act 0.2.97 (all six jobs pass, docs/CI.md),
   not on GitHub (repo not pushed); act ran on aarch64 with a cold cache (rust-cache and upload-artifact cannot
