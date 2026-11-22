@@ -3,6 +3,7 @@
 
   verify.py TRUTH.json TESTS.json KIND [OUT]   KIND: netflow1 | netflow5 | netflow7 | netflow9 | ipfix | nfcapd |
                                                sflow | ipfix-tcp | ipfix-sctp
+  VERIFY_EXPORTER=ip overrides the expected `flow.exporter` (exports re-sent from another address).
   OUT: the `ark-ingest --tests` stdout; its final `ark-ingest flows:` counters are checked where truth.json
   has expectations (sFlow unknown records/samples).
 
@@ -13,6 +14,7 @@ src/dst and in/out values swapped), with `<field>Cnt` = number of values.
 """
 import ipaddress
 import json
+import os
 import sys
 
 EXPORTER = {'netflow1': '192.0.2.5', 'netflow5': '192.0.2.1', 'netflow7': '192.0.2.6', 'netflow9': '192.0.2.2',
@@ -35,7 +37,7 @@ def norm(leaf, v):
 def flow_fields(kind, f, rev, domain=None):
     """Expected `flow` object (db leaf -> sorted values) for flow f merged with its reverse half."""
     kk = {'ipfix-tcp': 'ipfix', 'ipfix-sctp': 'ipfix'}.get(kind, kind)
-    out = {'exporterIp': {EXPORTER[kind]}}
+    out = {'exporterIp': {os.environ.get('VERIFY_EXPORTER', EXPORTER[kind])}}
     d = domain if domain is not None else DOMAIN.get(kind)
     if d:
         out['domainId'] = {d}
