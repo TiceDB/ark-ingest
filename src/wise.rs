@@ -12,7 +12,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -164,12 +164,8 @@ pub fn init(cfg: &Config) -> Result<(), String> {
         None => format!("http://{}:{}", r.str("wiseHost", Some("127.0.0.1")).unwrap_or_default(), r.int("wisePort", 8081, 1, 0xffff)),
     };
     let types = load_types(cfg)?;
-    let exclude_domains = r
-        .str_list("wiseExcludeDomains", Some(".in-addr.arpa;.ip6.arpa"))
-        .unwrap_or_default()
-        .into_iter()
-        .map(|s| s.into_bytes())
-        .collect();
+    let exclude_domains =
+        r.str_list("wiseExcludeDomains", Some(".in-addr.arpa;.ip6.arpa")).unwrap_or_default().into_iter().map(|s| s.into_bytes()).collect();
     let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(timeout)).max_idle_connections_per_host(max_conns).build();
     let w = Arc::new(Wise {
         types,
@@ -180,19 +176,7 @@ pub fn init(cfg: &Config) -> Result<(), String> {
         cache_secs,
         max_hold: Duration::from_secs(max_hold),
         base_url,
-        state: Mutex::new(State {
-            items: (0..TYPE_SIZE).map(|_| HashMap::new()).collect(),
-            lru: (0..TYPE_SIZE).map(|_| VecDeque::new()).collect(),
-            lru_count: vec![0; TYPE_SIZE],
-            seq: 0,
-            cur: Request::new(),
-            last_flush: Instant::now(),
-            maps: Vec::new(),
-            get_uri: "/get?ver=2".into(),
-            shards: Vec::new(),
-            stats: [[0; 5]; TYPE_SIZE],
-            inflight: 0,
-        }),
+        state: Mutex::new(State::new()),
         jobs: Mutex::new(VecDeque::new()),
         jobs_cv: Condvar::new(),
         agent,
@@ -232,14 +216,8 @@ fn load_types(cfg: &Config) -> Result<Vec<WType>, String> {
     types[TYPE_EMAIL].fields.extend(by_db("email.dst"));
     types[TYPE_JA3].fields.extend(by_db("tls.ja3"));
     for key in cfg.raw.section_keys("wise-types") {
-        let values: Vec<String> = cfg
-            .raw
-            .section_str("wise-types", &key)
-            .unwrap_or_default()
-            .split(';')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
+        let values: Vec<String> =
+            cfg.raw.section_str("wise-types", &key).unwrap_or_default().split(';').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
         let t = match key.as_str() {
             "ip" => TYPE_IP,
             "url" => TYPE_URL,
@@ -275,6 +253,48 @@ fn load_types(cfg: &Config) -> Result<Vec<WType>, String> {
         }
     }
     Ok(types)
+}
+
+impl State {
+    fn new() -> State {
+        State {
+            items: (0..TYPE_SIZE).map(|_| HashMap::new()).collect(),
+            lru: (0..TYPE_SIZE).map(|_| VecDeque::new()).collect(),
+            lru_count: vec![0; TYPE_SIZE],
+            seq: 0,
+            cur: Request::new(),
+            last_flush: Instant::now(),
+            maps: Vec::new(),
+            get_uri: "/get?ver=2".into(),
+            shards: Vec::new(),
+            stats: [[0; 5]; TYPE_SIZE],
+            inflight: 0,
+        }
+    }
+}
+
+/// Decode a WISE reply of `n` items with a client that has no server, threads or types (fuzzing).
+/// The field registry must be installed. Returns the number of decoded items.
+#[doc(hidden)]
+pub fn decode_reply_standalone(n: usize, data: &[u8]) -> Result<usize, String> {
+    static BARE: OnceLock<Wise> = OnceLock::new();
+    let w = BARE.get_or_init(|| Wise {
+        types: Vec::new(),
+        exclude_domains: Vec::new(),
+        tcp_tuple: false,
+        udp_tuple: false,
+        max_cache: 1,
+        cache_secs: 1,
+        max_hold: Duration::from_secs(1),
+        base_url: String::new(),
+        state: Mutex::new(State::new()),
+        jobs: Mutex::new(VecDeque::new()),
+        jobs_cv: Condvar::new(),
+        agent: ureq::AgentBuilder::new().build(),
+        failed_lookups: AtomicU64::new(0),
+        retries: AtomicU64::new(0),
+    });
+    w.decode_reply(n, data).map(|v| v.len())
 }
 
 impl Wise {
@@ -336,7 +356,16 @@ impl Wise {
 
     // ---- lookups (packet thread) ---------------------------------------------------------
 
-    fn lookup(&self, st: &mut State, run: &mut Vec<(Arc<FieldOps>, Option<Target>)>, shard: usize, s: &mut Session, value: &[u8], t: usize, mpos: Option<Target>) {
+    fn lookup(
+        &self,
+        st: &mut State,
+        run: &mut Vec<(Arc<FieldOps>, Option<Target>)>,
+        shard: usize,
+        s: &mut Session,
+        value: &[u8],
+        t: usize,
+        mpos: Option<Target>,
+    ) {
         if value.is_empty() {
             return;
         }
@@ -400,7 +429,15 @@ impl Wise {
         st.cur.items.push((t, value.to_vec()));
     }
 
-    fn lookup_ip(&self, st: &mut State, run: &mut Vec<(Arc<FieldOps>, Option<Target>)>, shard: usize, s: &mut Session, ip: &[u8; 16], mpos: Option<Target>) {
+    fn lookup_ip(
+        &self,
+        st: &mut State,
+        run: &mut Vec<(Arc<FieldOps>, Option<Target>)>,
+        shard: usize,
+        s: &mut Session,
+        ip: &[u8; 16],
+        mpos: Option<Target>,
+    ) {
         let v = ip_text(ip);
         self.lookup(st, run, shard, s, v.as_bytes(), TYPE_IP, mpos);
     }
@@ -453,7 +490,15 @@ impl Wise {
         Some((TYPE_DOMAIN, d))
     }
 
-    fn lookup_domain(&self, st: &mut State, run: &mut Vec<(Arc<FieldOps>, Option<Target>)>, shard: usize, s: &mut Session, domain: &[u8], mpos: Option<Target>) {
+    fn lookup_domain(
+        &self,
+        st: &mut State,
+        run: &mut Vec<(Arc<FieldOps>, Option<Target>)>,
+        shard: usize,
+        s: &mut Session,
+        domain: &[u8],
+        mpos: Option<Target>,
+    ) {
         if let Some((t, d)) = self.norm_domain(domain) {
             self.lookup(st, run, shard, s, d, t, mpos);
         }
@@ -475,11 +520,30 @@ impl Wise {
         u
     }
 
-    fn lookup_url(&self, st: &mut State, run: &mut Vec<(Arc<FieldOps>, Option<Target>)>, shard: usize, s: &mut Session, url: &[u8], mpos: Option<Target>) {
+    fn lookup_url(
+        &self,
+        st: &mut State,
+        run: &mut Vec<(Arc<FieldOps>, Option<Target>)>,
+        shard: usize,
+        s: &mut Session,
+        url: &[u8],
+        mpos: Option<Target>,
+    ) {
         self.lookup(st, run, shard, s, Self::norm_url(url), TYPE_URL, mpos);
     }
 
-    fn lookup_str(&self, st: &mut State, run: &mut Vec<(Arc<FieldOps>, Option<Target>)>, shard: usize, s: &mut Session, v: &[u8], t: usize, mpos: Option<Target>, hash: bool, uw: Option<&str>) {
+    fn lookup_str(
+        &self,
+        st: &mut State,
+        run: &mut Vec<(Arc<FieldOps>, Option<Target>)>,
+        shard: usize,
+        s: &mut Session,
+        v: &[u8],
+        t: usize,
+        mpos: Option<Target>,
+        hash: bool,
+        uw: Option<&str>,
+    ) {
         if t == TYPE_DOMAIN {
             self.lookup_domain(st, run, shard, s, v, mpos);
         } else if t == TYPE_URL && hash {
@@ -536,12 +600,16 @@ impl Wise {
                                 Some(FieldVal::IntHash(h)) => {
                                     vals = h
                                         .iter()
-                                        .map(|x| (if ftype == FieldType::IntGHash { x.to_string() } else { (*x as u32).to_string() }.into_bytes(), None))
+                                        .map(|x| {
+                                            (if ftype == FieldType::IntGHash { x.to_string() } else { (*x as u32).to_string() }.into_bytes(), None)
+                                        })
                                         .collect()
                                 }
                                 Some(FieldVal::Float(f)) => vals = vec![(format!("{:.6}", f).into_bytes(), None)],
                                 Some(FieldVal::FloatArray(a)) => vals = a.iter().map(|f| (format!("{:.6}", f).into_bytes(), None)).collect(),
-                                Some(FieldVal::FloatGHash(h)) => vals = h.iter().map(|f| (format!("{:.6}", f32::from_bits(*f)).into_bytes(), None)).collect(),
+                                Some(FieldVal::FloatGHash(h)) => {
+                                    vals = h.iter().map(|f| (format!("{:.6}", f32::from_bits(*f)).into_bytes(), None)).collect()
+                                }
                                 Some(FieldVal::Ip(a)) => {
                                     ips.push(*a);
                                     vals = Vec::new();
@@ -552,7 +620,9 @@ impl Wise {
                                 }
                                 Some(FieldVal::Str(x)) => vals = vec![(x.clone(), None)],
                                 Some(FieldVal::StrArray(a)) => vals = a.iter().map(|x| (x.clone(), None)).collect(),
-                                Some(FieldVal::StrHash(h)) => vals = h.keys().map(|k| (k.clone(), s.string_uw(id, k).map(|u| u.to_string()))).collect(),
+                                Some(FieldVal::StrHash(h)) => {
+                                    vals = h.keys().map(|k| (k.clone(), s.string_uw(id, k).map(|u| u.to_string()))).collect()
+                                }
                                 Some(FieldVal::StrGHash(h)) => vals = h.iter().map(|x| (x.clone(), None)).collect(),
                                 Some(FieldVal::Object(_)) => continue,
                             }
@@ -578,7 +648,8 @@ impl Wise {
                 let pid = reg.protocol;
                 if let Some(FieldVal::StrHash(h)) = s.field(pid).map(|f| &f.val) {
                     let protos: Vec<String> = h.keys().map(|k| String::from_utf8_lossy(k).into_owned()).collect();
-                    let mut v = format!("{};{};{};{};{};{}", s.first_packet.sec, protos.join(","), ip_text(&s.addr1), s.port1, ip_text(&s.addr2), s.port2);
+                    let mut v =
+                        format!("{};{};{};{};{};{}", s.first_packet.sec, protos.join(","), ip_text(&s.addr1), s.port1, ip_text(&s.addr2), s.port2);
                     v.truncate(999);
                     self.lookup(st, &mut run, shard, s, v.as_bytes(), TYPE_TUPLE, None);
                 }
@@ -665,7 +736,11 @@ impl Wise {
                 Err(e) => e,
             };
             if req.created.elapsed() >= self.max_hold {
-                println!("ERROR - WISE request of {} items failed for {:?} (wiseMaxHold): {err}; sessions are saved with tag wise-failed", req.items.len(), self.max_hold);
+                println!(
+                    "ERROR - WISE request of {} items failed for {:?} (wiseMaxHold): {err}; sessions are saved with tag wise-failed",
+                    req.items.len(),
+                    self.max_hold
+                );
                 self.fail(&req);
                 return;
             }
@@ -773,7 +848,8 @@ impl Wise {
                             return Err("Too many unique wise hashes".into());
                         }
                         st.maps.push((hash, Vec::new()));
-                        let hs: Vec<String> = st.maps.iter().filter(|m| m.0 != [0u8; 32]).map(|m| String::from_utf8_lossy(&m.0).into_owned()).collect();
+                        let hs: Vec<String> =
+                            st.maps.iter().filter(|m| m.0 != [0u8; 32]).map(|m| String::from_utf8_lossy(&m.0).into_owned()).collect();
                         st.get_uri = format!("/get?ver=2&hashes={}", hs.join(","));
                         st.maps.len() - 1
                     }
@@ -886,7 +962,9 @@ impl Wise {
                     Target::Internal(i) if i.itype() == IType::Str => {
                         let m = i.name();
                         let v = match i {
-                            Internal::CommunityId => doc.pointer("/network/community_id").and_then(|v| v.as_str()).map(|c| c.trim_start_matches("1:").to_string()),
+                            Internal::CommunityId => {
+                                doc.pointer("/network/community_id").and_then(|v| v.as_str()).map(|c| c.trim_start_matches("1:").to_string())
+                            }
                             Internal::DstIpPort => dst_ip.as_ref().map(|ip| {
                                 let port = doc.pointer("/destination/port").and_then(|v| v.as_u64()).unwrap_or(0);
                                 if ip.contains(':') { format!("{ip}.{port}") } else { format!("{ip}:{port}") }
@@ -1009,7 +1087,8 @@ impl Wise {
             let next = items.get(i + 1).map_or(0, |x| x.1.len().min(0xffff) + 16);
             if n == MAX_REQUEST_ITEMS || buf.len() + next > REQ_BUF || i + 1 == items.len() {
                 let uri = self.state.lock().unwrap().get_uri.clone();
-                let r = self.agent.post(&self.url(&uri)).set("Content-Type", "application/octet-stream").send_bytes(&buf).map_err(|e| e.to_string())?;
+                let r =
+                    self.agent.post(&self.url(&uri)).set("Content-Type", "application/octet-stream").send_bytes(&buf).map_err(|e| e.to_string())?;
                 let mut data = Vec::new();
                 std::io::Read::read_to_end(&mut r.into_reader(), &mut data).map_err(|e| e.to_string())?;
                 out.extend(self.decode_reply(n, &data)?);
