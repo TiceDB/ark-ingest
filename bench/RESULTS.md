@@ -249,3 +249,14 @@ An earlier, less loaded round (load ~2.5) gave GIL single 317.5 s and per-shard 
   (+1.8%) and +14 MB.
 - **Variant mp** (upstream throttle off) changes nothing material at maxStreams=1.5M except bulk.pcap, where
   upstream t1 drops from 7.7 s to 3.6 s (dryrun) and both tools emit 8 docs instead of 48.
+
+## 7. Hostile Elasticsearch (bench/ES-STRESS.md, 2026-11-22)
+`bench/es-stress.sh`: scan + mixed into a temporary ES 8.15 under baseline, starved (512 MB heap, 0.5 CPU, write
+queue 10), docker restart mid-ingest, toxiproxy (2 s latency, connection resets, 20 s blackhole), forced disk
+flood-stage block, index write block (403), and mapping conflicts. ark-ingest: 0 lost, 0 duplicated, exit 0 in every
+transient scenario, ids identical to its clean run; mapping conflicts → exit 4 with exactly the rejected docs
+(1,000 / 560) in the dead-letter file. Upstream: exit 0 in every run, silent loss in 12 of 14 (starved 98% / 86%,
+restart 95% / 90%, flood stage 97% / 85% with no log line at all, baseline scan 8.8% on a healthy ES). Fixed on the
+way: es-sink dead-lettered docs hitting a 403 read-only/write block (ES 7 / OpenSearch flood stage); now retried.
+Regression guard without docker: `tests/es_chaos.rs` (fake ES injecting 429/503/502, timeouts, resets, partial
+item failures, garbage replies, read-only blocks; mapping errors → exit 4 + dead letters checked).
