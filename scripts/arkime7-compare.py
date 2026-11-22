@@ -2,6 +2,9 @@
 """Row-level comparison of two Arkime 7 sessions stores written by upstream dev7 capture and ark-ingest.
 
   scripts/arkime7-compare.py --ch http://localhost:18123 --es http://localhost:19200 A B [--db arkime] [--ignore REGEX]
+  scripts/arkime7-compare.py --ch URL --pg-a postgres://... --pg-b postgres://... [--pg-prefix arkime_] A B
+
+With --pg-a/--pg-b the files docs come from the Postgres cluster dbs (dbUrl=postgres://, `<pg-prefix>files`).
 
 A and B are prefixes (without `_`): ClickHouse table `<db>.<P>_sessions3` and ES `<P>_files`.
 Sessions are matched by (ipProtocol, firstPacket, source ip:port, destination ip:port, segmentCnt).
@@ -29,6 +32,26 @@ def ch_rows(ch, db, prefix):
 def es_files(es, prefix):
     with urllib.request.urlopen(f"{es}/{prefix}_files/_search?size=10000") as r:
         return {h["_source"]["num"]: h["_source"] for h in json.load(r)["hits"]["hits"]}
+
+
+def pg_files(url, prefix):
+    import subprocess
+    out = subprocess.run(["psql", url, "-At", "-c", f"SELECT doc::text FROM {prefix}files"],
+                         check=True, capture_output=True, text=True).stdout
+    docs = [json.loads(l) for l in out.splitlines() if l.strip()]
+    return {d["num"]: d for d in docs}
+
+
+def file_labels(files):
+    # several files docs of one name (dev7: one per pcapng section) are told apart by num order
+    by_name = {}
+    for n in sorted(files):
+        by_name.setdefault(files[n]["name"], []).append(n)
+    lab = {}
+    for name, nums in by_name.items():
+        for i, n in enumerate(nums):
+            lab[n] = name if len(nums) == 1 else f"{name}#{i}"
+    return lab
 
 
 def flat(d, p=""):
@@ -64,28 +87,36 @@ def main():
     ap.add_argument("--ch", default="http://localhost:18123")
     ap.add_argument("--es", default="http://localhost:19200")
     ap.add_argument("--db", default="arkime")
+    ap.add_argument("--pg-a")
+    ap.add_argument("--pg-b")
+    ap.add_argument("--pg-prefix", default="arkime_")
     ap.add_argument("--show", type=int, default=3, help="examples per differing field")
     ap.add_argument("--ignore", help="regex of fields not compared (e.g. fields only newer parsers set)")
     args = ap.parse_args()
     ignore = re.compile(args.ignore) if args.ignore else None
     ignored = Counter()
 
-    fa, fb = es_files(args.es, args.a), es_files(args.es, args.b)
-    names_a = {n: f["name"] for n, f in fa.items()}
-    names_b = {n: f["name"] for n, f in fb.items()}
+    if args.pg_a:
+        fa, fb = pg_files(args.pg_a, args.pg_prefix), pg_files(args.pg_b, args.pg_prefix)
+    else:
+        fa, fb = es_files(args.es, args.a), es_files(args.es, args.b)
+    names_a, names_b = file_labels(fa), file_labels(fb)
     fdiff = Counter()
-    by_name_b = {f["name"]: f for f in fb.values()}
-    for f in fa.values():
-        g = by_name_b.get(f["name"])
+    by_name_b = {names_b[n]: f for n, f in fb.items()}
+    if len(fa) != len(fb):
+        fdiff["file_count"] += 1
+    for n, f in fa.items():
+        g = by_name_b.get(names_a[n])
         if g is None:
             fdiff["missing_file"] += 1
+            print(f"files only in a: {names_a[n]}")
             continue
         for k in set(f) | set(g):
             if k in ("num", "startTimestamp", "finishTimestamp"):
                 continue
             if f.get(k) != g.get(k):
                 fdiff[k] += 1
-                print(f"files diff {f['name']} {k}: {f.get(k)!r} vs {g.get(k)!r}")
+                print(f"files diff {names_a[n]} {k}: {f.get(k)!r} vs {g.get(k)!r}")
     print(f"files_a {len(fa)} files_b {len(fb)} files_with_interfaceOffsets_a "
           f"{sum('interfaceOffsets' in f for f in fa.values())} b {sum('interfaceOffsets' in f for f in fb.values())}")
 

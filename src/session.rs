@@ -37,13 +37,15 @@ impl std::fmt::Debug for SessionId {
 
 /// 128-bit fingerprint of (session table, session id): the session table key, the shard selector and
 /// the spill-file identity. Fixed seeds, so it is the same in every run.
-pub fn session_fp(ses: SesType, id: &SessionId) -> [u64; 2] {
+pub fn session_fp(mp: MProto, id: &SessionId) -> [u64; 2] {
+    // Arkime 6 keeps one session table per SesType, dev7 one per mProtocol
+    let table = if crate::config::arkime7() { 0x80 | mp as u8 } else { mp.ses() as u8 };
     use std::hash::{BuildHasher, Hasher};
     let mut a = ahash::RandomState::with_seeds(0x41726b69, 0x6d65_5275, 0x7374_2121, 0x0102_0304).build_hasher();
     let mut b =
         ahash::RandomState::with_seeds(0x9e37_79b9_7f4a_7c15, 0xbf58_476d_1ce4_e5b9, 0x94d0_49bb_1331_11eb, 0x2545_f491_4f6c_dd1d).build_hasher();
     for h in [&mut a, &mut b] {
-        h.write_u8(ses as u8);
+        h.write_u8(table);
         h.write(id.as_bytes());
     }
     [a.finish(), b.finish()]
@@ -138,6 +140,17 @@ pub fn create_session_id(cfg: &Config, p: &Packet) -> SessionId {
             b[1] = mp;
             let src = if p.at(po + 7) == 1 { po + 24 } else { po + 14 };
             b[2..6].copy_from_slice(&arr::<4>(p, src));
+            SessionId(b)
+        }
+        // dev7: igmp/pim per address pair, the layer 2 ones per MAC pair
+        MProto::Igmp | MProto::Pim if crate::config::arkime7() => ip_id([0, 0], [0, 0]),
+        MProto::Lldp | MProto::Xid | MProto::Esis | MProto::Isis if crate::config::arkime7() => {
+            b[0] = 16;
+            let eo = m.ether_offset as usize;
+            let avail = (m.pktlen as i32 - eo as i32).clamp(0, 12) as usize;
+            for i in 0..avail {
+                b[1 + i] = p.at(eo + i);
+            }
             SessionId(b)
         }
         MProto::Igmp | MProto::Pim | MProto::Lldp | MProto::Xid | MProto::Esis | MProto::Isis => {

@@ -12,7 +12,8 @@ scripts/all-oracles.sh          # ALL PASS on edbd401
   python        35/35 files                        4657/4657 values  (also PYOPTS="-o pythonMode=per-shard -o packetThreads=2|4")
   filenameops   12/12 files                         1926/1926 values
   magic        219/219 files                       93006/93006 values (magicMode=libmagic|libmagicnotext|both)
-cargo test --release            # all pass (194 lib tests + integration tests)
+  arkime7      200/200 files   927/927 sessions   56365/56365 values (arkimeVersion=7 vs dev7 b4ebe088a goldens)
+cargo test --release            # all pass (212 lib tests + integration tests; tests/sinks.rs with ES/ClickHouse/Postgres)
 (cd crates/coordinator && cargo test --release)   # all pass (needs Postgres; ES for delete tests: ARKCOORD_TEST_ES)
 ```
 
@@ -216,6 +217,23 @@ cargo test --release            # all pass (194 lib tests + integration tests)
   ES sessions index); schema 90 vs 86 `interfaceOffsets`; Kafka 3.9 (KRaft) `bulk`/`bulk1`/`doc`, two runs:
   every `_id` exactly once per run, message key = `_id` of its first doc.
 
+## Arkime 7: Postgres cluster db, dbPrefix, per-section files docs, parser profile (docs/OUTPUTS.md): done
+- `dbUrl=postgres://` (dev7 #4430, `src/pgdb.rs`): files, stats, dstats, fields, sequence in Postgres with
+  dev7's tables/statements; `dbPrefix`/`sessionsDbPrefix`/`dbUrl`/`sessionsDbUrl` as dev7 config.c.
+- Multi-section pcapng in place at schema >= 88: one files doc per section (dev7 reader slots, incl. the
+  per-slot close-update accounting); IDBs after packets in place too.
+- `arkimeVersion=7`: dev7 capture behaviour (parsers, classifiers, per-mProtocol session tables, igmp/pim/l2
+  session ids, TCP without handshake, IPv6 reassembly and fragment overlap rules, field docs).
+- Verified against dev7 capture b4ebe088a (built with libpq): `scripts/all-oracles.sh arkime7` 200/200 files,
+  927/927 sessions, 56365/56365 values (198 corpus pcaps + `oracle/arkime7/pcap` ip6/overlapping fragment
+  cases; goldens `oracle/arkime7/gen-goldens.sh`) while the Arkime 6 suites stay 100%. Postgres (18) + ClickHouse
+  (26.3), both captures on the corpus plus generated 2-interface, 3-section and IDB-after-packet pcapng (201
+  inputs, 202 files docs, 880 sessions): `scripts/arkime7-pg-compare.py` table schemas, files docs (per-section,
+  `interfaceOffsets`, close updates, row versions), sequence and 863/863 field docs identical;
+  `scripts/arkime7-compare.py --pg-a/--pg-b` 880/880 ClickHouse sessions identical with fileId/packetPos
+  resolved through the Postgres files docs. dev7 itself drops the droppable file close updates queued behind
+  a fresh fields table's ~860 writes (the comparison warms the tables first); ark-ingest never drops them.
+
 ## Benchmark (bench/RESULTS.md, bench/NOTES.md)
 2-core ARM box, same config for both tools. Parse only (`--dryrun`, 1 thread): scan 4.4 vs 9.1 s, mixed 12.2 vs
 16.9 s, bulk 2.4 vs 7.7 s; peak RSS ~10x lower (scan 339 MB vs 3.3 GB). scan5 (2.5M flows): ours 22.4 s at
@@ -239,8 +257,9 @@ Engine / scaling
   or `4` = 197/198 files, only `arkime_synthetic` differs; mixed.pcap); why, and what an exact implementation
   would need: DEVIATIONS.md, "Timeout sweep caps with several shards".
 Outputs / targets
-- Arkime 7: Postgres as the cluster db (`dbUrl=postgres://`), `dbPrefix`, per-section files docs for
-  multi-section pcapng (rewritten instead); dev7 parser additions are not ported (Arkime 6 parsers).
+- Arkime 7 profile: dev7's raw UTF-8 DNS labels (kept unescaped when visible, `dns:raw-utf8`, mDNS/LLMNR
+  rules) are not ported (no corpus or generated case); the Postgres client has no TLS; the lease worker
+  needs an Elasticsearch cluster db and still rewrites multi-section pcapng.
 Viewer at thousands of nodes (stock viewer, no code change)
 - `/api/dstats` Total/Average fails (`max_result_window`), Parliament lists only 1000 nodes, the retention
   column is 0 (aggregates unlocked files only, 1000 nodes); use `hide=old` and Grafana (docs/DEPLOY.md §4).

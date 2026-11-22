@@ -176,6 +176,16 @@ fn classify(s: &mut Session, d: &[u8], _w: usize, _uw: &'static str) {
     if d.len() < 16 || d[0] != 5 || d[1] != 0 || d[2] > 19 {
         return;
     }
+    if crate::config::arkime7() {
+        // dev7: byte 4 is the data representation (integer order / char set 0 or 1), frag_length >= 16
+        if d[4] & 0xee != 0 {
+            return;
+        }
+        let frag_len = if d[4] & 0x10 != 0 { u16::from_le_bytes([d[8], d[9]]) } else { u16::from_be_bytes([d[8], d[9]]) };
+        if frag_len < 16 {
+            return;
+        }
+    }
     if s.has_protocol("dcerpc") {
         return;
     }

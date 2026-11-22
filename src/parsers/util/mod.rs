@@ -8,6 +8,7 @@ pub mod http_parser;
 pub mod magic;
 pub mod ntlm;
 pub mod oids;
+pub mod oids_ln;
 pub mod tls_cipher;
 
 #[cfg(test)]

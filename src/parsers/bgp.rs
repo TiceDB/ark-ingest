@@ -46,7 +46,8 @@ fn pq_cb(s: &mut Session, _uw: u64) {
 
 pub fn init(c: &mut ParserInit) {
     crate::spill::register_parser::<Bgp>();
-    c.port("bgp", "", 179, PORT_TCP_DST, classify);
+    // dev7 classifies either direction
+    c.port("bgp", "", 179, if c.cfg.arkime7 { super::PORT_TCP } else { PORT_TCP_DST }, classify);
     let pq = c.pq_alloc(10, pq_cb);
     let typ = c.fields.define("bgp", "uptermfield", "bgp.type", "Type", "bgp.type", "BGP Type field", FieldType::StrGHash, 0);
     let _ = ST.set((typ, pq));

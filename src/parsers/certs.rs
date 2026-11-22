@@ -16,6 +16,7 @@ use super::ParserInit;
 use super::util::asn1;
 use super::util::asn1::Bsb;
 use super::util::oids::oid_short_name;
+use super::util::oids_ln::{curve_bits, oid_long_name};
 use crate::field::{flags, FieldId, FieldObject, FieldType};
 use crate::json::js0n_str;
 use crate::session::Session;
@@ -56,6 +57,33 @@ pub struct CertsInfo {
     public_algorithm: Option<crate::spill::with::StaticStr>,
     #[serde(with = "crate::spill::with::opt_static_str")]
     curve: Option<crate::spill::with::StaticStr>,
+    /// Arkime 7 (dev7 certs.c) additions, written only when `v7`.
+    v7: bool,
+    #[serde(with = "crate::spill::with::opt_static_str")]
+    signature_algorithm: Option<crate::spill::with::StaticStr>,
+    sha256: String,
+    version: u8,
+    key_length: u32,
+    exponent: u64,
+    path_len: i16,
+    alt_email: Vec<CStr>,
+    alt_uri: Vec<CStr>,
+    alt_ip: Vec<CStr>,
+}
+
+/// dev7: big CA certs have a few hundred alt names, subjects a handful of names
+const CERT_MAX_ALT_NAMES: usize = 256;
+const CERT_MAX_NAMES: usize = 16;
+
+/// dev7 certinfo_room: false (and the session tagged) once a list is full.
+fn room(s: Option<&mut Session>, l: &[CStr], max: usize) -> bool {
+    if l.len() < max {
+        return true;
+    }
+    if let Some(s) = s {
+        s.add_tag("cert-too-many-names");
+    }
+    false
 }
 
 /// g_strndup: at most `n` bytes, stopping at NUL.
@@ -95,6 +123,21 @@ impl CertsInfo {
         if let Some(c) = self.curve {
             out.extend_from_slice(format!("\"curve\":\"{c}\",").as_bytes());
         }
+        if self.v7 {
+            if let Some(a) = self.signature_algorithm {
+                out.extend_from_slice(format!("\"signatureAlgorithm\":\"{a}\",").as_bytes());
+            }
+            out.extend_from_slice(format!("\"sha256\":\"{}\",\"version\":{},", self.sha256, self.version).as_bytes());
+            if self.key_length != 0 {
+                out.extend_from_slice(format!("\"keyLength\":{},", self.key_length).as_bytes());
+            }
+            if self.exponent != 0 {
+                out.extend_from_slice(format!("\"exponent\":{},", self.exponent).as_bytes());
+            }
+            if self.path_len >= 0 {
+                out.extend_from_slice(format!("\"pathLen\":{},", self.path_len).as_bytes());
+            }
+        }
         Self::save_list(out, "issuerCN", &self.issuer.common_name);
         Self::save_list(out, "issuerON", &self.issuer.org_name);
         Self::save_list(out, "issuerOU", &self.issuer.org_unit);
@@ -110,6 +153,9 @@ impl CertsInfo {
             out.extend_from_slice(format!("\"altCnt\":{},", self.alt.len()).as_bytes());
         }
         Self::save_list(out, "alt", &self.alt);
+        Self::save_list(out, "altEmail", &self.alt_email);
+        Self::save_list(out, "altUri", &self.alt_uri);
+        Self::save_list(out, "altIp", &self.alt_ip);
         let nb = self.not_before as i64;
         let na = self.not_after as i64;
         out.extend_from_slice(format!("\"notBefore\":{},", nb.wrapping_mul(1000)).as_bytes());
@@ -207,6 +253,85 @@ fn key_usage(ci: &mut CertsInfo, b: &mut Bsb) {
     }
 }
 
+/// dev7 certinfo_basic_constraints: cA and pathLenConstraint.
+fn basic_constraints(ci: &mut CertsInfo, b: &mut Bsb) {
+    // optional critical BOOLEAN, then OCTET STRING wrapping SEQUENCE { cA BOOLEAN DEFAULT FALSE, pathLenConstraint INTEGER OPTIONAL }
+    let mut t = get_tlv(b);
+    if t.is_some_and(|x| x.tag == 1) {
+        t = get_tlv(b);
+    }
+    let Some(t) = t.filter(|t| t.tag == 4) else { return };
+    let Some(t) = get_tlv(&mut Bsb::new(t.value)).filter(|t| t.pc != 0) else { return };
+    let mut sb = Bsb::new(t.value);
+    while sb.remaining() >= 2 {
+        let Some(v) = get_tlv(&mut sb) else { return };
+        // a cA BOOLEAN (basicConstraintsCA) isn't saved
+        if !(v.tag == 1 && v.value.len() == 1 && v.value[0] != 0) && v.tag == 2 && (1..=2).contains(&v.value.len()) {
+            ci.path_len = if v.value.len() == 1 { v.value[0] as i16 } else { (((v.value[0] as u16) << 8) | v.value[1] as u16) as i16 };
+        }
+    }
+}
+
+/// dev7 certinfo_alt_add.
+fn alt_add(s: &mut Session, l: &mut Vec<CStr>, v: &[u8]) {
+    if room(Some(s), l, CERT_MAX_ALT_NAMES) {
+        l.push(CStr { s: strndup(v), utf8: true });
+    }
+}
+
+/// dev7 certinfo_alt_names: GeneralName choices are context specific tags inside the subjectAltName.
+fn alt_names7(s: &mut Session, ci: &mut CertsInfo, b: &mut Bsb, last_oid: &mut String, depth: u32, in_san: bool) {
+    if depth > 20 {
+        return;
+    }
+    while b.remaining() >= 2 {
+        let cls = b.work()[0] & 0xc0;
+        let Some(t) = get_tlv(b) else { return };
+        if t.pc != 0 {
+            alt_names7(s, ci, &mut Bsb::new(t.value), last_oid, depth + 1, in_san);
+        } else if !in_san && cls == 0 && t.tag == 6 {
+            *last_oid = asn1::decode_oid(t.value, 100);
+            if last_oid == "2.5.29.15" {
+                key_usage(ci, b);
+            }
+            if last_oid == "2.5.29.19" {
+                basic_constraints(ci, b);
+            }
+            if last_oid != "2.5.29.17" {
+                last_oid.clear();
+            }
+        } else if !in_san && !last_oid.is_empty() && t.tag == 4 {
+            alt_names7(s, ci, &mut Bsb::new(t.value), last_oid, depth + 1, true);
+            return;
+        } else if in_san && cls == 0x80 && t.tag == 2 {
+            if !utf8_validate(t.value) {
+                s.add_tag("bad-altname");
+            } else if room(Some(s), &ci.alt, CERT_MAX_ALT_NAMES) {
+                ci.alt.push(CStr { s: ascii_strdown(t.value), utf8: true });
+            }
+        } else if in_san && cls == 0x80 && (t.tag == 1 || t.tag == 6) {
+            // rfc822Name and uniformResourceIdentifier
+            if utf8_validate(t.value) {
+                let mut l = std::mem::take(if t.tag == 1 { &mut ci.alt_email } else { &mut ci.alt_uri });
+                alt_add(s, &mut l, t.value);
+                *(if t.tag == 1 { &mut ci.alt_email } else { &mut ci.alt_uri }) = l;
+            }
+        } else if in_san && cls == 0x80 && t.tag == 7 && (t.value.len() == 4 || t.value.len() == 16) {
+            let ip = if t.value.len() == 4 {
+                std::net::Ipv4Addr::new(t.value[0], t.value[1], t.value[2], t.value[3]).to_string()
+            } else {
+                let mut a = [0u8; 16];
+                a.copy_from_slice(t.value);
+                std::net::Ipv6Addr::from(a).to_string()
+            };
+            let mut l = std::mem::take(&mut ci.alt_ip);
+            alt_add(s, &mut l, ip.as_bytes());
+            ci.alt_ip = l;
+        }
+    }
+    last_oid.clear();
+}
+
 fn alt_names(s: &mut Session, ci: &mut CertsInfo, b: &mut Bsb, last_oid: &mut String, depth: u32) {
     if depth > 20 {
         return;
@@ -241,18 +366,31 @@ fn alt_names(s: &mut Session, ci: &mut CertsInfo, b: &mut Bsb, last_oid: &mut St
     last_oid.clear();
 }
 
-fn process_depth(cn: &mut CertName, b: &mut Bsb, depth: u32) {
+fn process_depth(mut s: Option<&mut Session>, cn: &mut CertName, b: &mut Bsb, depth: u32) {
     let mut last_oid = String::new();
+    let v7 = s.is_some();
     if depth > 20 {
         return;
     }
     while b.remaining() > 0 {
         let Some(t) = get_tlv(b) else { return };
         if t.pc != 0 {
-            process_depth(cn, &mut Bsb::new(t.value), depth + 1);
+            process_depth(s.as_deref_mut(), cn, &mut Bsb::new(t.value), depth + 1);
         } else if t.tag == 6 {
             last_oid = asn1::decode_oid(t.value, 1000);
         } else if !last_oid.is_empty() && (t.tag == 20 || t.tag == 19 || t.tag == 12) {
+            // dev7 caps each name list
+            if v7 {
+                let l = match last_oid.as_str() {
+                    "2.5.4.3" => &cn.common_name,
+                    "2.5.4.10" => &cn.org_name,
+                    "2.5.4.11" => &cn.org_unit,
+                    _ => continue,
+                };
+                if !room(s.as_deref_mut(), l, CERT_MAX_NAMES) {
+                    continue;
+                }
+            }
             match last_oid.as_str() {
                 "2.5.4.3" => {
                     let utf8 = t.tag == 12 && utf8_validate(t.value);
@@ -293,9 +431,54 @@ fn process_publickey(ci: &mut CertsInfo, data: &[u8]) {
             Some(c) if tb.not_error() && c.value.len() <= 12 => {
                 let oid = asn1::decode_oid(c.value, 1000);
                 ci.curve = Some(oid_short_name(&oid).unwrap_or("unknown"));
+                if ci.v7
+                    && oid_short_name(&oid).is_some()
+                    && let Some(bits) = curve_bits(&oid)
+                {
+                    ci.key_length = bits;
+                }
             }
             _ => ci.curve = Some("corrupt"),
         }
+        return;
+    }
+    if !ci.v7 {
+        return;
+    }
+    match sn {
+        Some("ED25519") => ci.key_length = 256,
+        Some("ED448") => ci.key_length = 456,
+        Some("rsaEncryption") => {
+            // subjectPublicKey BIT STRING { 0 unused bits, SEQUENCE { modulus INTEGER, publicExponent INTEGER } }
+            let Some(v) = get_tlv(&mut b) else { return };
+            if b.is_error() || v.tag != 3 || v.value.len() < 2 || v.value[0] != 0 {
+                return;
+            }
+            let mut tb = Bsb::new(&v.value[1..]);
+            let Some(sq) = get_tlv(&mut tb).filter(|t| t.pc != 0) else { return };
+            if tb.is_error() {
+                return;
+            }
+            let mut tb = Bsb::new(sq.value);
+            let Some(m) = get_tlv(&mut tb) else { return };
+            if tb.is_error() || m.tag != 2 || m.value.is_empty() {
+                return;
+            }
+            let mut mv = m.value;
+            while !mv.is_empty() && mv[0] == 0 {
+                mv = &mv[1..];
+            }
+            if !mv.is_empty() {
+                ci.key_length = mv.len() as u32 * 8 - mv[0].leading_zeros();
+            }
+            let Some(e) = get_tlv(&mut tb) else { return };
+            // 7 bytes max so the value fits the signed long ES mapping
+            if tb.is_error() || e.tag != 2 || e.value.is_empty() || e.value.len() > 7 {
+                return;
+            }
+            ci.exponent = e.value.iter().fold(0u64, |a, &x| (a << 8) | x as u64);
+        }
+        _ => {}
     }
 }
 
@@ -323,7 +506,12 @@ fn process_single_cert(s: &mut Session, data: &[u8]) -> Result<(), u32> {
         s.add_tag("cert:max-certs");
         return Ok(());
     }
-    let mut ci = CertsInfo::default();
+    let v7 = crate::config::arkime7();
+    let mut ci = CertsInfo { v7, path_len: -1, version: 1, ..Default::default() };
+    if v7 {
+        use sha2::Digest as _;
+        ci.sha256 = sha2::Sha256::digest(data).iter().map(|x| format!("{x:02x}")).collect();
+    }
     let digest = Sha1::digest(data);
     let mut h = String::with_capacity(60);
     for (i, d) in digest.iter().enumerate() {
@@ -341,12 +529,27 @@ fn process_single_cert(s: &mut Session, data: &[u8]) -> Result<(), u32> {
     b = Bsb::new(t.value);
     let mut t = get_tlv(&mut b).ok_or(3u32)?; // serialNumber or version
     if t.pc != 0 {
+        // [0] EXPLICIT Version INTEGER, v1(0) v2(1) v3(2)
+        if let Some(v) = get_tlv(&mut Bsb::new(t.value))
+            && v.tag == 2
+            && v.value.len() == 1
+        {
+            ci.version = v.value[0].wrapping_add(1);
+        }
         t = get_tlv(&mut b).ok_or(4u32)?;
     }
     ci.serial = t.value[..t.value.len().min(256)].to_vec();
-    get_tlv(&mut b).ok_or(5u32)?; // signature
+    let sig = get_tlv(&mut b).ok_or(5u32)?; // signature
+    if v7
+        && let Some(sv) = get_tlv(&mut Bsb::new(sig.value))
+        && sv.tag == 6
+        && sv.value.len() < 64
+    {
+        let oid = asn1::decode_oid(sv.value, 200);
+        ci.signature_algorithm = Some(if oid_short_name(&oid).is_some() { oid_long_name(&oid).unwrap_or("unknown") } else { "unknown" });
+    }
     let t = get_tlv(&mut b).ok_or(6u32)?; // issuer
-    process_depth(&mut ci.issuer, &mut Bsb::new(t.value), 0);
+    process_depth(if v7 { Some(&mut *s) } else { None }, &mut ci.issuer, &mut Bsb::new(t.value), 0);
     let t = get_tlv(&mut b).ok_or(7u32)?; // validity
     let mut tb = Bsb::new(t.value);
     let t = get_tlv(&mut tb).ok_or(7u32)?;
@@ -354,13 +557,17 @@ fn process_single_cert(s: &mut Session, data: &[u8]) -> Result<(), u32> {
     let t = get_tlv(&mut tb).ok_or(7u32)?;
     ci.not_after = asn1::parse_time(s, t.tag, t.value);
     let t = get_tlv(&mut b).ok_or(8u32)?; // subject
-    process_depth(&mut ci.subject, &mut Bsb::new(t.value), 0);
+    process_depth(if v7 { Some(&mut *s) } else { None }, &mut ci.subject, &mut Bsb::new(t.value), 0);
     let t = get_tlv(&mut b).ok_or(9u32)?; // subjectPublicKeyInfo
     process_publickey(&mut ci, t.value);
     if b.remaining() > 0 {
         let t = get_tlv(&mut b).ok_or(10u32)?; // extensions
         let mut last_oid = String::new();
-        alt_names(s, &mut ci, &mut Bsb::new(t.value), &mut last_oid, 0);
+        if v7 {
+            alt_names7(s, &mut ci, &mut Bsb::new(t.value), &mut last_oid, 0, false);
+        } else {
+            alt_names(s, &mut ci, &mut Bsb::new(t.value), &mut last_oid, 0);
+        }
     }
 
     let same1 = |a: &[CStr], b: &[CStr]| a.len() == 1 && b.len() == 1 && a[0].s == b[0].s;
@@ -375,8 +582,18 @@ fn process_single_cert(s: &mut Session, data: &[u8]) -> Result<(), u32> {
     if ci.is_ca {
         s.add_tag("cert:certificate-authority");
     }
-    let len = (data.len() as u32).wrapping_mul(3).wrapping_add(300);
-    s.add_object(cf, Box::new(ci), len);
+    let len = (data.len() as u32).wrapping_mul(3).wrapping_add(if v7 { 600 } else { 300 });
+    // dev7: once the cert is in the session cert.alt rules can read back all its names
+    let alts: Vec<Vec<u8>> = if v7 { ci.alt.iter().map(|a| a.s.clone()).collect() } else { Vec::new() };
+    let added = s.add_object(cf, Box::new(ci), len);
+    if v7
+        && added
+        && let Some(&i) = CERT_ALT.get()
+    {
+        for a in alts {
+            crate::rules::internal_set(s, i, &a);
+        }
+    }
     Ok(())
 }
 
@@ -432,6 +649,21 @@ pub fn init(c: &mut ParserInit) {
     r.define("cert", "integer", "cert.remainingSeconds", "Seconds remaining", "cert.remainingSeconds", "Certificate is still valid for this many seconds", FieldType::Int, fake);
     r.define("cert", "termfield", "cert.curve", "Curve", "cert.curve", "Curve Algorithm", FieldType::Int, fake);
     r.define("cert", "termfield", "cert.publicAlgorithm", "Public Algorithm", "cert.publicAlgorithm", "Public Key Algorithm", FieldType::Int, fake);
+    if c.cfg.arkime7 {
+        for (k, e, fr, db, h) in [
+            ("lotermfield", "cert.alt.email", "Alt Email", "cert.altEmail", "Certificate rfc822Name alternative names"),
+            ("termfield", "cert.alt.uri", "Alt URI", "cert.altUri", "Certificate URI alternative names"),
+            ("ip", "cert.alt.ip", "Alt IP", "cert.altIp", "Certificate IP alternative names"),
+            ("lotermfield", "cert.sha256", "SHA256", "cert.sha256", "SHA256 fingerprint of the certificate"),
+            ("termfield", "cert.signatureAlgorithm", "Signature Algorithm", "cert.signatureAlgorithm", "Certificate signature algorithm"),
+            ("integer", "cert.version", "Version", "cert.version", "X.509 version"),
+            ("integer", "cert.keyLength", "Key Length", "cert.keyLength", "Public key length in bits"),
+            ("integer", "cert.exponent", "Exponent", "cert.exponent", "RSA public exponent"),
+            ("integer", "cert.pathLen", "Path Length", "cert.pathLen", "Basic constraints path length"),
+        ] {
+            r.define("cert", k, e, fr, db, h, FieldType::Int, fake);
+        }
+    }
     c.add_named_func("tls_process_server_certificate", process_server_certificate);
     c.add_named_func("tls_process_single_certificate", process_single_certificate);
     ENABLED.store(true, Ordering::Relaxed);
@@ -473,7 +705,7 @@ mod tests {
             let mut ci = CertsInfo::default();
             process_publickey(&mut ci, &d);
             let mut cn = CertName::default();
-            process_depth(&mut cn, &mut Bsb::new(&d), 0);
+            process_depth(None, &mut cn, &mut Bsb::new(&d), 0);
         }
     }
 

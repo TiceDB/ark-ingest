@@ -26,6 +26,7 @@ pub mod json;
 pub mod mem;
 pub mod packet;
 pub mod parsers;
+pub mod pgdb;
 #[cfg(feature = "python")]
 pub mod python;
 pub mod reader;

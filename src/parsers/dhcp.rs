@@ -18,6 +18,8 @@ struct F {
     request_ip: FieldId,
     yiaddr: FieldId,
     prl: FieldId,
+    /// Arkime 7 (dev7 dhcp.c): server identifier, lease time, domain (None in the Arkime 6 profile).
+    v7: Option<[FieldId; 3]>,
 }
 
 static FIELDS: OnceLock<F> = OnceLock::new();
@@ -89,10 +91,10 @@ pub fn process_v6(s: &mut Session, p: &Packet) {
 pub fn process_v4(s: &mut Session, p: &Packet) {
     let d = p.payload().to_vec();
     let len = d.len();
-    if len < 256 {
+    let f = f();
+    if len < (if f.v7.is_some() { 244 } else { 256 }) {
         return;
     }
-    let f = f();
     if d[1] == 1 {
         s.add_mac_oui(f.mac, f.oui, &d[28..34]);
     }
@@ -122,7 +124,43 @@ pub fn process_v4(s: &mut Session, p: &Packet) {
         let v = &d[o..o + l];
         match t {
             12 => {
-                s.add_string_lower(f.host, v);
+                if f.v7.is_some() {
+                    // dev7 drops trailing NULs
+                    let mut n = v.len();
+                    while n > 0 && v[n - 1] == 0 {
+                        n -= 1;
+                    }
+                    if n > 0 {
+                        s.add_string_lower(f.host, &v[..n]);
+                    }
+                } else {
+                    s.add_string_lower(f.host, v);
+                }
+            }
+            15 if f.v7.is_some() => {
+                let mut n = v.len();
+                while n > 0 && v[n - 1] == 0 {
+                    n -= 1;
+                }
+                if n > 0
+                    && let Some(x) = f.v7
+                {
+                    s.add_string_lower(x[2], &v[..n]);
+                }
+            }
+            51 if f.v7.is_some() => {
+                if l == 4
+                    && let Some(x) = f.v7
+                {
+                    s.add_int(x[1], u32::from_be_bytes([v[0], v[1], v[2], v[3]]).min(i32::MAX as u32) as i32);
+                }
+            }
+            54 if f.v7.is_some() => {
+                if l == 4
+                    && let Some(x) = f.v7
+                {
+                    s.add_ip4(x[0], [v[0], v[1], v[2], v[3]]);
+                }
             }
             53 => {
                 if l == 1 && v[0] > 0 && (v[0] as usize) < NAMES_V4.len() {
@@ -175,5 +213,22 @@ pub fn init(c: &mut ParserInit) {
     let request_ip = r.define("dhcp", "ip", "dhcp.requestIp", "DHCP Request IP", "dhcp.requestIp", "", FieldType::IpGHash, fl);
     let yiaddr = r.define("dhcp", "ip", "dhcp.yiaddr", "DHCP Assigned IP", "dhcp.yiaddrIp", "", FieldType::IpGHash, fl);
     let prl = r.define("dhcp", "termfield", "dhcp.paramReqList", "DHCP Param Req List", "dhcp.paramReqList", "", FieldType::StrHash, fl);
-    let _ = FIELDS.set(F { typ, host, mac, oui, id, class_id, request_ip, yiaddr, prl });
+    let v7 = c.cfg.arkime7.then(|| {
+        [
+            r.define_ex(
+                "dhcp",
+                "ip",
+                "dhcp.serverIp",
+                "Server IP",
+                "dhcp.serverIp",
+                "DHCP server identifier (option 54)",
+                FieldType::IpGHash,
+                fl,
+                vec![("category".into(), "ip".into())],
+            ),
+            r.define("dhcp", "integer", "dhcp.leaseTime", "Lease Time", "dhcp.leaseTime", "DHCP lease time in seconds (option 51)", FieldType::IntGHash, fl),
+            r.define("dhcp", "lotermfield", "dhcp.domain", "Domain", "dhcp.domain", "DHCP domain name (option 15)", FieldType::StrHash, fl),
+        ]
+    });
+    let _ = FIELDS.set(F { typ, host, mac, oui, id, class_id, request_ip, yiaddr, prl, v7 });
 }

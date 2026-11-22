@@ -17,6 +17,8 @@ struct F {
     qos: FieldId,
     flags: FieldId,
     connack_code: FieldId,
+    /// Arkime 7: mqtt.payloadLen (NONE in the Arkime 6 profile).
+    payload_len: FieldId,
 }
 
 static FIELDS: OnceLock<F> = OnceLock::new();
@@ -186,6 +188,9 @@ fn parse_publish(s: &mut Session, buf: &[u8], buf_max: usize, pos: usize, fl: u8
     if qos <= 2 {
         s.add_int(f.qos, qos as i32);
     }
+    if f.payload_len != FieldId::NONE {
+        s.add_int(f.payload_len, (rl as usize - needed) as i32);
+    }
     let consumed = pos + 2 + topic_len + if qos > 0 { 2 } else { 0 };
     Publish::Skip(consumed + (rl as usize - needed))
 }
@@ -330,8 +335,13 @@ pub fn init(c: &mut ParserInit) {
         FieldType::IntGHash,
         fl,
     );
+    let payload_len = if c.cfg.arkime7 {
+        r.define(g, "integer", "mqtt.payloadLen", "Payload Length", "mqtt.payloadLen", "MQTT publish payload length in bytes", FieldType::IntGHash, fl)
+    } else {
+        FieldId::NONE
+    };
     let user = r.by_db("user"); // arkime_field_by_db("user")
-    let _ = FIELDS.set(F { client_id, topic, version, typ, user, will_topic, qos, flags: flags_f, connack_code });
+    let _ = FIELDS.set(F { client_id, topic, version, typ, user, will_topic, qos, flags: flags_f, connack_code, payload_len });
     c.tcp("mqtt", "", 0, b"\x10", classify);
 }
 

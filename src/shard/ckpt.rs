@@ -199,7 +199,7 @@ impl Shard {
     pub fn ckpt_import_rec(&mut self, acc: &mut ImportAcc, r: SesRec) -> Result<(), String> {
         let s = crate::spill::decode(&r.body).ok_or("checkpoint: undecodable session record")?;
         let mp = s.mprotocol;
-        let fp = session_fp(mp.ses(), &s.session_id);
+        let fp = session_fp(mp, &s.session_id);
         if self.lookup(&fp).is_some() {
             return Err("checkpoint: duplicate session".into());
         }
