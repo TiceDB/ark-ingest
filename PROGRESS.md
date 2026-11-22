@@ -145,14 +145,20 @@ cargo test --release            # all pass (194 lib tests + integration tests)
   dropping a dedicated group 0.2 s; expunge of the shared index 603 s (docs/DELETION.md).
 
 ## Phase 10 — Improvements and inputs: partly done
-- Flow sources (`src/flows`, `ark-ingest --flows netflow|ipfix|sflow|nfcapd|auto`): NetFlow v5/v9, IPFIX
-  (options, varlen, biflow), sFlow v5, nfcapd (nfdump 1.7 layout 2, none/LZ4/ZSTD) -> packet-less sessions,
+- Flow sources (`src/flows`, `ark-ingest --flows netflow|ipfix|sflow|nfcapd|auto`): NetFlow v1/v5/v7/v9,
+  IPFIX (options, varlen, biflow; UDP, TCP and SCTP transport with per-session templates), sFlow v5 (incl.
+  extended user/url/VNI/router/gateway/MPLS/NAT records; unknown enterprise records counted), nfcapd (nfdump
+  1.6 layout 1 and 1.7 layout 2, none/LZO/BZ2/LZ4/ZSTD, both byte orders) -> packet-less sessions,
   bidirectional merge, deterministic ids (docs/INPUTS.md).
-- Spooler `crates/spooler` (`ark-spool`): PCAP-over-IP server/client, TZSP, flow UDP -> rolling atomic pcaps,
-  disk-full back-pressure, kill -9 safe, coordinator registration.
-- Verified by: `tests/flows/verify.py` (generated v5/v9/IPFIX/sFlow/nfcapd data verify exactly),
-  `tests/flows/compare_perl.py` (vs contrib/netflow2arkime.pl), `tests/spool/spool_test.py` (all pass); stock
-  viewer list/detail/spiview/connections/unique/tags pass on flow docs.
+- Spooler `crates/spooler` (`ark-spool`): PCAP-over-IP server/client, TZSP, flow UDP, IPFIX over TCP/SCTP
+  (template replay per file) -> rolling atomic pcaps, disk-full back-pressure, kill -9 safe, coordinator
+  registration.
+- Verified by: `tests/flows/run.sh` (all pass: generated v1/v5/v7/v9/IPFIX-UDP/TCP/SCTP/sFlow data verify
+  exactly; nfcapd files written by real nfdump 1.6.25, 1.7.6 and 1.7.6 on big-endian s390x (qemu) in every
+  compression equal nfdump's own record dump, 14/14 files x 1668 records; IPFIX over TCP/SCTP through
+  ark-spool), `cargo test --test flows` (fixtures, garbled inputs), `tests/flows/compare_perl.py`
+  (vs contrib/netflow2arkime.pl), `tests/spool/spool_test.py`; stock viewer list/detail/spiview/
+  connections/unique/tags pass on flow docs.
 - Not done in this phase: see below (hash-partitioned single streams, Kafka/other sinks, Arkime 7 schema).
 
 ## Benchmark (bench/RESULTS.md, bench/NOTES.md)
@@ -163,8 +169,9 @@ indexed exactly the expected docs. With `compressESLevel=6` mixed sends 51.9 MB 
 
 ## Known gaps / future work
 Inputs
-- nfcapd: layout 1 (nfdump 1.6), LZO and BZ2 block compression, encrypted files, big-endian writers.
-- sFlow enterprise (non-standard) records; NetFlow v1/v7; IPFIX over TCP/SCTP (UDP and files only).
+- sFlow extended router/gateway/MPLS/NAT data and NetFlow/IPFIX fields beyond the session fields (next hops,
+  AS paths, post-NAT addresses) have no Arkime field and are not stored. NetFlow v9 over TCP is not framed
+  (not standardised; IPFIX only). Encrypted nfcapd files do not exist (no nfdump version implements it).
 Storage / rewrite
 - writer-simple options `simpleEncoding=xor-2048`, `simpleShortHeader`, `localPcapIndex`, `simpleMaxQ`.
 - Only the first `pcapDir` entry is used for rewritten files.
