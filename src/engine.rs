@@ -519,9 +519,10 @@ impl Engine {
         }
     }
 
-    /// `timeoutMode=arkime-strict` counters: (barriers, sweep commands, packets dispatched).
-    pub fn strict_stats(&self) -> Option<(u64, u64, u64)> {
-        self.strict.as_ref().map(|s| (s.barriers, s.commands, self.seq))
+    /// `timeoutMode=arkime-strict` counters: (barriers, sweep commands, packets dispatched, barrier
+    /// causes: maxStreams, idle, closing, mid-save, timer).
+    pub fn strict_stats(&self) -> Option<(u64, u64, u64, [u64; 5])> {
+        self.strict.as_ref().map(|s| (s.barriers, s.commands, self.seq, s.reasons))
     }
 
     fn handle_out(&mut self, o: Out, sink: &mut dyn DocSink) -> bool {

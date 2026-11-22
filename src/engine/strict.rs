@@ -58,6 +58,8 @@ struct Ent {
     min_ts: i64,
     /// timer queues it is in
     pq: u8,
+    /// value of `pushes` of its idle queue when it was appended (bounds the entries behind it)
+    qstamp: u64,
 }
 
 impl Ent {
@@ -77,6 +79,7 @@ impl Ent {
             inflight: 0,
             min_ts: i64::MAX,
             pq: 0,
+            qstamp: 0,
         }
     }
 }
@@ -97,6 +100,8 @@ pub struct Strict {
     free: Vec<u32>,
     table: hashbrown::HashTable<u32>,
     queues: [L; 32],
+    /// appends per idle queue
+    pushes: [u64; 32],
     closing: L,
     tcpq: L,
     pqs: Vec<IndexMap<u32, (i64, u64)>>,
@@ -123,6 +128,8 @@ pub struct Strict {
     pub barriers: u64,
     /// Sweep decisions sent to shards.
     pub commands: u64,
+    /// Barrier causes: maxStreams, idle, closing, mid-save, timer.
+    pub reasons: [u64; 5],
 }
 
 impl Strict {
@@ -141,6 +148,7 @@ impl Strict {
             free: Vec::new(),
             table: hashbrown::HashTable::new(),
             queues: [EMPTY; 32],
+            pushes: [0; 32],
             closing: EMPTY,
             tcpq: EMPTY,
             pqs: vec![IndexMap::new(); pqs.len()],
@@ -159,6 +167,7 @@ impl Strict {
             min_pq_to: pqs.iter().map(|p| p.0 as i64).min().unwrap_or(i64::MAX / 4),
             barriers: 0,
             commands: 0,
+            reasons: [0; 5],
         }
     }
 
@@ -250,6 +259,10 @@ impl Strict {
             lst.head = e;
         }
         lst.count += 1;
+        if let QList::Proto(m) = l {
+            self.pushes[m as usize] += 1;
+            self.ents[e as usize].qstamp = self.pushes[m as usize];
+        }
         let en = &mut self.ents[e as usize];
         if tcp {
             en.in_tcp = true;
@@ -336,8 +349,19 @@ impl Strict {
         }
         // maxStreams: heads are saved whatever their age while the queue is over the limit
         let unapplied = m.saturating_sub(self.applied + 1);
-        if self.queues[mp as usize].count as u64 + unapplied > self.max_streams[mp.ses() as usize] as u64 {
-            return true;
+        let count = self.queues[mp as usize].count as u64;
+        if count + unapplied > self.max_streams[mp.ses() as usize] as u64 {
+            // X is only reached once every entry ahead of it is gone: each pending sweep removes at most
+            // 10 heads of a queue, each in-flight packet moves or removes at most one entry
+            let removable = 10 * (m - self.swept) + unapplied;
+            let safe = !infl && en.q == Some(QList::Proto(mp)) && {
+                let behind = self.pushes[mp as usize] - en.qstamp;
+                count.saturating_sub(1 + behind) >= removable
+            };
+            if !safe {
+                self.reasons[0] += 1;
+                return true;
+            }
         }
         let mut base = if en.live { en.last_sec } else { i64::MAX };
         if infl {
@@ -346,18 +370,22 @@ impl Strict {
         let to = self.to[mp as usize];
         // idle queue
         if (infl || en.q.is_some_and(|q| q != QList::Closing)) && base.saturating_add(to) < maxl {
+            self.reasons[1] += 1;
             return true;
         }
         // closing queue (an in-flight packet can close it: save_time = that packet's second +
         // tcpClosingTimeout)
         if en.live && en.q == Some(QList::Closing) && en.save_time < maxl {
+            self.reasons[2] += 1;
             return true;
         }
         if infl && en.min_ts.saturating_add(self.cto) < maxl {
+            self.reasons[2] += 1;
             return true;
         }
         // long-open (mid-save) queue
         if en.live && en.in_tcp && en.save_time < maxl {
+            self.reasons[3] += 1;
             return true;
         }
         if infl && mp == MProto::Tcp {
@@ -366,14 +394,17 @@ impl Strict {
                 st = st.min(en.save_time);
             }
             if st < maxl {
-                return true;
+                self.reasons[3] += 1;
+            return true;
             }
         }
         // parser timers
         if en.pq > 0 && self.pqs.iter().any(|m| m.get(&e).is_some_and(|x| x.0 < maxl)) {
+            self.reasons[4] += 1;
             return true;
         }
         if infl && en.min_ts.saturating_add(self.min_pq_to) < maxl {
+            self.reasons[4] += 1;
             return true;
         }
         false

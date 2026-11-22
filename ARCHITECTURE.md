@@ -88,6 +88,18 @@ sequence number, file-number reservation, stream clock) -> `Shard::on_packet` (t
   only deterministic with one shard. `exact` = uncapped sweeps against the broadcast clock: identical
   documents for any N (verified 1/2/4 shards on the corpus and the bench files). `auto` (default) =
   `arkime` for one shard, `exact` for several. See DEVIATIONS.md for where the two differ.
+  `arkime-strict` = Arkime's single packet thread with any N (`src/engine/strict.rs`): the dispatcher
+  keeps the global idle/closing/long-open/timer queues, shards log every queue change of a packet
+  (`QEv`: create/free, list push/remove, save_time, last_sec, timer set/del) and return it with the
+  packet's sequence number (`Out::Acks`, once per batch). The dispatcher replays the events in packet
+  order and, once every packet before t is replayed, runs the capped sweep "before packet t" (clock =
+  packet t-1's second, `pq_run` at packet t's second, `maxStreams` undivided) on its copy and sends the
+  decisions (`Msg::Cmd(SweepCmd)`: save / mid-save / timer fire) to the owning shards. The replay may
+  lag; before forwarding a packet of session X it checks whether any pending sweep could act on X (X's
+  idle, closing, mid-save or timer deadline, also via its in-flight packets, below the largest pending
+  clock, or X's queue possibly over `maxStreams`) and only then waits for the shards (barrier). A
+  command thus always reaches X's shard before X's next packet. Checkpoints export the global queue
+  ranks (records with `shard=0`), so a strict checkpoint restores into one shard or any N.
 * Documents are produced in the shards; with N > 1 their interleaving differs, the multiset does not
   (`scripts/rawcmp.py A B --sorted`).
 * Python parsers force `packetThreads=1` (pythonMode=single).
@@ -330,7 +342,8 @@ disables wise.so), `oracle/delta.py` (compares the *feature delta* per session, 
   accounting start and merge dedup state. Shards export on their own threads (`Msg::Call`) into
   `<ref>.p<k>` parts; restore routes each session by its fingerprint, so the shard count may change
   (queue order is kept per old shard; `maxStreams` is per shard, so changing the shard count with
-  `maxStreams` binding changes output regardless of checkpoints). Outstanding WISE answers are waited for
+  `maxStreams` binding changes output regardless of checkpoints; `timeoutMode=arkime-strict` exports the
+  dispatcher's global order instead). Outstanding WISE answers are waited for
   before an export; sessions that cannot be serialised (Python state) are saved at the checkpoint.
 * **Resume**: a progress checkpoint is used only when its files are whole overlap groups at the head of the
   new lease (else its `base_ref`, the batch checkpoint the interrupted lease started from). Done files
