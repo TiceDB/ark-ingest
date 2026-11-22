@@ -5,11 +5,11 @@ use sha1::{Digest, Sha1};
 
 use crate::config::{Config, Rotate};
 use crate::corefields::core;
-use crate::field::{self, flags, FieldVal};
-use crate::geo::{geo, GeoInfo};
+use crate::field::{self, FieldVal, flags};
+use crate::geo::{GeoInfo, geo};
 use crate::json::{fmt_f, js0n_str, js0n_str_unquoted};
 use crate::packet::SesType;
-use crate::session::{tcpflag, RootId, Session};
+use crate::session::{RootId, Session, tcpflag};
 
 /// One saved document.
 pub struct Doc {
@@ -129,11 +129,7 @@ fn is_v4mapped(a: &[u8; 16]) -> bool {
 }
 
 pub fn ip_str(a: &[u8; 16]) -> String {
-    if is_v4mapped(a) {
-        format!("{}.{}.{}.{}", a[12], a[13], a[14], a[15])
-    } else {
-        std::net::Ipv6Addr::from(*a).to_string()
-    }
+    if is_v4mapped(a) { format!("{}.{}.{}.{}", a[12], a[13], a[14], a[15]) } else { std::net::Ipv6Addr::from(*a).to_string() }
 }
 
 /// Display of a session address without an intermediate String (same text as [`ip_str`]).
@@ -142,11 +138,7 @@ pub struct Ip<'a>(pub &'a [u8; 16]);
 impl std::fmt::Display for Ip<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let a = self.0;
-        if is_v4mapped(a) {
-            write!(f, "{}.{}.{}.{}", a[12], a[13], a[14], a[15])
-        } else {
-            std::fmt::Display::fmt(&std::net::Ipv6Addr::from(*a), f)
-        }
+        if is_v4mapped(a) { write!(f, "{}.{}.{}.{}", a[12], a[13], a[14], a[15]) } else { std::fmt::Display::fmt(&std::net::Ipv6Addr::from(*a), f) }
     }
 }
 
@@ -389,19 +381,22 @@ pub fn save_session(cfg: &Config, ctx: &mut DocCtx, s: &mut Session, final_: boo
     }
     if s.ip_protocol == 6 {
         let c = &s.tcp.flag_cnt;
-        w!(out, "\"tcpflags\":{{\"syn\":{},\"syn-ack\":{},\"ack\":{},\"psh\":{},\"fin\":{},\"rst\":{},\"urg\":{},\"ece\":{},\"cwr\":{},\"ae\":{},\"srcZero\":{},\"dstZero\":{}}},",
-                c[tcpflag::SYN],
-                c[tcpflag::SYN_ACK],
-                c[tcpflag::ACK],
-                c[tcpflag::PSH],
-                c[tcpflag::FIN],
-                c[tcpflag::RST],
-                c[tcpflag::URG],
-                c[tcpflag::ECE],
-                c[tcpflag::CWR],
-                c[tcpflag::AE],
-                c[tcpflag::SRC_ZERO],
-                c[tcpflag::DST_ZERO]);
+        w!(
+            out,
+            "\"tcpflags\":{{\"syn\":{},\"syn-ack\":{},\"ack\":{},\"psh\":{},\"fin\":{},\"rst\":{},\"urg\":{},\"ece\":{},\"cwr\":{},\"ae\":{},\"srcZero\":{},\"dstZero\":{}}},",
+            c[tcpflag::SYN],
+            c[tcpflag::SYN_ACK],
+            c[tcpflag::ACK],
+            c[tcpflag::PSH],
+            c[tcpflag::FIN],
+            c[tcpflag::RST],
+            c[tcpflag::URG],
+            c[tcpflag::ECE],
+            c[tcpflag::CWR],
+            c[tcpflag::AE],
+            c[tcpflag::SRC_ZERO],
+            c[tcpflag::DST_ZERO]
+        );
         let t = &s.tcp;
         if t.syn_time != 0 && t.ack_time != 0 {
             w!(out, "\"initRTT\":{},", t.ack_time.wrapping_sub(t.syn_time) / 2);
@@ -489,10 +484,7 @@ pub fn save_session(cfg: &Config, ctx: &mut DocCtx, s: &mut Session, final_: boo
     push(&mut out, "},");
     w!(out, "\"client\":{{\"bytes\":{}}},", s.databytes[0]);
     w!(out, "\"server\":{{\"bytes\":{}}},", s.databytes[1]);
-    w!(out, "\"totDataBytes\":{},\"segmentCnt\":{},\"node\":\"{}\",",
-            s.databytes[0].wrapping_add(s.databytes[1]),
-            s.segments,
-            cfg.node_name);
+    w!(out, "\"totDataBytes\":{},\"segmentCnt\":{},\"node\":\"{}\",", s.databytes[0].wrapping_add(s.databytes[1]), s.segments, cfg.node_name);
     if let RootId::Id(r) = &s.root_id {
         w!(out, "\"rootId\":\"{r}\",");
     }
@@ -594,13 +586,17 @@ pub fn save_session(cfg: &Config, ctx: &mut DocCtx, s: &mut Session, final_: boo
         };
         let f = s.fields.get(pos).expect("field");
         match &f.val {
-            FieldVal::Int(i) => { w!(out, "\"{db}\":{i},"); }
+            FieldVal::Int(i) => {
+                w!(out, "\"{db}\":{i},");
+            }
             FieldVal::Str(v) => {
                 w!(out, "\"{db}\":");
                 js0n_str(&mut out, v, utf8);
                 out.push(b',');
             }
-            FieldVal::Float(x) => { w!(out, "\"{db}\":{},", fmt_f(*x as f64)); }
+            FieldVal::Float(x) => {
+                w!(out, "\"{db}\":{},", fmt_f(*x as f64));
+            }
             FieldVal::IntArray(a) => {
                 if cnt {
                     w!(out, "\"{db}Cnt\":{},", a.len());
@@ -721,7 +717,9 @@ pub fn save_session(cfg: &Config, ctx: &mut DocCtx, s: &mut Session, final_: boo
                 w!(out, "\"{base}GEO\":[");
                 for g in &gs {
                     match &g.country {
-                        Some(c) => { w!(out, "\"{c}\","); }
+                        Some(c) => {
+                            w!(out, "\"{c}\",");
+                        }
                         None => push(&mut out, "\"---\","),
                     }
                 }
@@ -743,7 +741,9 @@ pub fn save_session(cfg: &Config, ctx: &mut DocCtx, s: &mut Session, final_: boo
                 w!(out, "\"{base}RIR\":[");
                 for g in &gs {
                     match &g.rir {
-                        Some(r) => { w!(out, "\"{r}\","); }
+                        Some(r) => {
+                            w!(out, "\"{r}\",");
+                        }
                         None => push(&mut out, "\"\","),
                     }
                 }

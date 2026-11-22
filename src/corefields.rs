@@ -2,7 +2,7 @@
 
 use std::sync::OnceLock;
 
-use crate::field::{flags::*, FieldId, FieldRegistry, FieldType::*};
+use crate::field::{FieldId, FieldRegistry, FieldType::*, flags::*};
 
 pub struct CoreFields {
     pub mac1: FieldId,

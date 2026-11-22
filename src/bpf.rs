@@ -7,7 +7,7 @@
 //! libpcap's `bpf_filter.c`), so evaluation needs no C code. Without libpcap a BPF rule is a config error.
 
 use std::collections::HashMap;
-use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
+use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::sync::{Arc, Mutex, OnceLock};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -267,8 +267,20 @@ pub fn run(prog: &[Insn], p: &[u8], wirelen: u32) -> u32 {
                     }
                     0x40 => a | src,
                     0x50 => a & src,
-                    0x60 => if src >= 32 { 0 } else { a << src },
-                    0x70 => if src >= 32 { 0 } else { a >> src },
+                    0x60 => {
+                        if src >= 32 {
+                            0
+                        } else {
+                            a << src
+                        }
+                    }
+                    0x70 => {
+                        if src >= 32 {
+                            0
+                        } else {
+                            a >> src
+                        }
+                    }
                     0x80 => a.wrapping_neg(),
                     0x90 => {
                         if src == 0 {

@@ -5,9 +5,9 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use super::{v4, FlowKind, FlowOptions, FlowRecord, FlowStats};
+use super::{FlowKind, FlowOptions, FlowRecord, FlowStats, v4};
 use crate::config::Config;
-use crate::decode::{Decoder, DLT_EN10MB, DLT_IPV4, DLT_IPV6};
+use crate::decode::{DLT_EN10MB, DLT_IPV4, DLT_IPV6, Decoder};
 use crate::packet::{MProto, Packet};
 
 /// Agent + sub-agent + direction-independent 5-tuple (+ vlan).
@@ -183,7 +183,19 @@ impl SflowDecoder {
             (v4(p.bytes(ipo + 12, 4).try_into().ok()?), v4(p.bytes(ipo + 16, 4).try_into().ok()?))
         };
         let o = p.m.payload_offset as usize;
-        let mut s = Sample { src, dst, sport: 0, dport: 0, proto: p.m.ip_protocol, flags: 0, icmp: None, vlan: p.m.vlan, src_mac: None, dst_mac: None, bytes: frame_len.saturating_sub(stripped) as u64 };
+        let mut s = Sample {
+            src,
+            dst,
+            sport: 0,
+            dport: 0,
+            proto: p.m.ip_protocol,
+            flags: 0,
+            icmp: None,
+            vlan: p.m.vlan,
+            src_mac: None,
+            dst_mac: None,
+            bytes: frame_len.saturating_sub(stripped) as u64,
+        };
         match p.m.ip_protocol {
             6 | 17 | 132 => {
                 s.sport = p.be16(o);

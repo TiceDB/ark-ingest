@@ -80,17 +80,12 @@ pub struct Lease {
 /// Grant up to `capacity` stream leases.
 pub async fn acquire(st: &AppState, req: &LeaseRequest) -> Result<Vec<Lease>> {
     let cfg = &st.cfg;
-    let k = cfg
-        .class_index(&req.class)
-        .ok_or_else(|| Error::BadRequest(format!("unknown class {:?}", req.class)))?;
+    let k = cfg.class_index(&req.class).ok_or_else(|| Error::BadRequest(format!("unknown class {:?}", req.class)))?;
     if req.worker_id.is_empty() {
         return Err(Error::BadRequest("worker_id required".into()));
     }
-    let allowed: Vec<String> = if cfg.leases.allow_lower_classes {
-        cfg.classes[..=k].iter().map(|c| c.name.clone()).collect()
-    } else {
-        vec![req.class.clone()]
-    };
+    let allowed: Vec<String> =
+        if cfg.leases.allow_lower_classes { cfg.classes[..=k].iter().map(|c| c.name.clone()).collect() } else { vec![req.class.clone()] };
     let weights: Vec<f64> = allowed.iter().map(|n| cfg.classes[cfg.class_index(n).unwrap()].weight).collect();
     let cap = req.capacity.clamp(1, cfg.leases.max_capacity) as i64;
     let max_files = req.max_files.unwrap_or(u32::MAX).min(cfg.leases.max_batch_files).max(1) as usize;
@@ -144,9 +139,7 @@ pub async fn acquire(st: &AppState, req: &LeaseRequest) -> Result<Vec<Lease>> {
             if let Some(job) = reparse_job {
                 let (files, more) = select_batch(&tx, &iface, Some(job), watermark, max_files, max_bytes).await?;
                 if !files.is_empty() {
-                    let jr = tx
-                        .query_one("SELECT params, progress FROM jobs WHERE id = $1", &[&job])
-                        .await?;
+                    let jr = tx.query_one("SELECT params, progress FROM jobs WHERE id = $1", &[&job]).await?;
                     let params: Value = jr.get(0);
                     let progress: Value = jr.get(1);
                     checkpoint_ref = progress["checkpoint_ref"].as_str().map(String::from);
@@ -155,11 +148,7 @@ pub async fn acquire(st: &AppState, req: &LeaseRequest) -> Result<Vec<Lease>> {
                         "from_ns": params["from_ns"], "to_ns": params["to_ns"],
                         "first_batch": checkpoint_ref.is_none(),
                     }));
-                    tx.execute(
-                        "UPDATE jobs SET state = 'running', updated_at = now() WHERE id = $1 AND state = 'pending'",
-                        &[&job],
-                    )
-                    .await?;
+                    tx.execute("UPDATE jobs SET state = 'running', updated_at = now() WHERE id = $1 AND state = 'pending'", &[&job]).await?;
                     break 'pick ("reparse", files, !more);
                 }
             }
@@ -327,14 +316,10 @@ pub async fn heartbeat(st: &AppState, stream: &str, req: &HeartbeatRequest) -> R
     if let Some(r) = &req.checkpoint_ref {
         let s = lock_stream(&tx, stream).await?;
         if s.kind.as_deref() == Some("reparse") {
-            tx.execute(
-                "UPDATE jobs SET progress = progress || jsonb_build_object('checkpoint_ref', $2::text) WHERE id = $1",
-                &[&s.reparse_job, r],
-            )
-            .await?;
-        } else {
-            tx.execute("UPDATE streams SET checkpoint_ref = $2, updated_at = now() WHERE interface_id = $1", &[&stream, r])
+            tx.execute("UPDATE jobs SET progress = progress || jsonb_build_object('checkpoint_ref', $2::text) WHERE id = $1", &[&s.reparse_job, r])
                 .await?;
+        } else {
+            tx.execute("UPDATE streams SET checkpoint_ref = $2, updated_at = now() WHERE interface_id = $1", &[&stream, r]).await?;
         }
     }
     tx.commit().await?;
@@ -529,13 +514,8 @@ pub async fn complete(st: &AppState, stream: &str, req: &CompleteRequest) -> Res
     let finalized = req.state == "finalized";
     if kind == "reparse" {
         let job = s.reparse_job.ok_or_else(|| anyhow::anyhow!("reparse lease without job"))?;
-        let remaining: i64 = tx
-            .query_one(
-                "SELECT count(*) FROM files_ledger WHERE reparse_job_id = $1 AND status IN ('queued','processing')",
-                &[&job],
-            )
-            .await?
-            .get(0);
+        let remaining: i64 =
+            tx.query_one("SELECT count(*) FROM files_ledger WHERE reparse_job_id = $1 AND status IN ('queued','processing')", &[&job]).await?.get(0);
         tx.execute(
             "UPDATE jobs SET progress = progress || jsonb_build_object('checkpoint_ref', $2::text,
                  'files_done', COALESCE((progress->>'files_done')::bigint, 0) + $3::bigint),
@@ -544,11 +524,7 @@ pub async fn complete(st: &AppState, stream: &str, req: &CompleteRequest) -> Res
         )
         .await?;
         if remaining == 0 && finalized {
-            tx.execute(
-                "UPDATE jobs SET state = 'done', finished_at = now(), updated_at = now() WHERE id = $1",
-                &[&job],
-            )
-            .await?;
+            tx.execute("UPDATE jobs SET state = 'done', finished_at = now(), updated_at = now() WHERE id = $1", &[&job]).await?;
             tx.execute("UPDATE streams SET reparse_job_id = NULL WHERE interface_id = $1", &[&stream]).await?;
         }
     } else {
@@ -571,11 +547,7 @@ pub async fn complete(st: &AppState, stream: &str, req: &CompleteRequest) -> Res
             tx.execute("UPDATE streams SET finalize_job_id = NULL WHERE interface_id = $1", &[&stream]).await?;
         }
     }
-    tx.execute(
-        "UPDATE streams SET lease_owner = NULL, lease_kind = NULL, lease_expires = NULL WHERE interface_id = $1",
-        &[&stream],
-    )
-    .await?;
+    tx.execute("UPDATE streams SET lease_owner = NULL, lease_kind = NULL, lease_expires = NULL WHERE interface_id = $1", &[&stream]).await?;
     tx.commit().await?;
     inc(&st.metrics.completes);
     tracing::info!(stream, generation = req.generation, files = updated, returned, state = %req.state, "lease completed");
@@ -624,17 +596,13 @@ pub async fn release(st: &AppState, stream: &str, req: &ReleaseRequest) -> Resul
             .await?;
         }
     }
-    let mut class: String = tx
-        .query_one("SELECT class FROM interfaces WHERE id = $1", &[&stream])
-        .await?
-        .get(0);
+    let mut class: String = tx.query_one("SELECT class FROM interfaces WHERE id = $1", &[&stream]).await?.get(0);
     let mut promoted = false;
     if req.reason == "budget_exhausted"
         && let Some(next) = st.cfg.class_index(&class).and_then(|i| st.cfg.classes.get(i + 1))
     {
         class = next.name.clone();
-        tx.execute("UPDATE interfaces SET class = $2, updated_at = now() WHERE id = $1", &[&stream, &class])
-            .await?;
+        tx.execute("UPDATE interfaces SET class = $2, updated_at = now() WHERE id = $1", &[&stream, &class]).await?;
         tx.execute("UPDATE streams SET promotions = promotions + 1 WHERE interface_id = $1", &[&stream]).await?;
         promoted = true;
     }
@@ -670,13 +638,7 @@ async fn lock_stream(tx: &Transaction<'_>, stream: &str) -> Result<LockedStream>
         )
         .await?
         .ok_or_else(|| Error::NotFound(format!("stream {stream}")))?;
-    Ok(LockedStream {
-        owner: r.get(0),
-        generation: r.get(1),
-        kind: r.get(2),
-        reparse_job: r.get(3),
-        finalize_job: r.get(4),
-    })
+    Ok(LockedStream { owner: r.get(0), generation: r.get(1), kind: r.get(2), reparse_job: r.get(3), finalize_job: r.get(4) })
 }
 
 #[cfg(test)]

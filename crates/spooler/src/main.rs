@@ -27,7 +27,7 @@ use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -345,7 +345,8 @@ impl Spool {
         self.ctr.files.fetch_add(1, Relaxed);
         self.ctr.file_bytes.fetch_add(c.size, Relaxed);
         if let Some(r) = &self.reg {
-            let _ = r.send(Reg { interface: self.iface.clone(), path: c.path.clone(), first_ts: c.first_ts, last_ts: c.last_ts, ctr: self.ctr.clone() });
+            let _ =
+                r.send(Reg { interface: self.iface.clone(), path: c.path.clone(), first_ts: c.first_ts, last_ts: c.last_ts, ctr: self.ctr.clone() });
         }
         Ok(())
     }

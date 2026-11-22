@@ -25,10 +25,7 @@ pub fn effective_max_wait(cfg: &MaxWaitConfig, explicit: Option<i64>, arrivals: 
 }
 
 pub async fn max_wait_for(st: &AppState, c: &impl GenericClient, iface: &str) -> Result<u64> {
-    let explicit: Option<i64> = c
-        .query_opt("SELECT max_wait_secs FROM interfaces WHERE id = $1", &[&iface])
-        .await?
-        .and_then(|r| r.get(0));
+    let explicit: Option<i64> = c.query_opt("SELECT max_wait_secs FROM interfaces WHERE id = $1", &[&iface]).await?.and_then(|r| r.get(0));
     let n = st.cfg.max_wait.learn_samples.max(3) as i64;
     let rows = c
         .query(
@@ -82,10 +79,7 @@ pub async fn tick(st: &AppState) -> Result<usize> {
         }
         let params = serde_json::json!({"reason": "max_wait", "max_wait_seconds": mw, "idle_seconds": idle});
         let job: i64 = tx
-            .query_one(
-                "INSERT INTO jobs (kind, state, interface_id, params) VALUES ('finalize', 'pending', $1, $2) RETURNING id",
-                &[&iface, &params],
-            )
+            .query_one("INSERT INTO jobs (kind, state, interface_id, params) VALUES ('finalize', 'pending', $1, $2) RETURNING id", &[&iface, &params])
             .await?
             .get(0);
         tx.execute(

@@ -29,7 +29,15 @@ fn escape_into(out: &mut Vec<u8>, s: &[u8], utf8: bool, stop_at_nul: bool) {
                 let c2 = at(s, i + 2);
                 let c3 = at(s, i + 3);
                 let cont = |x: u8| (x & 0xc0) == 0x80;
-                if (c & 0xf8) == 0xf0 && i + 3 < end && cont(c1) && cont(c2) && cont(c3) && c <= 0xf4 && !(c == 0xf0 && c1 < 0x90) && !(c == 0xf4 && c1 > 0x8f) {
+                if (c & 0xf8) == 0xf0
+                    && i + 3 < end
+                    && cont(c1)
+                    && cont(c2)
+                    && cont(c3)
+                    && c <= 0xf4
+                    && !(c == 0xf0 && c1 < 0x90)
+                    && !(c == 0xf4 && c1 > 0x8f)
+                {
                     i += 4;
                     continue;
                 }

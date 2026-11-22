@@ -156,14 +156,7 @@ pub fn inspect(path: &Path, tail_scan_bytes: u64) -> io::Result<FileInfo> {
         ("none", Some(ft)) => classic_tail_scan(path, &c, ft, tail_scan_bytes).unwrap_or(None),
         _ => None,
     };
-    Ok(FileInfo {
-        format: "pcap",
-        compression,
-        linktype: Some(c.linktype),
-        snaplen: Some(c.snaplen),
-        first_ts,
-        last_ts,
-    })
+    Ok(FileInfo { format: "pcap", compression, linktype: Some(c.linktype), snaplen: Some(c.snaplen), first_ts, last_ts })
 }
 
 /// Find the last record of an uncompressed classic pcap. Small files are walked from the start;
@@ -269,13 +262,7 @@ impl NgSection {
 
 const MAX_NG_BLOCK: u32 = 64 << 20;
 
-fn inspect_pcapng(
-    path: &Path,
-    compression: &'static str,
-    first24: [u8; 24],
-    have: usize,
-    mut r: Box<dyn Read>,
-) -> io::Result<FileInfo> {
+fn inspect_pcapng(path: &Path, compression: &'static str, first24: [u8; 24], have: usize, mut r: Box<dyn Read>) -> io::Result<FileInfo> {
     // Re-assemble a stream that starts with the bytes already read.
     let mut stream: Box<dyn Read + '_> = Box::new(io::Cursor::new(first24[..have].to_vec()).chain(r.as_mut()));
     let mut sec: Option<NgSection> = None;

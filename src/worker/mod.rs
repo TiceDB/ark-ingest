@@ -48,7 +48,8 @@ pub fn main(args: &[String]) -> i32 {
     let mut cfg_path = env("ARK_CONFIG");
     let mut coord_url = env("ARK_COORDINATOR_URL");
     let mut class = env("ARK_WORKER_CLASS").unwrap_or_else(|| "standard".into());
-    let mut worker_id = env("ARK_WORKER_ID").or_else(|| env("HOSTNAME")).unwrap_or_else(|| format!("{}-{}", crate::esout::system_hostname(), std::process::id()));
+    let mut worker_id =
+        env("ARK_WORKER_ID").or_else(|| env("HOSTNAME")).unwrap_or_else(|| format!("{}-{}", crate::esout::system_hostname(), std::process::id()));
     let mut budget = env("ARK_MEMORY_BUDGET");
     let mut spill_dir = env("ARK_SPILL_DIR");
     let mut streams: usize = env("ARK_STREAMS_PER_WORKER").and_then(|s| s.parse().ok()).unwrap_or(1);

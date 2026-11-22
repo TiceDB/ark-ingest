@@ -29,13 +29,7 @@ fn es_bulk_100k_create() {
     let name = format!("estest_sink_{}_{}", std::process::id(), ts);
     let dl = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-deadletter/integration");
     let _ = std::fs::remove_dir_all(&dl);
-    let mk = |bulk| EsConfig {
-        bulk_target_bytes: bulk,
-        dead_letter_dir: dl.clone(),
-        retry_forever: false,
-        max_attempts: 20,
-        ..EsConfig::new(&url)
-    };
+    let mk = |bulk| EsConfig { bulk_target_bytes: bulk, dead_letter_dir: dl.clone(), retry_forever: false, max_attempts: 20, ..EsConfig::new(&url) };
 
     let guard = IndexGuard { admin: EsSink::new(mk(1)).unwrap(), name: name.clone() };
     let r = guard
@@ -75,13 +69,7 @@ fn es_bulk_100k_create() {
             tag: 100,
         });
     }
-    sink.submit(Op {
-        action: Action::Create,
-        index: name.clone(),
-        id: Some("bad".into()),
-        body: br#"{"n":"not a number"}"#.to_vec(),
-        tag: 100,
-    });
+    sink.submit(Op { action: Action::Create, index: name.clone(), id: Some("bad".into()), body: br#"{"n":"not a number"}"#.to_vec(), tag: 100 });
     sink.seal_tag(100);
     sink.flush();
     while sink.pending_total() > 0 {

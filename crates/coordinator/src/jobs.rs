@@ -39,10 +39,7 @@ pub const JOB_COLS: &str = "id, kind, state, interface_id, params, progress, err
 
 pub async fn get_job(st: &AppState, id: i64) -> Result<Value> {
     let c = st.pool.get().await?;
-    let r = c
-        .query_opt(&format!("SELECT {JOB_COLS} FROM jobs WHERE id = $1"), &[&id])
-        .await?
-        .ok_or_else(|| Error::NotFound(format!("job {id}")))?;
+    let r = c.query_opt(&format!("SELECT {JOB_COLS} FROM jobs WHERE id = $1"), &[&id]).await?.ok_or_else(|| Error::NotFound(format!("job {id}")))?;
     Ok(job_json(&r))
 }
 
@@ -85,16 +82,10 @@ pub async fn create_reparse(st: &AppState, req: &ReparseRequest) -> Result<Value
         )
         .await?;
     if n == 0 {
-        tx.execute(
-            "UPDATE jobs SET state = 'done', progress = '{\"files\":0}', finished_at = now() WHERE id = $1",
-            &[&job],
-        )
-        .await?;
+        tx.execute("UPDATE jobs SET state = 'done', progress = '{\"files\":0}', finished_at = now() WHERE id = $1", &[&job]).await?;
     } else {
-        tx.execute("UPDATE jobs SET progress = jsonb_build_object('files', $2::bigint) WHERE id = $1", &[&job, &(n as i64)])
-            .await?;
-        tx.execute("UPDATE streams SET reparse_job_id = $2, updated_at = now() WHERE interface_id = $1", &[&req.interface, &job])
-            .await?;
+        tx.execute("UPDATE jobs SET progress = jsonb_build_object('files', $2::bigint) WHERE id = $1", &[&job, &(n as i64)]).await?;
+        tx.execute("UPDATE streams SET reparse_job_id = $2, updated_at = now() WHERE interface_id = $1", &[&req.interface, &job]).await?;
     }
     tx.commit().await?;
     tracing::info!(interface = %req.interface, job, files = n, "re-parse job created");
@@ -121,12 +112,8 @@ pub async fn create_delete(st: &AppState, iface: &str, req: &DeleteRequest) -> R
         .await?
         .ok_or_else(|| Error::NotFound(format!("interface {iface}")))?
         .get(0);
-    if let Some(r) = tx
-        .query_opt(
-            "SELECT id FROM jobs WHERE kind = 'delete' AND interface_id = $1 AND state IN ('pending','running')",
-            &[&iface],
-        )
-        .await?
+    if let Some(r) =
+        tx.query_opt("SELECT id FROM jobs WHERE kind = 'delete' AND interface_id = $1 AND state IN ('pending','running')", &[&iface]).await?
     {
         return Err(Error::Conflict(format!("delete job {} already active", r.get::<_, i64>(0))));
     }
@@ -286,10 +273,8 @@ async fn delete_step(st: &AppState, tx: &Transaction<'_>, iface: &str, params: &
                 progress["phase"] = json!("drop");
             }
             "drop" => {
-                let groups: Vec<i32> = progress["drop_groups"]
-                    .as_array()
-                    .map(|a| a.iter().filter_map(|g| g.as_i64().map(|g| g as i32)).collect())
-                    .unwrap_or_default();
+                let groups: Vec<i32> =
+                    progress["drop_groups"].as_array().map(|a| a.iter().filter_map(|g| g.as_i64().map(|g| g as i32)).collect()).unwrap_or_default();
                 if !groups.is_empty() {
                     // Serialise with group assignment, then re-check: a group that gained a member
                     // falls back to _delete_by_query.
@@ -301,8 +286,7 @@ async fn delete_step(st: &AppState, tx: &Transaction<'_>, iface: &str, params: &
                         let gp = naming::group_index_prefix(p, g);
                         if plan.contains(&(g, true)) {
                             let base = format!("{gp}sessions3-");
-                            let names: Vec<String> =
-                                es.indices(&format!("{base}*")).await?.into_iter().filter(|n| n.starts_with(&base)).collect();
+                            let names: Vec<String> = es.indices(&format!("{base}*")).await?.into_iter().filter(|n| n.starts_with(&base)).collect();
                             es.delete_indices(&names).await?;
                             dropped.extend(names);
                         } else {
@@ -406,11 +390,7 @@ async fn delete_step(st: &AppState, tx: &Transaction<'_>, iface: &str, params: &
                 tx.execute("DELETE FROM wise_retry WHERE interface_id = $1", &[&iface]).await?;
                 tx.execute("DELETE FROM stream_files WHERE interface_id = $1", &[&iface]).await?;
                 tx.execute("DELETE FROM streams WHERE interface_id = $1", &[&iface]).await?;
-                tx.execute(
-                    "UPDATE interface_groups SET valid_to = now() WHERE interface_id = $1 AND valid_to IS NULL",
-                    &[&iface],
-                )
-                .await?;
+                tx.execute("UPDATE interface_groups SET valid_to = now() WHERE interface_id = $1 AND valid_to IS NULL", &[&iface]).await?;
                 tx.execute("DELETE FROM interfaces WHERE id = $1", &[&iface]).await?;
                 tx.execute(
                     "INSERT INTO interface_tombstones (interface_id, node_name, deleted_at)

@@ -18,12 +18,12 @@ use std::collections::HashMap;
 use std::os::unix::fs::FileExt;
 use std::sync::RwLock;
 
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::field::{self, Field, FieldObject, FieldVal};
-use crate::packet::{MProto, MPROTO_ALL};
+use crate::packet::{MPROTO_ALL, MProto};
 use crate::parsers::{Parser, ParserSlot};
-use crate::session::{PosBuf, RootId, SctpChunk, Session, SessionId, TcpSeg, TimeVal, SESSIONID_LEN};
+use crate::session::{PosBuf, RootId, SESSIONID_LEN, SctpChunk, Session, SessionId, TcpSeg, TimeVal};
 
 // ------------------------------------------------------------------------------------- registry
 
@@ -531,7 +531,16 @@ impl SpillFile {
         let path = std::path::Path::new(dir).join(format!("ark-ingest-spill-{}-{shard}.bin", std::process::id()));
         let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path)?;
         let _ = std::fs::remove_file(&path);
-        Ok(SpillFile { file, end: 0, live_records: 0, live_bytes: 0, regions: Vec::new(), comp: zstd::bulk::Compressor::new(level)?, buf: Vec::new(), synced: 0 })
+        Ok(SpillFile {
+            file,
+            end: 0,
+            live_records: 0,
+            live_bytes: 0,
+            regions: Vec::new(),
+            comp: zstd::bulk::Compressor::new(level)?,
+            buf: Vec::new(),
+            synced: 0,
+        })
     }
 
     /// Write one record; `Err` (e.g. disk full) leaves nothing allocated.
@@ -744,7 +753,12 @@ mod tests {
     #[test]
     fn http_mid_body_hash() {
         let req: &[u8] = b"POST /x HTTP/1.1\r\nHost: a.example\r\nContent-Length: 10\r\n\r\nhello";
-        let r = check(testutil::session(), crate::parsers::classify_tcp, &[(req, 0)], &[(b"world", 0), (b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", 1)]);
+        let r = check(
+            testutil::session(),
+            crate::parsers::classify_tcp,
+            &[(req, 0)],
+            &[(b"world", 0), (b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", 1)],
+        );
         assert!(r.has_protocol("http"));
         assert!(testutil::strs(&r, "http.md5").contains(&"fc5e038d38a57032085441e7fe7010b0".to_string()));
     }

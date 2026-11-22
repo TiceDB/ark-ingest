@@ -136,11 +136,8 @@ impl FlowOptions {
     pub fn from_config(cfg: &Config) -> FlowOptions {
         let r = &cfg.raw;
         let ports_s = r.str_list("flowCollectorPorts", Some(DEFAULT_PORTS)).unwrap_or_default();
-        let ports = if ports_s.iter().any(|p| p == "any" || p == "*") {
-            Vec::new()
-        } else {
-            ports_s.iter().filter_map(|p| p.parse::<u16>().ok()).collect()
-        };
+        let ports =
+            if ports_s.iter().any(|p| p == "any" || p == "*") { Vec::new() } else { ports_s.iter().filter_map(|p| p.parse::<u16>().ok()).collect() };
         FlowOptions {
             formats: r.str_list("flowFormats", Some("")).unwrap_or_default(),
             ports,
@@ -255,9 +252,7 @@ impl Collector {
             Some(k @ (FlowKind::NetflowV5 | FlowKind::NetflowV9 | FlowKind::Ipfix)) if self.opt.accepts(k) => {
                 self.nf.datagram(exporter, payload, recv_ms, &mut self.recs, &mut self.stats)
             }
-            Some(FlowKind::Sflow) if self.opt.accepts(FlowKind::Sflow) => {
-                self.sf.datagram(payload, recv_ms, &mut self.recs, &mut self.stats)
-            }
+            Some(FlowKind::Sflow) if self.opt.accepts(FlowKind::Sflow) => self.sf.datagram(payload, recv_ms, &mut self.recs, &mut self.stats),
             _ => {
                 self.stats.datagrams_unknown += 1;
                 return false;

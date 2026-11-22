@@ -2,8 +2,8 @@
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 #[derive(Default)]
 pub struct Metrics {
@@ -90,7 +90,13 @@ impl Metrics {
         put("arkworker_packets_read_total", "counter", "", g(&self.packets_read));
         put("arkworker_bytes_read_total", "counter", "", g(&self.bytes_read));
         put("arkworker_sessions_total", "counter", "", g(&self.sessions));
-        for (r, c) in [("emitted", &self.docs_emitted), ("acked", &self.docs_acked), ("dup_409", &self.docs_dup), ("dead_lettered", &self.docs_dead), ("draft", &self.drafts)] {
+        for (r, c) in [
+            ("emitted", &self.docs_emitted),
+            ("acked", &self.docs_acked),
+            ("dup_409", &self.docs_dup),
+            ("dead_lettered", &self.docs_dead),
+            ("draft", &self.drafts),
+        ] {
             put("arkworker_docs_total", "counter", &format!("result=\"{r}\""), g(c));
         }
         put("arkworker_open_sessions", "gauge", "", g(&self.open_sessions));
@@ -149,7 +155,11 @@ pub fn serve(addr: &str, m: &'static Metrics, worker: String, class: String) -> 
             } else {
                 ("404 Not Found", "not found\n".to_string())
             };
-            let _ = write!(c, "HTTP/1.1 {code}\r\ncontent-type: text/plain; version=0.0.4\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+            let _ = write!(
+                c,
+                "HTTP/1.1 {code}\r\ncontent-type: text/plain; version=0.0.4\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
         }
     })?;
     Ok(())

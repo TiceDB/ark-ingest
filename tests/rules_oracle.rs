@@ -27,9 +27,7 @@ fn rules_oracle_field_set_subset() {
     }
     let dir = std::env::temp_dir().join(format!("ark-rules-oracle-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let ini = std::fs::read_to_string(format!("{root}/oracle/rules/rules.ini.in"))
-        .unwrap()
-        .replace("RULESDIR", &format!("{root}/oracle/rules"));
+    let ini = std::fs::read_to_string(format!("{root}/oracle/rules/rules.ini.in")).unwrap().replace("RULESDIR", &format!("{root}/oracle/rules"));
     let ini_path = dir.join("rules.ini");
     std::fs::write(&ini_path, ini).unwrap();
     for p in PCAPS {

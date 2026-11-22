@@ -120,14 +120,8 @@ fn walk(t: &Template, cfg: &ScannerConfig, out: &mut Vec<Found>) {
             if !md.is_file() {
                 continue;
             }
-            let mtime_ns = md
-                .modified()
-                .ok()
-                .and_then(|m| m.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_nanos() as i64)
-                .unwrap_or(0);
-            let marker = !cfg.done_marker_suffix.is_empty()
-                && Path::new(&format!("{}{}", path.display(), cfg.done_marker_suffix)).exists();
+            let mtime_ns = md.modified().ok().and_then(|m| m.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_nanos() as i64).unwrap_or(0);
+            let marker = !cfg.done_marker_suffix.is_empty() && Path::new(&format!("{}{}", path.display(), cfg.done_marker_suffix)).exists();
             out.push(Found { path, interface, size: md.len(), mtime_ns, marker });
         }
     }

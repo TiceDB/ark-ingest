@@ -9,7 +9,7 @@ use pyo3::types::{PyBytes, PyInt, PyList, PyString};
 
 use super::*;
 use crate::field::{self, FieldId, FieldVal};
-use crate::packet::{MProto, MPROTO_ALL};
+use crate::packet::{MPROTO_ALL, MProto};
 use crate::parsers::{self as ps, ParserBuf};
 use crate::session::tcpflag;
 
@@ -20,9 +20,28 @@ use crate::session::tcpflag;
 /// Arkime's internal getter fields (`arkime_field_by_exp_add_internal` in field.c), positions counted down
 /// from ARKIME_FIELDS_MAX (1024) in registration order.
 const GETTERS: &[&str] = &[
-    "ip.src", "port.src", "ip.dst", "port.dst", "tcpflags.syn", "tcpflags.syn-ack", "tcpflags.ack", "tcpflags.psh",
-    "tcpflags.rst", "tcpflags.fin", "tcpflags.urg", "tcpflags.ece", "tcpflags.cwr", "tcpflags.ae", "tcp.synSet",
-    "packets.src", "packets.dst", "databytes.src", "databytes.dst", "communityId", "ip.dst:port", "dst.ip:port",
+    "ip.src",
+    "port.src",
+    "ip.dst",
+    "port.dst",
+    "tcpflags.syn",
+    "tcpflags.syn-ack",
+    "tcpflags.ack",
+    "tcpflags.psh",
+    "tcpflags.rst",
+    "tcpflags.fin",
+    "tcpflags.urg",
+    "tcpflags.ece",
+    "tcpflags.cwr",
+    "tcpflags.ae",
+    "tcp.synSet",
+    "packets.src",
+    "packets.dst",
+    "databytes.src",
+    "databytes.dst",
+    "communityId",
+    "ip.dst:port",
+    "dst.ip:port",
 ];
 const FIELDS_MAX: i32 = 1024;
 
@@ -394,11 +413,8 @@ fn getter<'py>(py: Python<'py>, s: &Session, pos: i32) -> Py<PyAny> {
         },
         _ => {
             // ip.dst:port / dst.ip:port
-            let v = if s.is_v4() {
-                format!("{}:{}", ip_str(&s.addr2), s.port2)
-            } else {
-                format!("{}.{}", std::net::Ipv6Addr::from(s.addr2), s.port2)
-            };
+            let v =
+                if s.is_v4() { format!("{}:{}", ip_str(&s.addr2), s.port2) } else { format!("{}.{}", std::net::Ipv6Addr::from(s.addr2), s.port2) };
             v.into_pyobject(py).unwrap().into_any().unbind()
         }
     }
@@ -539,9 +555,7 @@ fn packet_set(packet: u64, field: &str, value: i64) -> PyResult<()> {
         let m = &mut unsafe { &mut *pc.pkt }.m;
         match field {
             "etherOffset" => m.ether_offset = v as u16,
-            "mProtocol" => {
-                m.mprotocol = if v == 0 { MProto::None } else { MPROTO_ALL.get(v as usize - 1).copied().unwrap_or(m.mprotocol) }
-            }
+            "mProtocol" => m.mprotocol = if v == 0 { MProto::None } else { MPROTO_ALL.get(v as usize - 1).copied().unwrap_or(m.mprotocol) },
             "outerEtherOffset" => m.outer_ether_offset = v as u16,
             "outerIpOffset" => m.outer_ip_offset = v as u16,
             "outerv6" => m.outerv6 = v != 0,

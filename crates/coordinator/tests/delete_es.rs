@@ -9,14 +9,8 @@ use serde_json::{Value, json};
 use std::time::Duration;
 
 const ES: common::EsUrl = common::EsUrl;
-const INDICES: &[&str] = &[
-    "coordtest_sessions3-251120",
-    "coordtest_sessions3-251121",
-    "coordtest_files",
-    "coordtest_sequence",
-    "coordtest_stats",
-    "coordtest_dstats",
-];
+const INDICES: &[&str] =
+    &["coordtest_sessions3-251120", "coordtest_sessions3-251121", "coordtest_files", "coordtest_sequence", "coordtest_stats", "coordtest_dstats"];
 
 async fn es(c: &reqwest::Client, method: reqwest::Method, path: &str, body: Option<Value>) -> Value {
     let mut r = c.request(method, format!("{ES}/{path}"));
@@ -59,14 +53,20 @@ async fn delete_interface_job() {
             bulk += &format!("{}\n{}\n", json!({"index": {"_index": idx}}), json!({"node": node, "k": k}));
         }
         for n in [101, 102] {
-            bulk += &format!("{}\n{}\n", json!({"index": {"_index": "coordtest_files", "_id": format!("{node}-{n}")}}),
-                             json!({"node": node, "num": n, "name": format!("/x/{node}-{n}.pcap")}));
+            bulk += &format!(
+                "{}\n{}\n",
+                json!({"index": {"_index": "coordtest_files", "_id": format!("{node}-{n}")}}),
+                json!({"node": node, "num": n, "name": format!("/x/{node}-{n}.pcap")})
+            );
         }
         bulk += &format!("{}\n{}\n", json!({"index": {"_index": "coordtest_sequence", "_id": format!("fn-{node}")}}), json!({}));
         bulk += &format!("{}\n{}\n", json!({"index": {"_index": "coordtest_stats", "_id": node}}), json!({"nodeName": node}));
         for iv in [60, 600] {
-            bulk += &format!("{}\n{}\n", json!({"index": {"_index": "coordtest_dstats", "_id": format!("{node}-7-{iv}")}}),
-                             json!({"nodeName": node, "interval": iv}));
+            bulk += &format!(
+                "{}\n{}\n",
+                json!({"index": {"_index": "coordtest_dstats", "_id": format!("{node}-7-{iv}")}}),
+                json!({"nodeName": node, "interval": iv})
+            );
         }
     }
     let r = c.post(format!("{ES}/_bulk?refresh=true")).header("content-type", "application/x-ndjson").body(bulk).send().await.unwrap();

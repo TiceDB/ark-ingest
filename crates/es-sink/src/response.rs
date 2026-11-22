@@ -38,8 +38,7 @@ pub struct ParsedBulk {
 }
 
 pub fn parse_bulk_response(body: &[u8]) -> Result<ParsedBulk, String> {
-    let r: BulkResponse =
-        serde_json::from_slice(body).map_err(|e| format!("bad bulk response json: {e}"))?;
+    let r: BulkResponse = serde_json::from_slice(body).map_err(|e| format!("bad bulk response json: {e}"))?;
     let items = r
         .items
         .into_iter()

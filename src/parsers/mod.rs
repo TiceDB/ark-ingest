@@ -215,9 +215,7 @@ struct ClassHead(Vec<Classifier>);
 
 impl ClassHead {
     fn add(&mut self, c: Classifier) {
-        let dup = self.0.iter().any(|x| {
-            x.offset == c.offset && std::ptr::fn_addr_eq(x.func, c.func) && x.name == c.name && x.matchb == c.matchb
-        });
+        let dup = self.0.iter().any(|x| x.offset == c.offset && std::ptr::fn_addr_eq(x.func, c.func) && x.name == c.name && x.matchb == c.matchb);
         if !dup {
             self.0.push(c);
         }
@@ -514,8 +512,7 @@ pub fn classify_sctp(s: &mut Session, proto: u32, data: &[u8], which: usize) {
 }
 
 /// `ArkimeParserBuf_t`: per-direction reassembly buffer for framed protocols.
-#[derive(Clone)]
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct ParserBuf {
     pub buf: [Vec<u8>; 2],
     pub skipping: [usize; 2],
@@ -648,7 +645,6 @@ macro_rules! register_parsers {
         pub const PARSERS: &[(&str, fn(&mut ParserInit))] = &[$((stringify!($name), $name::init)),*];
     };
 }
-
 
 register_parsers! {
     adb,

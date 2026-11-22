@@ -57,17 +57,13 @@ impl EsClient {
 
     /// Start an async `_delete_by_query`; returns the task id.
     pub async fn delete_by_query_async(&self, indices: &str, query: &Value) -> anyhow::Result<String> {
-        let (_, v) = self
-            .req(Method::POST, &self.dbq_path(indices, false, true), Some(&json!({"query": query})))
-            .await?;
+        let (_, v) = self.req(Method::POST, &self.dbq_path(indices, false, true), Some(&json!({"query": query}))).await?;
         v["task"].as_str().map(String::from).with_context(|| format!("no task in response: {v}"))
     }
 
     /// Synchronous `_delete_by_query` (small indices); returns the deleted count.
     pub async fn delete_by_query(&self, indices: &str, query: &Value) -> anyhow::Result<i64> {
-        let (_, v) = self
-            .req(Method::POST, &self.dbq_path(indices, true, true), Some(&json!({"query": query})))
-            .await?;
+        let (_, v) = self.req(Method::POST, &self.dbq_path(indices, true, true), Some(&json!({"query": query}))).await?;
         Ok(v["deleted"].as_i64().unwrap_or(0))
     }
 
@@ -82,11 +78,7 @@ impl EsClient {
 
     pub async fn count(&self, indices: &str, query: &Value) -> anyhow::Result<i64> {
         let (st, v) = self
-            .req(
-                Method::POST,
-                &format!("{indices}/_count?ignore_unavailable=true&allow_no_indices=true"),
-                Some(&json!({"query": query})),
-            )
+            .req(Method::POST, &format!("{indices}/_count?ignore_unavailable=true&allow_no_indices=true"), Some(&json!({"query": query})))
             .await?;
         if st == StatusCode::NOT_FOUND {
             return Ok(0);
@@ -95,21 +87,17 @@ impl EsClient {
     }
 
     pub async fn refresh(&self, indices: &str) -> anyhow::Result<()> {
-        self.req(Method::POST, &format!("{indices}/_refresh?ignore_unavailable=true&allow_no_indices=true"), None)
-            .await?;
+        self.req(Method::POST, &format!("{indices}/_refresh?ignore_unavailable=true&allow_no_indices=true"), None).await?;
         Ok(())
     }
 
     /// Concrete index names matching `pattern` (open and closed).
     pub async fn indices(&self, pattern: &str) -> anyhow::Result<Vec<String>> {
-        let (st, v) = self
-            .req(Method::GET, &format!("_cat/indices/{pattern}?format=json&h=index&expand_wildcards=open,closed"), None)
-            .await?;
+        let (st, v) = self.req(Method::GET, &format!("_cat/indices/{pattern}?format=json&h=index&expand_wildcards=open,closed"), None).await?;
         if st == StatusCode::NOT_FOUND {
             return Ok(vec![]);
         }
-        let mut out: Vec<String> =
-            v.as_array().into_iter().flatten().filter_map(|r| r["index"].as_str().map(String::from)).collect();
+        let mut out: Vec<String> = v.as_array().into_iter().flatten().filter_map(|r| r["index"].as_str().map(String::from)).collect();
         out.sort();
         Ok(out)
     }
@@ -127,9 +115,7 @@ impl EsClient {
         let (_, v) = self
             .req(
                 Method::POST,
-                &format!(
-                    "{indices}/_forcemerge?only_expunge_deletes=true&wait_for_completion=false&ignore_unavailable=true&allow_no_indices=true"
-                ),
+                &format!("{indices}/_forcemerge?only_expunge_deletes=true&wait_for_completion=false&ignore_unavailable=true&allow_no_indices=true"),
                 None,
             )
             .await?;
@@ -145,13 +131,5 @@ impl EsClient {
 
 /// Percent-encode a document id for a URL path.
 pub fn enc(s: &str) -> String {
-    s.bytes()
-        .map(|b| {
-            if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
-                (b as char).to_string()
-            } else {
-                format!("%{b:02X}")
-            }
-        })
-        .collect()
+    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }

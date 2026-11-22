@@ -4,21 +4,14 @@ use crate::error::{Error, Result};
 
 /// Interface ids: 1–128 chars of `[A-Za-z0-9._:@-]`, not starting with a dot or dash.
 pub fn validate_interface_id(id: &str) -> Result<()> {
-    let ok = !id.is_empty()
-        && id.len() <= 128
-        && !id.starts_with(['.', '-'])
-        && id.chars().all(|c| c.is_ascii_alphanumeric() || "._:@-".contains(c));
+    let ok = !id.is_empty() && id.len() <= 128 && !id.starts_with(['.', '-']) && id.chars().all(|c| c.is_ascii_alphanumeric() || "._:@-".contains(c));
     if ok { Ok(()) } else { Err(Error::BadRequest(format!("invalid interface id {id:?}"))) }
 }
 
 /// Apply the node template and sanitise to `[A-Za-z0-9._-]` (Arkime uses the node name inside ES
 /// document ids such as `fn-<node>` and `<node>-<num>`).
 pub fn node_name(template: &str, interface: &str) -> String {
-    template
-        .replace("{interface}", interface)
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || "._-".contains(c) { c } else { '_' })
-        .collect()
+    template.replace("{interface}", interface).chars().map(|c| if c.is_ascii_alphanumeric() || "._-".contains(c) { c } else { '_' }).collect()
 }
 
 /// Node name with a short hash suffix, used when the sanitised name collides with another interface.

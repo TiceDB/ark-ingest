@@ -244,10 +244,7 @@ impl GeoDb {
                         .flatten();
                 }
                 if g.city.is_none() {
-                    g.city = res
-                        .decode_path::<String>(&[PathElement::Key("city"), PathElement::Key("names"), PathElement::Key("en")])
-                        .ok()
-                        .flatten();
+                    g.city = res.decode_path::<String>(&[PathElement::Key("city"), PathElement::Key("names"), PathElement::Key("en")]).ok().flatten();
                 }
             }
         }

@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct LeaseFile {
@@ -142,7 +142,14 @@ impl Coordinator {
         self.post(&format!("/v1/lease/{}/complete", enc(stream)), body, Some(Duration::from_secs(300)))
     }
 
-    pub fn release(&self, stream: &str, generation: i64, reason: &str, checkpoint_ref: Option<&str>, watermark: Option<i64>) -> Result<Value, CoordError> {
+    pub fn release(
+        &self,
+        stream: &str,
+        generation: i64,
+        reason: &str,
+        checkpoint_ref: Option<&str>,
+        watermark: Option<i64>,
+    ) -> Result<Value, CoordError> {
         let b = json!({"gen": generation, "worker_id": self.worker_id, "reason": reason, "checkpoint_ref": checkpoint_ref, "watermark": watermark});
         self.post(&format!("/v1/lease/{}/release", enc(stream)), &b, Some(Duration::from_secs(60)))
     }

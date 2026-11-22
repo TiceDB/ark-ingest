@@ -17,7 +17,17 @@ fn run(plugins: &str, plugins_dir: &str, pcap: &str) -> Option<(serde_json::Valu
     let root = env!("CARGO_MANIFEST_DIR");
     let out = Command::new(env!("CARGO_BIN_EXE_ark-ingest"))
         .args(["--tests", "-c", &format!("{root}/oracle/python/python.ini"), "-n", "test"])
-        .args(["-o", "disablePython=false", "-o", &format!("plugins={plugins}"), "-o", &format!("pluginsDir={}", plugins_dir.split(';').map(|d| if d.starts_with('/') { d.to_string() } else { format!("{root}/{d}") }).collect::<Vec<_>>().join(";"))])
+        .args([
+            "-o",
+            "disablePython=false",
+            "-o",
+            &format!("plugins={plugins}"),
+            "-o",
+            &format!(
+                "pluginsDir={}",
+                plugins_dir.split(';').map(|d| if d.starts_with('/') { d.to_string() } else { format!("{root}/{d}") }).collect::<Vec<_>>().join(";")
+            ),
+        ])
         .args(["-r", &pcap])
         .output()
         .expect("run ark-ingest");
@@ -61,8 +71,15 @@ fn python_t_and_hazards() {
         }
     }
     for want in [
-        "bogus-rejected", "pb-rejected", "pkt-rejected", "stale-rejected", "unknown-pos--1", "unknown-add-False",
-        "late-define-rejected", "nul-rejected", "kept-view-released",
+        "bogus-rejected",
+        "pb-rejected",
+        "pkt-rejected",
+        "stale-rejected",
+        "unknown-pos--1",
+        "unknown-add-False",
+        "late-define-rejected",
+        "nul-rejected",
+        "kept-view-released",
     ] {
         assert!(results.contains(want), "missing {want} in {results:?}");
     }

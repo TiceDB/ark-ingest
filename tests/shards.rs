@@ -41,7 +41,9 @@ fn shards_and_spill_do_not_change_output() {
     for p in &pcaps {
         let one = docs(&[p], "timeoutMode=exact\npacketThreads=1");
         assert!(!one.is_empty(), "{p}");
-        for extra in ["timeoutMode=exact\npacketThreads=2", "timeoutMode=exact\npacketThreads=4", "timeoutMode=exact\npacketThreads=4\nspillForce=true"] {
+        for extra in
+            ["timeoutMode=exact\npacketThreads=2", "timeoutMode=exact\npacketThreads=4", "timeoutMode=exact\npacketThreads=4\nspillForce=true"]
+        {
             assert_eq!(one, docs(&[p], extra), "{p} with {extra}");
         }
         let arkime = docs(&[p], "packetThreads=1");

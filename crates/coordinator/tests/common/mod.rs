@@ -161,19 +161,9 @@ pub async fn exec(st: &AppState, sql: &str, p: &[&(dyn tokio_postgres::types::To
 }
 
 pub fn reg(interface: &str, path: &Path) -> ark_coordinator::registry::RegisterRequest {
-    ark_coordinator::registry::RegisterRequest {
-        interface: interface.into(),
-        path: path.to_string_lossy().into(),
-        ..Default::default()
-    }
+    ark_coordinator::registry::RegisterRequest { interface: interface.into(), path: path.to_string_lossy().into(), ..Default::default() }
 }
 
 pub fn lease_req(worker: &str, class: &str) -> ark_coordinator::lease::LeaseRequest {
-    ark_coordinator::lease::LeaseRequest {
-        worker_id: worker.into(),
-        class: class.into(),
-        capacity: 1,
-        max_files: None,
-        max_bytes: None,
-    }
+    ark_coordinator::lease::LeaseRequest { worker_id: worker.into(), class: class.into(), capacity: 1, max_files: None, max_bytes: None }
 }

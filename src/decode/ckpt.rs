@@ -96,7 +96,13 @@ impl Decoder {
         let mut frags: Vec<FragRec> = self
             .frags
             .iter()
-            .map(|(k, e)| FragRec { key: *k, secs: e.secs, have_no_flags: e.have_no_flags, seq: e.seq, packets: e.packets.iter().map(PktRec::from_packet).collect() })
+            .map(|(k, e)| FragRec {
+                key: *k,
+                secs: e.secs,
+                have_no_flags: e.have_no_flags,
+                seq: e.seq,
+                packets: e.packets.iter().map(PktRec::from_packet).collect(),
+            })
             .collect();
         frags.sort_by_key(|f| f.seq);
         DecoderState {
@@ -113,7 +119,10 @@ impl Decoder {
         self.frags.clear();
         self.frag_lru.clear();
         for f in &st.frags {
-            self.frags.insert(f.key, FragEntry { packets: f.packets.iter().map(PktRec::to_packet).collect(), secs: f.secs, have_no_flags: f.have_no_flags, seq: f.seq });
+            self.frags.insert(
+                f.key,
+                FragEntry { packets: f.packets.iter().map(PktRec::to_packet).collect(), secs: f.secs, have_no_flags: f.have_no_flags, seq: f.seq },
+            );
             self.frag_lru.insert(f.seq, f.key);
         }
         self.frag_seq = st.frag_seq;

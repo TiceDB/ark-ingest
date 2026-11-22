@@ -37,9 +37,7 @@ impl PcapReader {
                 // Raw inflate from a Z_FULL_FLUSH point (viewer: createInflateRaw).
                 let mut d = flate2::Decompress::new(false);
                 let mut buf = vec![0u8; want.max(1) + 0x20000];
-                let _ = d
-                    .decompress(src, &mut buf, flate2::FlushDecompress::Sync)
-                    .map_err(io::Error::other)?;
+                let _ = d.decompress(src, &mut buf, flate2::FlushDecompress::Sync).map_err(io::Error::other)?;
                 buf.truncate(d.total_out() as usize);
                 out = buf;
             }

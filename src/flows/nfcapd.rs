@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 
-use super::{v4, FlowKind, FlowRecord};
+use super::{FlowKind, FlowRecord, v4};
 
 pub const MAGIC: [u8; 2] = [0x0c, 0xa5];
 
@@ -101,7 +101,9 @@ pub fn parse(data: &[u8], f: &mut dyn FnMut(Vec<FlowRecord>)) -> Result<NfcapdSt
     }
     let layout = le16(data, 2);
     if layout != 2 {
-        return Err(format!("nfcapd layout version {layout} not supported (nfdump 1.6 files: convert with `nfdump -r old -w new` using nfdump >= 1.7)"));
+        return Err(format!(
+            "nfcapd layout version {layout} not supported (nfdump 1.6 files: convert with `nfdump -r old -w new` using nfdump >= 1.7)"
+        ));
     }
     let compression = data[16];
     if data[17] != 0 {

@@ -19,10 +19,42 @@ pub const HTTP_HEAD: u8 = 2;
 pub const HTTP_CONNECT: u8 = 5;
 
 pub const METHOD_STRINGS: [&str; 36] = [
-    "DELETE", "GET", "HEAD", "POST", "PUT", "CONNECT", "OPTIONS", "TRACE", "COPY", "LOCK", "MKCOL", "MOVE",
-    "PROPFIND", "PROPPATCH", "SEARCH", "UNLOCK", "ACL", "BIND", "REBIND", "UNBIND", "MKCALENDAR", "REPORT",
-    "MKACTIVITY", "CHECKOUT", "MERGE", "M-SEARCH", "NOTIFY", "SUBSCRIBE", "UNSUBSCRIBE", "PATCH", "PURGE", "LINK",
-    "UNLINK", "SOURCE", "PRI", "QUERY",
+    "DELETE",
+    "GET",
+    "HEAD",
+    "POST",
+    "PUT",
+    "CONNECT",
+    "OPTIONS",
+    "TRACE",
+    "COPY",
+    "LOCK",
+    "MKCOL",
+    "MOVE",
+    "PROPFIND",
+    "PROPPATCH",
+    "SEARCH",
+    "UNLOCK",
+    "ACL",
+    "BIND",
+    "REBIND",
+    "UNBIND",
+    "MKCALENDAR",
+    "REPORT",
+    "MKACTIVITY",
+    "CHECKOUT",
+    "MERGE",
+    "M-SEARCH",
+    "NOTIFY",
+    "SUBSCRIBE",
+    "UNSUBSCRIBE",
+    "PATCH",
+    "PURGE",
+    "LINK",
+    "UNLINK",
+    "SOURCE",
+    "PRI",
+    "QUERY",
 ];
 
 const M_ACL: u8 = 16;
@@ -325,8 +357,7 @@ pub trait HttpCallbacks {
     fn on_message_complete(&mut self, p: &HttpParser);
 }
 
-#[derive(Clone, Copy, Debug)]
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct HttpParser {
     pub ptype: u8,
     pub flags: u8,
@@ -982,8 +1013,7 @@ impl HttpParser {
                                 self.header_state = H_GENERAL;
                             }
                             H_TRANSFER_ENCODING => {
-                                self.header_state =
-                                    if c == b'c' { H_MATCHING_TRANSFER_ENCODING_CHUNKED } else { H_GENERAL };
+                                self.header_state = if c == b'c' { H_MATCHING_TRANSFER_ENCODING_CHUNKED } else { H_GENERAL };
                             }
                             H_CONTENT_LENGTH => {
                                 if !is_num(ch) {

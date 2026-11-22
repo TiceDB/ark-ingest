@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use es_sink::{Action, Op};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use super::ckptfile::{self, CkDir, CkKind, Header, PartInfo, PartReader, PartWriter, SharedPart};
 use super::coord::{CoordError, Coordinator, Lease, LeaseFile};
@@ -20,10 +20,10 @@ use super::metrics::Metrics;
 use crate::config::Config;
 use crate::db::{Doc, DocCtx, IdMode};
 use crate::engine::{DocSink, Engine};
+use crate::esout::FilesTable;
 use crate::esout::{self, EsClient, EsOptions, InputFile, LiveCounters, StatsThread};
 use crate::json::js0n_str;
 use crate::packet::Packet;
-use crate::esout::FilesTable;
 use crate::writer::{self, Storage};
 
 /// Worker-wide context shared by all lease threads.
@@ -58,10 +58,23 @@ pub struct WFile {
 
 impl WFile {
     fn from_input(f: &InputFile) -> WFile {
-        WFile { name: f.name.clone(), size: f.size, num: f.num, created: true, sessions_started: f.sessions_started, sessions_present: f.sessions_present }
+        WFile {
+            name: f.name.clone(),
+            size: f.size,
+            num: f.num,
+            created: true,
+            sessions_started: f.sessions_started,
+            sessions_present: f.sessions_present,
+        }
     }
     fn into_input(self) -> InputFile {
-        InputFile { name: self.name, size: self.size, num: self.num, sessions_started: self.sessions_started, sessions_present: self.sessions_present }
+        InputFile {
+            name: self.name,
+            size: self.size,
+            num: self.num,
+            sessions_started: self.sessions_started,
+            sessions_present: self.sessions_present,
+        }
     }
 }
 
@@ -302,7 +315,9 @@ fn create_files_doc(es: &EsClient, num: u32, name: &str, size: u64, ts_sec: i64,
     let mut b: Vec<u8> = Vec::with_capacity(512);
     b.extend_from_slice(format!("{{\"num\":{num}, \"name\":").as_bytes());
     js0n_str(&mut b, name.as_bytes(), true);
-    b.extend_from_slice(format!(", \"first\":{}, \"node\":\"{}\", \"filesize\":{}, \"locked\":{}", ts_sec as u64, es.opt.node, size, es.opt.locked as u8).as_bytes());
+    b.extend_from_slice(
+        format!(", \"first\":{}, \"node\":\"{}\", \"filesize\":{}, \"locked\":{}", ts_sec as u64, es.opt.node, size, es.opt.locked as u8).as_bytes(),
+    );
     if es.opt.gap_packet_pos {
         b.extend_from_slice(b", \"packetPosEncoding\": \"gap0\"");
     }
@@ -425,7 +440,11 @@ impl<'a> Run<'a> {
             files: Arc::default(),
             storage: None,
             nums: Arc::default(),
-            st: WState { lease_kind: lease.kind.clone(), reparse_job: lease.reparse.as_ref().and_then(|r| r["job_id"].as_i64()), ..Default::default() },
+            st: WState {
+                lease_kind: lease.kind.clone(),
+                reparse_job: lease.reparse.as_ref().and_then(|r| r["job_id"].as_i64()),
+                ..Default::default()
+            },
             ckdir: CkDir::new(&ctx.ckpt_root, &lease.stream),
             ck_seq: 0,
             base_ref: None,
@@ -515,7 +534,12 @@ impl<'a> Run<'a> {
         w.lease_kind = self.lease.kind.clone();
         w.reparse_job = self.st.reparse_job;
         self.st = w;
-        eprintln!("INFO - {}: restored {n} open sessions from {href} in {:.2}s{}", self.lease.stream, t0.elapsed().as_secs_f64(), if progress { " (resuming inside the batch)" } else { "" });
+        eprintln!(
+            "INFO - {}: restored {n} open sessions from {href} in {:.2}s{}",
+            self.lease.stream,
+            t0.elapsed().as_secs_f64(),
+            if progress { " (resuming inside the batch)" } else { "" }
+        );
         Ok(progress)
     }
 
@@ -577,7 +601,10 @@ impl<'a> Run<'a> {
         };
         let (est, info) = self.engine.as_mut().unwrap().ckpt_export(&mut self.sink, mk)?;
         if info.closed_unspillable > 0 {
-            eprintln!("WARNING - {}: {} sessions could not be serialised and were saved at the checkpoint", self.lease.stream, info.closed_unspillable);
+            eprintln!(
+                "WARNING - {}: {} sessions could not be serialised and were saved at the checkpoint",
+                self.lease.stream, info.closed_unspillable
+            );
         }
         let mut pinfo = vec![];
         for (k, slot) in parts.lock().unwrap().iter().enumerate() {
@@ -715,7 +742,10 @@ impl<'a> Run<'a> {
         if !(200..300).contains(&r.status) {
             return Err(format!("reparse delete: HTTP {} {}", r.status, r.body));
         }
-        eprintln!("INFO - {}: re-parse job {}: deleted {} documents of node {} in [{from}, {to}] ns", self.lease.stream, rp["job_id"], r.body["deleted"], self.lease.node);
+        eprintln!(
+            "INFO - {}: re-parse job {}: deleted {} documents of node {} in [{from}, {to}] ns",
+            self.lease.stream, rp["job_id"], r.body["deleted"], self.lease.node
+        );
         Ok(())
     }
 
@@ -758,9 +788,19 @@ impl<'a> Run<'a> {
             self.ctx.late_handed_back.lock().unwrap().extend(g.iter().map(|f| f.file_id));
             for f in g {
                 self.results.push(json!({"file_id": f.file_id, "status": "queued"}));
-                self.st.progress.push(FileProg { file_id: f.file_id, idx: u32::MAX, records: 0, done: true, result: Some(json!({"file_id": f.file_id, "status": "queued"}).to_string()) });
+                self.st.progress.push(FileProg {
+                    file_id: f.file_id,
+                    idx: u32::MAX,
+                    records: 0,
+                    done: true,
+                    result: Some(json!({"file_id": f.file_id, "status": "queued"}).to_string()),
+                });
             }
-            eprintln!("INFO - {}: late file(s) {:?}: re-parse window [{from}, {to}] requested after this batch", self.lease.stream, g.iter().map(|f| f.file_id).collect::<Vec<_>>());
+            eprintln!(
+                "INFO - {}: late file(s) {:?}: re-parse window [{from}, {to}] requested after this batch",
+                self.lease.stream,
+                g.iter().map(|f| f.file_id).collect::<Vec<_>>()
+            );
             self.st.late_windows.push((from, to));
             return Ok(());
         }
@@ -812,7 +852,8 @@ impl<'a> Run<'a> {
             self.nums.lock().unwrap().insert(idx, num);
             let e = self.engine.as_ref().unwrap();
             e.set_input_name(idx, &f.path);
-            let inp = Input::open(&f.path, f.file_id, idx, skip, e.cfg.read_truncated_packets, e.keep_oversize).map_err(|e| Stop::Error(format!("{}: {e}", f.path)))?;
+            let inp = Input::open(&f.path, f.file_id, idx, skip, e.cfg.read_truncated_packets, e.keep_oversize)
+                .map_err(|e| Stop::Error(format!("{}: {e}", f.path)))?;
             inputs.push(inp);
         }
         // drop stale progress entries of this group; they are rewritten on the next checkpoint
@@ -820,9 +861,7 @@ impl<'a> Run<'a> {
         self.st.progress.retain(|p| !ids.contains(&p.file_id));
         let (acc_start, dedup) = match (resume, cur) {
             (true, Some(gp)) => (gp.acc_start, gp.dedup),
-            _ => {
-                (snap(self.engine.as_mut().unwrap(), &mut self.sink), DedupState::default())
-            }
+            _ => (snap(self.engine.as_mut().unwrap(), &mut self.sink), DedupState::default()),
         };
         let mut merge = Merge::new(inputs, self.pol.dedup, dedup);
         let mut n = 0u64;
@@ -857,17 +896,20 @@ impl<'a> Run<'a> {
                     return Err(self.release_only(reason));
                 }
                 if self.ctx.shutdown.load(Relaxed) {
-                    self.st.group = Some(GroupProg { file_ids: g.iter().map(|f| f.file_id).collect(), acc_start: acc_start.clone(), dedup: merge.state.clone() });
+                    self.st.group =
+                        Some(GroupProg { file_ids: g.iter().map(|f| f.file_id).collect(), acc_start: acc_start.clone(), dedup: merge.state.clone() });
                     self.record_positions(&merge);
                     return Err(self.stop_and_release("shutdown").map_or_else(|e| e, |o| Stop::Done(o)));
                 }
                 if self.budget_stuck() {
-                    self.st.group = Some(GroupProg { file_ids: g.iter().map(|f| f.file_id).collect(), acc_start: acc_start.clone(), dedup: merge.state.clone() });
+                    self.st.group =
+                        Some(GroupProg { file_ids: g.iter().map(|f| f.file_id).collect(), acc_start: acc_start.clone(), dedup: merge.state.clone() });
                     self.record_positions(&merge);
                     return Err(self.stop_and_release("budget_exhausted").map_or_else(|e| e, |o| Stop::Done(o)));
                 }
                 if !rewriting && (self.last_ck.elapsed() >= self.pol.ck_every || self.bytes_since_ck >= self.pol.ck_bytes) {
-                    self.st.group = Some(GroupProg { file_ids: g.iter().map(|f| f.file_id).collect(), acc_start: acc_start.clone(), dedup: merge.state.clone() });
+                    self.st.group =
+                        Some(GroupProg { file_ids: g.iter().map(|f| f.file_id).collect(), acc_start: acc_start.clone(), dedup: merge.state.clone() });
                     self.record_positions(&merge);
                     self.progress_checkpoint()?;
                     self.st.group = None;
@@ -927,7 +969,8 @@ impl<'a> Run<'a> {
                 .filter(|o| o.input_idx == inp.idx)
                 .map(|o| json!({"num": o.num, "name": o.name, "packets": o.packets, "filesize": o.filesize}))
                 .collect();
-            let ledger_num = if wf.num != 0 && wf.num != u32::MAX { Some(wf.num) } else { rewritten.first().and_then(|o| o["num"].as_u64()).map(|n| n as u32) };
+            let ledger_num =
+                if wf.num != 0 && wf.num != u32::MAX { Some(wf.num) } else { rewritten.first().and_then(|o| o["num"].as_u64()).map(|n| n as u32) };
             if let Some(x) = finish_err.get(&inp.idx) {
                 status = "done_with_errors";
                 let _ = x;
@@ -1143,7 +1186,12 @@ impl<'a> Run<'a> {
         });
         match self.ctx.coord.complete(&self.lease.stream, &body) {
             Ok(v) => {
-                eprintln!("INFO - {}: batch complete ({} files, state {state}, {} docs emitted): {v}", self.lease.stream, body["files"].as_array().map_or(0, |a| a.len()), self.sink.emitted);
+                eprintln!(
+                    "INFO - {}: batch complete ({} files, state {state}, {} docs emitted): {v}",
+                    self.lease.stream,
+                    body["files"].as_array().map_or(0, |a| a.len()),
+                    self.sink.emitted
+                );
                 self.ctx.metrics.event("arkworker_lease_events_total", "event=\"completed\"");
                 for f in body["files"].as_array().into_iter().flatten() {
                     self.ctx.metrics.event("arkworker_files_total", &format!("status=\"{}\"", f["status"].as_str().unwrap_or("?")));
@@ -1300,7 +1348,10 @@ pub fn run_lease(ctx: &Ctx, lease: Lease) -> Outcome {
     let out = match res {
         Ok(o) | Err(Stop::Done(o)) => o,
         Err(Stop::Fenced) => {
-            eprintln!("ERROR - {}: lease generation {} fenced; work since the last checkpoint is replayed by the new holder", lease.stream, lease.generation);
+            eprintln!(
+                "ERROR - {}: lease generation {} fenced; work since the last checkpoint is replayed by the new holder",
+                lease.stream, lease.generation
+            );
             m.event("arkworker_lease_events_total", "event=\"fenced\"");
             Outcome::Fenced
         }

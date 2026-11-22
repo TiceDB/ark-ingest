@@ -3,7 +3,7 @@
 use crate::config::Config;
 use crate::packet::Packet;
 use crate::parsers::classify_tcp;
-use crate::session::{tcpflag as F, Session, TcpSeg};
+use crate::session::{Session, TcpSeg, tcpflag as F};
 
 const TH_FIN: u8 = 0x01;
 const TH_SYN: u8 = 0x02;

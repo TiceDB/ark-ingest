@@ -7,7 +7,7 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use super::{nfcapd, udp_of, Collector};
+use super::{Collector, nfcapd, udp_of};
 use crate::config::Config;
 use crate::db::Doc;
 use crate::decode::Decoder;
@@ -111,7 +111,10 @@ pub fn run(cfg: Config, files: &[String], mode: OutMode, stats_json: Option<&str
                 col.records(recs, clock, &mut sink);
             });
             match r {
-                Ok(st) => note(mode, format!("INFO - {f}: nfcapd blocks={} records={} v3={} skipped={}", st.blocks, st.records, st.v3_records, st.skipped_records)),
+                Ok(st) => note(
+                    mode,
+                    format!("INFO - {f}: nfcapd blocks={} records={} v3={} skipped={}", st.blocks, st.records, st.v3_records, st.skipped_records),
+                ),
                 Err(e) => {
                     note(mode, format!("ERROR - {e}"));
                     file_errors += 1;

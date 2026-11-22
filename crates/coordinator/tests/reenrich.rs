@@ -30,9 +30,13 @@ async fn reenrich_job_protocol() {
 
     let rid = |r: &serde_json::Value| r["id"].as_i64().unwrap();
     let res = |o: &str, r: &serde_json::Value| RowResult { id: rid(r), outcome: o.into(), error: None, fields_added: 1 };
-    reenrich::results(&st, id, &ResultsRequest { worker_id: "a".into(), results: vec![res("done", &rows[0]), res("skipped", &rows[1]), res("retry", &rows[2])] })
-        .await
-        .unwrap();
+    reenrich::results(
+        &st,
+        id,
+        &ResultsRequest { worker_id: "a".into(), results: vec![res("done", &rows[0]), res("skipped", &rows[1]), res("retry", &rows[2])] },
+    )
+    .await
+    .unwrap();
     // results of another worker's claim are ignored
     let r = reenrich::results(&st, id, &ResultsRequest { worker_id: "a".into(), results: vec![res("done", &c2["rows"][0])] }).await.unwrap();
     assert_eq!(r["done"], 0);

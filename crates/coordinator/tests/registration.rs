@@ -190,12 +190,7 @@ async fn scanner_readiness() {
     assert_eq!(s3.registered, 0);
     let ifs: Vec<String> = {
         let c = st.pool.get().await.unwrap();
-        c.query("SELECT interface_id FROM files_ledger ORDER BY interface_id, path", &[])
-            .await
-            .unwrap()
-            .iter()
-            .map(|r| r.get(0))
-            .collect()
+        c.query("SELECT interface_id FROM files_ledger ORDER BY interface_id, path", &[]).await.unwrap().iter().map(|r| r.get(0)).collect()
     };
     assert_eq!(ifs, vec!["eth0", "eth0", "eth1"]);
     // A new scanner (restart) does not re-register.

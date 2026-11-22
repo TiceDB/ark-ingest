@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use super::{udp_of, Collector};
+use super::{Collector, udp_of};
 use crate::config::Config;
 use crate::engine::{DocSink, PacketTap};
 use crate::packet::Packet;

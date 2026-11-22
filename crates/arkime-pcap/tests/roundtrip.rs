@@ -1,5 +1,5 @@
 use arkime_pcap::*;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -169,8 +169,24 @@ fn files_doc_fields() {
     assert_eq!(
         keys,
         [
-            "num", "name", "first", "node", "locked", "encoding", "iv", "dek", "kekId", "dekEncoding", "dekSalt", "dekIv",
-            "dekTag", "packetPosEncoding", "uncompressedBits", "compression", "startTimestamp", "firstTimestamp"
+            "num",
+            "name",
+            "first",
+            "node",
+            "locked",
+            "encoding",
+            "iv",
+            "dek",
+            "kekId",
+            "dekEncoding",
+            "dekSalt",
+            "dekIv",
+            "dekTag",
+            "packetPosEncoding",
+            "uncompressedBits",
+            "compression",
+            "startTimestamp",
+            "firstTimestamp"
         ]
     );
     assert_eq!(d["locked"], json!(0));
@@ -247,11 +263,7 @@ fn viewer_compat() {
             // apiSessions.js: file.kek = Config.sectionGet('keks', file.kekId)
             doc["kek"] = json!(KEK);
         }
-        let packets: Vec<Value> = writes
-            .iter()
-            .zip(&pkts)
-            .map(|(w, p)| json!({"pos": w.pos, "hex": hex::encode(expected_record(p))}))
-            .collect();
+        let packets: Vec<Value> = writes.iter().zip(&pkts).map(|(w, p)| json!({"pos": w.pos, "hex": hex::encode(expected_record(p))})).collect();
         // One "session" spanning every file, every 3rd packet.
         for (w, p) in writes.iter().zip(&pkts).step_by(3) {
             session.push(num, w.pos).unwrap();
@@ -280,12 +292,7 @@ fn viewer_compat() {
     std::fs::write(&mpath, serde_json::to_vec(&manifest).unwrap()).unwrap();
 
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/viewer_compat.js");
-    let out = Command::new(node_bin())
-        .arg(&script)
-        .arg(&mpath)
-        .current_dir(arkime_dir().join("viewer"))
-        .output()
-        .expect("run node");
+    let out = Command::new(node_bin()).arg(&script).arg(&mpath).current_dir(arkime_dir().join("viewer")).output().expect("run node");
     let stdout = String::from_utf8_lossy(&out.stdout);
     println!("{stdout}{}", String::from_utf8_lossy(&out.stderr));
     assert!(out.status.success(), "viewer compat failed");

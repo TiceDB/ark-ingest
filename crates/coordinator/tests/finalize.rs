@@ -5,11 +5,29 @@ use ark_coordinator::{maxwait, registry};
 use common::*;
 
 fn done(id: i64) -> FileResult {
-    FileResult { file_id: id, status: "done".into(), accounting: None, blake3_full: None, last_ts: None, packets: None, arkime_file_num: None, error: None }
+    FileResult {
+        file_id: id,
+        status: "done".into(),
+        accounting: None,
+        blake3_full: None,
+        last_ts: None,
+        packets: None,
+        arkime_file_num: None,
+        error: None,
+    }
 }
 
 fn complete(generation: i64, files: Vec<FileResult>, state: &str) -> CompleteRequest {
-    CompleteRequest { generation, worker_id: None, files, checkpoint_ref: Some(format!("ck-{generation}")), watermark: None, state: state.into(), deadletters: vec![], wise_retry: vec![] }
+    CompleteRequest {
+        generation,
+        worker_id: None,
+        files,
+        checkpoint_ref: Some(format!("ck-{generation}")),
+        watermark: None,
+        state: state.into(),
+        deadletters: vec![],
+        wise_retry: vec![],
+    }
 }
 
 #[tokio::test]
