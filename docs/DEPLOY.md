@@ -84,7 +84,7 @@ histogram); pods carry `prometheus.io/scrape` annotations.
 ```bash
 docker build -f docker/ark-coordinator.Dockerfile -t ark-coordinator:dev .
 docker build -f docker/ark-ingest.Dockerfile      -t ark-ingest:dev .
-# build args: CARGO_BUILD_JOBS (default 1), FEATURES, NO_DEFAULT_FEATURES=1, RUST_VERSION, DEBIAN
+# build args: CARGO_BUILD_JOBS (default 1), FEATURES, NO_DEFAULT_FEATURES=1, RUST_VERSION, DEBIAN, PYTHON=ft (below)
 ```
 
 Both are multi-stage (`rust:<ver>-slim-bookworm` → `debian:bookworm-slim`), run as uid/gid 10001 under
@@ -92,6 +92,37 @@ Both are multi-stage (`rust:<ver>-slim-bookworm` → `debian:bookworm-slim`), ru
 stdlib for the embedded CPython (cargo feature `python`, PLAN §4.12); builder and runtime use the same
 Debian release so the libpython soname matches. Cargo registry and target dirs are BuildKit cache
 mounts, so rebuilds are incremental.
+
+### Free-threaded Python (`pythonMode=free-threaded`)
+
+`pythonMode=free-threaded` runs Python callbacks on every shard thread in ONE interpreter without a GIL. It
+needs ark-ingest built against a free-threaded CPython (`Py_GIL_DISABLED`, 3.13t+; tested with 3.14.4t); a
+normal build refuses the mode at startup. Debian/Ubuntu ship no `python3.14t`, so build it from source:
+
+```bash
+# image: CPython 3.14t built in its own stage, installed in /opt/python3.14t (binary has an rpath to it)
+docker build -f docker/ark-ingest.Dockerfile --build-arg PYTHON=ft -t ark-ingest:ft .
+#   --build-arg PYTHON_FT_SRC=Python-3.14.4.tar.xz   use a tarball (or source dir) from the build context
+
+# host: any CPython >= 3.13 source tree (python.org tarball, or `apt-get source python3.14`)
+sudo apt-get install -y build-essential libssl-dev zlib1g-dev libffi-dev libbz2-dev liblzma-dev \
+  libsqlite3-dev libreadline-dev libgdbm-dev uuid-dev
+mkdir build && cd build
+../Python-3.14.4/configure --disable-gil --enable-shared --prefix=/opt/python3.14t --with-ensurepip=no
+make -j2 && sudo make install
+LD_LIBRARY_PATH=/opt/python3.14t/lib /opt/python3.14t/bin/python3.14t -c 'import sys; print(sys._is_gil_enabled())'  # False
+cd /path/to/ark-ingest
+PYO3_PYTHON=/opt/python3.14t/bin/python3.14t CARGO_TARGET_DIR=target-ft \
+  RUSTFLAGS="-C link-arg=-Wl,-rpath,/opt/python3.14t/lib" cargo build --release --bin ark-ingest
+target-ft/release/ark-ingest -o disablePython=false -o pythonMode=free-threaded -o packetThreads=4 ...
+```
+
+(Ubuntu's patched source drops a `LDFLAGS` rpath from the CPython link, hence `LD_LIBRARY_PATH` for the
+interpreter itself; ark-ingest gets its own rpath.) Rules for scripts: callbacks of different sessions run
+concurrently, so module globals they mutate need a `threading.Lock` (dict/list operations themselves are
+thread-safe in CPython; compound read-modify-write is not); handles work only on the thread whose callback
+received them; a C extension module not declaring free-threading support re-enables the GIL for the process
+(CPython prints a warning). Throughput and heap accounting: bench/RESULTS.md §4, DEVIATIONS.md.
 
 ## 3. Installing the chart
 

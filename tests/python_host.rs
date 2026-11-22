@@ -28,6 +28,8 @@ fn run(plugins: &str, plugins_dir: &str, pcap: &str) -> Option<(serde_json::Valu
                 plugins_dir.split(';').map(|d| if d.starts_with('/') { d.to_string() } else { format!("{root}/{d}") }).collect::<Vec<_>>().join(";")
             ),
         ])
+        // e.g. ARK_TEST_PYOPTS="pythonMode=free-threaded packetThreads=4" (space separated `-o` options)
+        .args(std::env::var("ARK_TEST_PYOPTS").unwrap_or_default().split_whitespace().flat_map(|o| ["-o", o]))
         .args(["-r", &pcap])
         .output()
         .expect("run ark-ingest");
@@ -44,9 +46,11 @@ fn bodies(v: &serde_json::Value) -> Vec<&serde_json::Value> {
 fn python_t_and_hazards() {
     // tests/python.t: session callbacks
     let Some((v, log)) = run("pythontest.py", "/home/ubuntu/arkime/tests/plugins", "aerospike.pcap") else { return };
+    // with several shards (ARK_TEST_PYOPTS) the output order is not fixed
     let b = bodies(&v);
-    assert_eq!(b[0]["test"]["python"][0], "my value");
-    assert_eq!(b[0]["http"]["statuscode"][0], 12345);
+    let b0 = b.iter().find(|b| b["source"]["ip"] == "10.0.0.1").expect("10.0.0.1 session");
+    assert_eq!(b0["test"]["python"][0], "my value");
+    assert_eq!(b0["http"]["statuscode"][0], 12345);
     assert!(log.contains("python: heap_bytes="), "{log}");
 
     // tests/python.t: packet callback returning None still processes the packet
@@ -70,20 +74,26 @@ fn python_t_and_hazards() {
             results.insert(r.as_str().unwrap().to_string());
         }
     }
+    // free-threaded: memoryviews are not released after the callback (a kept view stays readable, see
+    // src/python/mod.rs `release`)
+    let ft = std::env::var("ARK_TEST_PYOPTS").is_ok_and(|o| o.contains("free-threaded"));
+    let kept = if ft { "kept-view-readable" } else { "kept-view-released" };
     for want in [
+        kept,
         "bogus-rejected",
         "pb-rejected",
         "pkt-rejected",
         "stale-rejected",
+        "foreign-rejected",
         "unknown-pos--1",
         "unknown-add-False",
         "late-define-rejected",
         "nul-rejected",
-        "kept-view-released",
     ] {
         assert!(results.contains(want), "missing {want} in {results:?}");
     }
-    for bad in ["bogus-accepted", "pb-accepted", "pkt-accepted", "stale-accepted", "late-define-accepted", "kept-view-readable"] {
+    let bad_kept = if ft { "kept-view-released" } else { "kept-view-readable" };
+    for bad in ["bogus-accepted", "pb-accepted", "pkt-accepted", "stale-accepted", "foreign-accepted", "late-define-accepted", bad_kept] {
         assert!(!results.contains(bad), "{bad}");
     }
     assert!(log.contains("PYTHON ERROR - ") && log.contains("pyrobust.py"), "exceptions are logged with the script name");
