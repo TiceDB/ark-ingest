@@ -18,7 +18,13 @@ use crate::session::Session;
 
 const MAX_IPS: usize = 2000;
 const DEFAULT_JSON_LEN: u32 = 200;
-const HOST_IP_JSON_LEN: u32 = 250;
+const HOST_IP_JSON_LEN_6: u32 = 250;
+/// dev7: worst case 255-char host emits ~258 bytes plus up to ~512 in hostTokens
+const HOST_IP_JSON_LEN_7: u32 = 800;
+
+fn host_ip_json_len() -> u32 {
+    if crate::config::arkime7() { HOST_IP_JSON_LEN_7 } else { HOST_IP_JSON_LEN_6 }
+}
 const ANSWER_JSON_LEN: u32 = 200;
 const DNS_MAX_JSON_SIZE: u32 = 200_000;
 const DNS_MAX_MSG_JSON_SIZE: u32 = 2_000_000;
@@ -715,7 +721,7 @@ fn add_host(s: &mut Session, dns: &mut Dns, which: HostSet, json_len: &mut u32, 
         HostSet::Mx => &mut dns.mx_hosts,
     };
     if set.insert(host.clone()) {
-        *json_len += HOST_IP_JSON_LEN;
+        *json_len += host_ip_json_len();
         rules_set(s, match which {
             HostSet::Hosts => I_HOST,
             HostSet::Ns => I_NS,
@@ -750,7 +756,25 @@ fn uni_or_raw(name: &[u8]) -> Vec<u8> {
 }
 
 /// `dns_parser_rr_svcb`. `data` is the rdata; compression pointers are relative to it (like C).
+/// dev7: real HTTPS records have a few params and alpn/hint values
+const DNS_SVCB_MAX: usize = 16;
+
+/// dev7 dns_svcb_json_len: upper bound of what an https answer writes, strings can escape to 6x.
+fn svcb_json_len(dname: &[u8], vals: &[SvcbVal]) -> u32 {
+    let mut len = 32 + dname.len() as u32 * 6;
+    for v in vals {
+        len += match v {
+            SvcbVal::Alpn(l) => 8 + l.iter().map(|a| a.len() as u32 * 6 + 1).sum::<u32>(),
+            SvcbVal::V4(l) => 12 + l.len() as u32 * 16,
+            SvcbVal::V6(l) => 12 + l.len() as u32 * 46,
+            _ => 16,
+        };
+    }
+    len
+}
+
 fn parse_svcb(s: &mut Session, data: &[u8]) -> Option<(u16, Vec<u8>, Vec<SvcbVal>)> {
+    let v7 = crate::config::arkime7();
     if data.len() < 3 {
         return None;
     }
@@ -776,6 +800,10 @@ fn parse_svcb(s: &mut Session, data: &[u8]) -> Option<(u16, Vec<u8>, Vec<SvcbVal
     };
     let mut vals = Vec::new();
     while bsb.remaining() >= 4 && !bsb.is_error() {
+        if v7 && vals.len() >= DNS_SVCB_MAX {
+            s.add_tag("dns:svcb-truncated");
+            break;
+        }
         let key = bsb.u16().unwrap_or(0);
         let len = bsb.u16().unwrap_or(0) as usize;
         if len > bsb.remaining() {
@@ -787,6 +815,10 @@ fn parse_svcb(s: &mut Session, data: &[u8]) -> Option<(u16, Vec<u8>, Vec<SvcbVal
                 let mut l = Vec::new();
                 let mut a = Bsb::new(ptr);
                 while a.remaining() > 1 && !a.is_error() {
+                    if v7 && l.len() >= DNS_SVCB_MAX {
+                        s.add_tag("dns:svcb-truncated");
+                        break;
+                    }
                     let alen = a.u8().unwrap_or(0) as usize;
                     if let Some(p) = a.ptr(alen) {
                         l.push(crate::field::c_strndup(p));
@@ -805,6 +837,10 @@ fn parse_svcb(s: &mut Session, data: &[u8]) -> Option<(u16, Vec<u8>, Vec<SvcbVal
                 let mut l = Vec::new();
                 let mut a = Bsb::new(ptr);
                 while a.remaining() > 3 && !a.is_error() {
+                    if v7 && l.len() >= DNS_SVCB_MAX {
+                        s.add_tag("dns:svcb-truncated");
+                        break;
+                    }
                     if let Some(p) = a.ptr(4) {
                         l.push([p[0], p[1], p[2], p[3]]);
                     }
@@ -815,6 +851,10 @@ fn parse_svcb(s: &mut Session, data: &[u8]) -> Option<(u16, Vec<u8>, Vec<SvcbVal
                 let mut l = Vec::new();
                 let mut a = Bsb::new(ptr);
                 while a.remaining() > 15 && !a.is_error() {
+                    if v7 && l.len() >= DNS_SVCB_MAX {
+                        s.add_tag("dns:svcb-truncated");
+                        break;
+                    }
                     if let Some(p) = a.ptr(16) {
                         let mut ip = [0u8; 16];
                         ip.copy_from_slice(p);
@@ -952,7 +992,7 @@ pub fn dns_parser(s: &mut Session, kind: u8, data: &[u8]) {
         }
         if let Some(h) = &hostname {
             if utf8_validate(crate::field::c_strndup(h).as_slice()) && dns.hosts.insert(crate::field::c_strndup(h)) {
-                json_len += HOST_IP_JSON_LEN;
+                json_len += host_ip_json_len();
                 sets.push((I_HOST, crate::field::c_strndup(h)));
             }
             add_puny(&mut dns, &raw_name);
@@ -1059,16 +1099,16 @@ pub fn dns_parser(s: &mut Session, kind: u8, data: &[u8]) {
                     v[12..].copy_from_slice(&ip4);
                     if dns.query.host() == ans_name_bytes.as_slice() || dns.hosts.contains(&ans_name_bytes) {
                         dns.ips.insert(v);
-                        json_len += HOST_IP_JSON_LEN;
+                        json_len += host_ip_json_len();
                     }
                     if parse_all {
                         if dns.ns_hosts.contains(&ans_name_bytes) {
                             dns.ns_ips.insert(v);
-                            json_len += HOST_IP_JSON_LEN;
+                            json_len += host_ip_json_len();
                         }
                         if dns.mx_hosts.contains(&ans_name_bytes) {
                             dns.mx_ips.insert(v);
-                            json_len += HOST_IP_JSON_LEN;
+                            json_len += host_ip_json_len();
                         }
                     }
                     Rdata::A(ip4)
@@ -1125,15 +1165,15 @@ pub fn dns_parser(s: &mut Session, kind: u8, data: &[u8]) {
                     ip.copy_from_slice(rd.ptr(16).unwrap_or(&[0u8; 16]));
                     if dns.query.host() == ans_name_bytes.as_slice() || dns.hosts.contains(&ans_name_bytes) {
                         dns.ips.insert(ip);
-                        json_len += HOST_IP_JSON_LEN;
+                        json_len += host_ip_json_len();
                     }
                     if dns.ns_hosts.contains(&ans_name_bytes) {
                         dns.ns_ips.insert(ip);
-                        json_len += HOST_IP_JSON_LEN;
+                        json_len += host_ip_json_len();
                     }
                     if dns.mx_hosts.contains(&ans_name_bytes) {
                         dns.mx_ips.insert(ip);
-                        json_len += HOST_IP_JSON_LEN;
+                        json_len += host_ip_json_len();
                     }
                     Rdata::Aaaa(ip)
                 }
@@ -1148,7 +1188,11 @@ pub fn dns_parser(s: &mut Session, kind: u8, data: &[u8]) {
                 }
                 RR_HTTPS => match parse_svcb(s, rd.work()) {
                     Some((prio, dname, vals)) => {
-                        json_len += HOST_IP_JSON_LEN + vals.len() as u32 * 50;
+                        json_len += if crate::config::arkime7() {
+                            host_ip_json_len() + svcb_json_len(&dname, &vals)
+                        } else {
+                            HOST_IP_JSON_LEN_6 + vals.len() as u32 * 50
+                        };
                         Rdata::Https(prio, dname, vals)
                     }
                     None => continue,

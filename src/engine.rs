@@ -536,7 +536,7 @@ impl Engine {
     /// Session fingerprint of a decoded packet (shard: `fp[1]`, partition: `fp[0]`).
     fn fp_of(&self, p: &Packet) -> [u64; 2] {
         let id = crate::session::create_session_id(&self.cfg, p);
-        crate::session::session_fp(p.m.mprotocol.ses(), &id)
+        crate::session::session_fp(p.m.mprotocol, &id)
     }
 
     /// Admission control (PLAN §4.6.1): while memory use is above the block threshold, stop reading and
