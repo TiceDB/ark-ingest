@@ -408,30 +408,42 @@ impl PcapReader {
     }
 }
 
-/// Arkime 7 files-doc `interfaceOffsets` of an uncompressed pcapng file the Arkime 7 viewer can read
-/// in place: the file offsets of its Interface Description Blocks (dev7 writer-inplace.c). Some only
-/// when the whole file is one section whose IDBs all precede the first packet block (what dev7
-/// capture records when it creates the files doc at the first packet); None for classic pcap,
-/// compressed or unreadable files, more than one section, an IDB after a packet, or a truncated or
-/// malformed block chain (those are rewritten instead).
-pub fn pcapng_interface_offsets(path: &str) -> Option<Vec<u64>> {
+/// One pcapng section as dev7 capture records it (reader-scheme.c: every section's first IDB opens a
+/// new fileInfo slot, so a files doc of its own).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NgSection {
+    /// File offsets of the section's Interface Description Blocks (files-doc `interfaceOffsets`).
+    pub offsets: Vec<u64>,
+    /// File offset just past the section's first IDB: from here on records belong to this section.
+    pub start: u64,
+}
+
+/// The sections of an uncompressed pcapng file the Arkime 7 viewer can read in place (dev7
+/// reader-scheme.c + writer-inplace.c), each with the offsets of its IDBs (incl. IDBs after a packet).
+/// Sections without an IDB open no slot and are left out. None for classic pcap, compressed or
+/// unreadable files, a packet block before its section's first IDB, or a truncated or malformed block
+/// chain (those are rewritten instead).
+pub fn pcapng_sections(path: &str) -> Option<Vec<NgSection>> {
     let mut r = BufReader::with_capacity(64 * 1024, File::open(path).ok()?);
     let len = r.get_ref().metadata().ok()?.len();
     let mut h = [0u8; 12];
     if read_full(&mut r, &mut h).ok()? < 12 || h[0..4] != [0x0a, 0x0d, 0x0d, 0x0a] {
         return None;
     }
-    let swap = match u32::from_le_bytes([h[8], h[9], h[10], h[11]]) {
-        0x1A2B3C4D => false,
-        0x4D3C2B1A => true,
-        _ => return None,
+    let bom = |b: &[u8]| match u32::from_le_bytes([b[0], b[1], b[2], b[3]]) {
+        0x1A2B3C4D => Some(false),
+        0x4D3C2B1A => Some(true),
+        _ => None,
     };
+    let mut swap = bom(&h[8..12])?;
     let mut pos = 0u64;
     let mut tl = rd32(&h[4..8], swap) as u64;
     let mut consumed = 12u64;
-    let mut offs = Vec::new();
-    let mut packets = false;
-    let mut buf = [0u8; 8];
+    let mut secs: Vec<NgSection> = Vec::new();
+    // the current section has an IDB (an open slot)
+    let mut open = false;
+    let mut nifaces = 0usize;
+    let mut buf = [0u8; 12];
     loop {
         if tl < 12 || !tl.is_multiple_of(4) || pos + tl > len {
             return None;
@@ -442,25 +454,70 @@ pub fn pcapng_interface_offsets(path: &str) -> Option<Vec<u64>> {
         if pos == len {
             break;
         }
-        if read_full(&mut r, &mut buf).ok()? < 8 {
+        if read_full(&mut r, &mut buf[..8]).ok()? < 8 {
             return None;
         }
         consumed = 8;
+        let raw_type = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+        if raw_type == 0x0A0D0D0A {
+            // a new section, possibly of the other byte order
+            if read_full(&mut r, &mut buf[8..12]).ok()? < 4 {
+                return None;
+            }
+            consumed = 12;
+            swap = bom(&buf[8..12])?;
+            tl = rd32(&buf[4..8], swap) as u64;
+            open = false;
+            nifaces = 0;
+            continue;
+        }
         tl = rd32(&buf[4..8], swap) as u64;
         match rd32(&buf[0..4], swap) {
-            1 if packets => return None,
             1 => {
-                offs.push(pos);
-                if offs.len() > 0xffff {
+                if !open {
+                    secs.push(NgSection { offsets: Vec::new(), start: pos + tl });
+                    open = true;
+                }
+                nifaces += 1;
+                if nifaces > 0xffff {
                     return None;
                 }
+                secs.last_mut()?.offsets.push(pos);
             }
-            2 | 3 | 6 => packets = true,
-            0x0A0D0D0A => return None,
+            2 | 3 | 6 if !open => return None,
             _ => {}
         }
     }
-    Some(offs)
+    Some(secs)
+}
+
+/// Arkime 7 files-doc `interfaceOffsets` of an uncompressed single-section pcapng file (see
+/// `pcapng_sections`); None for classic pcap, several sections or anything `pcapng_sections` refuses.
+pub fn pcapng_interface_offsets(path: &str) -> Option<Vec<u64>> {
+    let mut s = pcapng_sections(path)?;
+    if s.len() != 1 {
+        return None;
+    }
+    s.pop().map(|s| s.offsets)
+}
+
+/// dev7 reader-scheme.c byte accounting of a multi-section pcapng: the file is read in 0xfffff byte
+/// chunks and each chunk's bytes are counted for the slot (section) that is current when the chunk
+/// starts (the first chunk for the first section). Returns the bytes per section.
+pub fn section_bytes(secs: &[NgSection], len: u64) -> Vec<u64> {
+    const CHUNK: u64 = 0xfffff;
+    let mut out = vec![0u64; secs.len()];
+    if secs.is_empty() {
+        return out;
+    }
+    let mut off = 0u64;
+    while off < len {
+        let n = CHUNK.min(len - off);
+        let k = if off == 0 { 0 } else { secs.iter().filter(|s| s.start <= off).count().max(1) - 1 };
+        out[k] += n;
+        off += n;
+    }
+    out
 }
 
 #[inline]
@@ -551,13 +608,32 @@ mod tests {
         let p = dir.to_str().unwrap();
         // dev7 writer-inplace: IDB offsets known at the first packet (SHB is 28 bytes, IDBs 20)
         assert_eq!(pcapng_interface_offsets(p), Some(vec![28, 48]));
-        // an IDB after a packet, a second section or a truncated block: not readable in place
-        for extra in [blk(1, &[1, 0, 0, 0, 0, 0, 4, 0]), blk(0x0a0d0d0a, &shb), blk(6, &[0u8; 24])[..20].to_vec()] {
-            let mut g = f.clone();
-            g.extend(extra);
-            std::fs::write(&dir, &g).unwrap();
-            assert_eq!(pcapng_interface_offsets(p), None);
-        }
+        // dev7 also records an IDB after a packet
+        let mut g = f.clone();
+        g.extend(blk(1, &[1, 0, 0, 0, 0, 0, 4, 0]));
+        std::fs::write(&dir, &g).unwrap();
+        assert_eq!(pcapng_interface_offsets(p), Some(vec![28, 48, 104]));
+        // a second section: one slot per section, starting past each section's first IDB
+        let mut g = f.clone();
+        g.extend(blk(0x0a0d0d0a, &shb));
+        g.extend(blk(6, &[0u8; 24]));
+        std::fs::write(&dir, &g).unwrap();
+        // a packet before its section's IDB
+        assert_eq!(pcapng_sections(p), None);
+        let mut g = f.clone();
+        g.extend(blk(0x0a0d0d0a, &shb));
+        g.extend(blk(1, &[1, 0, 0, 0, 0, 0, 4, 0]));
+        g.extend(blk(6, &[0u8; 24]));
+        std::fs::write(&dir, &g).unwrap();
+        let secs = pcapng_sections(p).unwrap();
+        assert_eq!(secs, vec![NgSection { offsets: vec![28, 48], start: 48 }, NgSection { offsets: vec![132], start: 152 }]);
+        assert_eq!(pcapng_interface_offsets(p), None);
+        assert_eq!(section_bytes(&secs, 3_000_000), vec![0xfffff, 3_000_000 - 0xfffff]);
+        // a truncated block: not readable in place
+        let mut g = f.clone();
+        g.extend(&blk(6, &[0u8; 24])[..20]);
+        std::fs::write(&dir, &g).unwrap();
+        assert_eq!(pcapng_interface_offsets(p), None);
         std::fs::write(&dir, pcap(false, false, &[(b"abcd", 1, 0)])).unwrap();
         assert_eq!(pcapng_interface_offsets(p), None);
         let _ = std::fs::remove_file(&dir);

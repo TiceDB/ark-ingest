@@ -427,6 +427,15 @@ fn classify(s: &mut Session, d: &[u8], _w: usize, _uw: &'static str) {
     s.register_parser("isakmp", Box::new(Ike));
 }
 
+/// dev7 esp_natt_classify: skip the 4 zero byte non-ESP marker (IKE) and keepalives, require a
+/// non zero sequence number.
+fn esp_natt_classify(s: &mut Session, d: &[u8], _w: usize, _uw: &'static str) {
+    if d.len() < 8 || d[..4] == [0; 4] || d[4..8] == [0; 4] {
+        return;
+    }
+    s.add_protocol("esp");
+}
+
 pub fn init(c: &mut ParserInit) {
     crate::spill::register_parser::<Ike>();
     let mut d = |exp: &str, fr: &str, db: &str, help: &str| c.fields.define("isakmp", "termfield", exp, fr, db, help, FieldType::StrGHash, flags::CNT);
@@ -441,6 +450,10 @@ pub fn init(c: &mut ParserInit) {
     let auth_method = d("isakmp.auth-method", "Auth Method", "isakmp.authMethod", "ISAKMP authentication method");
     let _ = FIELDS.set(F { initiator_spi, responder_spi, version, exchange_type, vendor_id, encryption, hash, dh_group, auth_method });
     c.port("isakmp", "", 500, PORT_UDP, classify);
+    if c.cfg.arkime7 {
+        // dev7 esp.c: RFC 3948 UDP encapsulated ESP
+        c.port("esp", "", 4500, PORT_UDP, esp_natt_classify);
+    }
     c.port("isakmp", "", 4500, PORT_UDP, classify);
 }
 

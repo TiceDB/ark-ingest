@@ -47,6 +47,8 @@ pub struct HttpFields {
     pub at: FieldId,
     pub statuscode: FieldId,
     pub req_body: FieldId,
+    /// Arkime 7: http.requestBodyLen / http.responseBodyLen (NONE in the Arkime 6 profile).
+    pub body_len: [FieldId; 2],
     pub method_counts: [FieldId; HTTP_MAX_METHOD + 1],
 }
 
@@ -364,6 +366,7 @@ pub struct Http {
     in_header: u8,
     in_value: u8,
     in_body: u8,
+    body_len: [u32; 2],
     url_which: usize,
     which: usize,
     is_connect: u8,
@@ -400,6 +403,7 @@ impl Http {
             in_header: 0,
             in_value: 0,
             in_body: 0,
+            body_len: [0; 2],
             url_which: 0,
             which: 0,
             is_connect: 0,
@@ -595,6 +599,7 @@ impl HttpCallbacks for Cb<'_> {
                 s.add_string(f.req_body, at);
             }
         }
+        h.body_len[w] = h.body_len[w].wrapping_add(at.len() as u32);
         h.md5[w].update(at);
         if let Some(sh) = h.sha256[w].as_mut() {
             sh.update(at);
@@ -614,6 +619,12 @@ impl HttpCallbacks for Cb<'_> {
                 self.s.add_string_uw(f.sha256, hex(&d).as_bytes(), h.magic[w]);
             }
         }
+        // dev7 http.c: the body length of every message
+        let blf = f.body_len[if w == h.url_which { 0 } else { 1 }];
+        if some(blf) {
+            self.s.add_int(blf, h.body_len[w] as i32);
+        }
+        h.body_len[w] = 0;
     }
 
     fn on_header_field(&mut self, p: &HttpParser, at: &[u8]) {
@@ -932,8 +943,16 @@ impl super::Parser for Http {
     }
 }
 
-fn classify(s: &mut Session, _d: &[u8], _w: usize, _uw: &'static str) {
+fn classify(s: &mut Session, d: &[u8], _w: usize, _uw: &'static str) {
     if s.has_protocol("http") {
+        return;
+    }
+    // dev7: SIP shares the method names, its request line ends in SIP/2.0
+    if crate::config::arkime7()
+        && let Some(p) = memchr::memmem::find(&d[..d.len().min(200)], b"\r\n")
+        && p >= 8
+        && &d[p - 8..p] == b" SIP/2.0"
+    {
         return;
     }
     s.add_protocol("http");
@@ -1049,6 +1068,14 @@ pub fn init(c: &mut ParserInit) {
     let at = fl.define("http", "lotermfield", "http.authtype", "HTTP Auth Type", "http.authType", "HTTP Auth Type", StrHash, CNT);
     let statuscode = fl.define("http", "integer", "http.statuscode", "HTTP Status Code", "http.statuscode", "Response HTTP numeric status code", IntGHash, CNT);
     let req_body = fl.define("http", "termfield", "http.reqbody", "HTTP Request Body", "http.requestBody", "HTTP Request Body", StrHash, 0);
+    let body_len = if c.cfg.arkime7 {
+        [
+            fl.define("http", "integer", "http.bodylen.src", "Request Body Length", "http.requestBodyLen", "Length of the request body in bytes", IntGHash, CNT),
+            fl.define("http", "integer", "http.bodylen.dst", "Response Body Length", "http.responseBodyLen", "Length of the response body in bytes", IntGHash, CNT),
+        ]
+    } else {
+        [FieldId::NONE; 2]
+    };
     let mut method_counts = [FieldId::NONE; HTTP_MAX_METHOD + 1];
     for (i, mc) in method_counts.iter_mut().enumerate() {
         let m = hp::method_str(i as u8);
@@ -1107,6 +1134,7 @@ pub fn init(c: &mut ParserInit) {
         at,
         statuscode,
         req_body,
+        body_len,
         method_counts,
     };
     let _ = ST.set((fields, cfgv));

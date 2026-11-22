@@ -11,6 +11,85 @@ use crate::session::Session;
 struct F {
     bind_name: FieldId,
     auth_type: FieldId,
+    /// Arkime 7 (dev7 ldap.c): ldap.op, ldap.result (NONE in the Arkime 6 profile).
+    op: FieldId,
+    result: FieldId,
+}
+
+fn op_name(op: u32) -> Option<&'static str> {
+    Some(match op {
+        0 => "bind",
+        1 => "bind_response",
+        2 => "unbind",
+        3 => "search",
+        4 => "search_entry",
+        5 => "search_result",
+        6 => "modify",
+        7 => "modify_response",
+        8 => "add",
+        9 => "add_response",
+        10 => "delete",
+        11 => "delete_response",
+        12 => "modifydn",
+        13 => "modifydn_response",
+        14 => "compare",
+        15 => "compare_response",
+        16 => "abandon",
+        19 => "search_reference",
+        23 => "extended",
+        24 => "extended_response",
+        25 => "intermediate_response",
+        _ => return None,
+    })
+}
+
+fn result_name(r: u8) -> Option<&'static str> {
+    Some(match r {
+        0 => "success",
+        1 => "operationsError",
+        2 => "protocolError",
+        3 => "timeLimitExceeded",
+        4 => "sizeLimitExceeded",
+        5 => "compareFalse",
+        6 => "compareTrue",
+        7 => "authMethodNotSupported",
+        8 => "strongerAuthRequired",
+        9 => "partialResults",
+        10 => "referral",
+        11 => "adminLimitExceeded",
+        12 => "unavailableCriticalExtension",
+        13 => "confidentialityRequired",
+        14 => "saslBindInProgress",
+        16 => "noSuchAttribute",
+        17 => "undefinedAttributeType",
+        18 => "inappropriateMatching",
+        19 => "constraintViolation",
+        20 => "attributeOrValueExists",
+        21 => "invalidAttributeSyntax",
+        32 => "noSuchObject",
+        33 => "aliasProblem",
+        34 => "invalidDNSyntax",
+        36 => "aliasDereferencingProblem",
+        48 => "inappropriateAuthentication",
+        49 => "invalidCredentials",
+        50 => "insufficientAccessRights",
+        51 => "busy",
+        52 => "unavailable",
+        53 => "unwillingToPerform",
+        54 => "loopDetect",
+        60 => "sortControlMissing",
+        61 => "offsetRangeError",
+        64 => "namingViolation",
+        65 => "objectClassViolation",
+        66 => "notAllowedOnNonLeaf",
+        67 => "notAllowedOnRDN",
+        68 => "entryAlreadyExists",
+        69 => "objectClassModsProhibited",
+        71 => "affectsMultipleDSAs",
+        76 => "virtualListViewError",
+        80 => "other",
+        _ => return None,
+    })
 }
 static FIELDS: OnceLock<F> = OnceLock::new();
 fn f() -> &'static F {
@@ -49,6 +128,11 @@ impl Ldap {
             let op = get_tlv(&mut ibsb);
             if op.pc != 1 || op.tag > 25 {
                 return;
+            }
+            if f().op != FieldId::NONE
+                && let Some(n) = op_name(op.tag)
+            {
+                s.add_str(f().op, n);
             }
             let ivalue = op.value.unwrap_or(&[]);
             match op.tag {
@@ -99,7 +183,15 @@ impl Ldap {
                 }
                 1 => {
                     let mut rb = Bsb::new(ivalue);
-                    get_tlv(&mut rb); // resultCode
+                    let rc = get_tlv(&mut rb); // resultCode
+                    if f().result != FieldId::NONE
+                        && let Some(v) = rc.value
+                        && rc.tag == 10
+                        && rc.len == 1
+                        && let Some(n) = result_name(v[0])
+                    {
+                        s.add_str(f().result, n);
+                    }
                     if let Some(v) = get_tlv(&mut rb).value
                         && is_ntlmssp(v)
                     {
@@ -204,7 +296,12 @@ pub fn init(c: &mut ParserInit) {
     let r = &mut *c.fields;
     let auth_type = r.define("ldap", "termfield", "ldap.authtype", "Auth Type", "ldap.authtype", "The auth type of ldap bind", StrHash, CNT);
     let bind_name = r.define("ldap", "termfield", "ldap.bindname", "Bind Name", "ldap.bindname", "The bind name of ldap bind", StrHash, CNT);
-    let _ = FIELDS.set(F { bind_name, auth_type });
+    let (mut op, mut result) = (FieldId::NONE, FieldId::NONE);
+    if c.cfg.arkime7 {
+        op = r.define("ldap", "termfield", "ldap.op", "Operation", "ldap.op", "LDAP protocol operations seen", StrHash, CNT);
+        result = r.define("ldap", "termfield", "ldap.result", "Bind Result", "ldap.result", "LDAP bind response result code", StrHash, CNT);
+    }
+    let _ = FIELDS.set(F { bind_name, auth_type, op, result });
 }
 
 #[cfg(test)]

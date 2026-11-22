@@ -42,6 +42,9 @@ struct Fields {
     header: FieldId,
     header_value: FieldId,
     hello: FieldId,
+    /// Arkime 7 (dev7 smtp.c): email.reply and the reply-to field (NONE in the Arkime 6 profile).
+    reply: FieldId,
+    reply_to: FieldId,
     headers: HashMap<Vec<u8>, Hdr>,
     ip_headers: Vec<Vec<u8>>,
     parse_all: bool,
@@ -585,6 +588,9 @@ impl Smtp {
         if self.need_status[o] {
             self.need_status[o] = false;
             s.add_tag(&format!("smtp:statuscode:{}", atoi(&line)));
+            if fl.reply != FieldId::NONE && !line.is_empty() {
+                s.add_string(fl.reply, &line[..line.len().min(200)]);
+            }
         } else if starts_ci(&line, b"MAIL FROM:") {
             self.state[w] = CMD;
             s.add_string_lower(fl.src, remove_matching(&line[10..], b'<', b'>'));
@@ -687,6 +693,7 @@ impl Smtp {
                 }
                 Hdr::Field(id) if id == fl.dst => parse_email_addresses(s, fl.dst, &line[cpos..]),
                 Hdr::Field(id) if id == fl.src => parse_email_addresses(s, fl.src, &line[cpos..]),
+                Hdr::Field(id) if id == fl.reply_to && id != FieldId::NONE => parse_email_addresses(s, fl.reply_to, &line[cpos..]),
                 Hdr::Field(id) if id == fl.id => {
                     let v = remove_matching(&line[cpos..], b'<', b'>').to_vec();
                     s.add_string(fl.id, &v);
@@ -1067,6 +1074,23 @@ pub fn init(c: &mut ParserInit) {
         let fid = r.define("email", kind, &exp, &exp, &db, &format!("Email header {lower}"), ftype, fl);
         headers.insert(lower.into_bytes(), Hdr::Field(fid));
     }
+    // dev7: built in after the config so an existing [headers-email] definition keeps its field
+    let (mut reply, mut reply_to) = (FieldId::NONE, FieldId::NONE);
+    if c.cfg.arkime7 {
+        reply = r.define("email", "termfield", "email.reply", "Server Reply", "email.reply", "SMTP server reply lines to MAIL, RCPT and DATA", StrHash, CNT);
+        if !headers.contains_key(&b"date"[..]) {
+            let d = r.define("email", "termfield", "email.date", "Date", "email.date", "Email Date header", StrHash, CNT);
+            headers.insert(b"date".to_vec(), Hdr::Field(d));
+        }
+        if !headers.contains_key(&b"reply-to"[..]) {
+            reply_to = r.define("email", "lotermfield", "email.reply-to", "Reply-To", "email.replyTo", "Email Reply-To address", StrHash, CNT);
+            headers.insert(b"reply-to".to_vec(), Hdr::Field(reply_to));
+        }
+        if !headers.contains_key(&b"in-reply-to"[..]) {
+            let d = r.define("email", "termfield", "email.in-reply-to", "In-Reply-To", "email.inReplyTo", "Email In-Reply-To header", StrHash, CNT);
+            headers.insert(b"in-reply-to".to_vec(), Hdr::Field(d));
+        }
+    }
     let ip_headers = c
         .cfg
         .raw
@@ -1104,6 +1128,8 @@ pub fn init(c: &mut ParserInit) {
         header,
         header_value,
         hello,
+        reply,
+        reply_to,
         headers,
         ip_headers,
         parse_all,

@@ -42,6 +42,8 @@ const SMB1_ANDX_SKIP: u8 = 17;
 const SMB2_TREE_CONNECT: u8 = 20;
 const SMB2_CREATE: u8 = 21;
 const SMB2_NEGOTIATE: u8 = 22;
+/// Arkime 7 (dev7 smb.c): SMB2 session setup security blobs.
+const SMB2_SESSION_SETUP: u8 = 23;
 
 const SMB1_FLAGS_REPLY: u8 = 0x80;
 const SMB1_FLAGS2_UNICODE: u16 = 0x8000;
@@ -86,7 +88,14 @@ fn security_blob(s: &mut Session, data: &[u8]) {
     let Some(v) = t.value.filter(|_| t.tag == 1) else { return };
     let t = get_tlv(&mut Bsb::new(v));
     let Some(v) = t.value.filter(|_| t.tag == 16) else { return };
-    let t = get_tlv(&mut Bsb::new(v));
+    let mut sb = Bsb::new(v);
+    let mut t = get_tlv(&mut sb);
+    if crate::config::arkime7() {
+        // dev7: negTokenResp may start with [0] negState and [1] supportedMech before the [2] responseToken
+        while t.value.is_some() && t.tag != 2 && sb.remaining() > 0 {
+            t = get_tlv(&mut sb);
+        }
+    }
     let Some(v) = t.value.filter(|_| t.tag == 2) else { return };
     let t = get_tlv(&mut Bsb::new(v));
     let Some(value) = t.value else { return };
@@ -224,6 +233,8 @@ impl Smb {
                     smb1_request_state(cmd)
                 } else if cmd == 0x72 {
                     SMB1_NEGOTIATE_RSP
+                } else if cmd == 0x73 && crate::config::arkime7() {
+                    SMB1_SETUP_ANDX
                 } else {
                     SMB_SKIP
                 };
@@ -281,6 +292,15 @@ impl Smb {
                         if !m.is_error() {
                             parse_strings(s, m.work(), unicode, &[ff.os, ff.ver, ff.domain]);
                         }
+                    }
+                } else if wordcount == 4 && crate::config::arkime7() {
+                    // dev7: Session Setup AndX response with extended security:
+                    // AndX(4) Action(2) SecurityBlobLength(2) ByteCount(2) blob
+                    m.skip(6);
+                    let securitylen = m.u16le().unwrap_or(0) as usize;
+                    m.skip(2);
+                    if !m.is_error() && securitylen <= m.remaining() {
+                        security_blob(s, &m.work()[..securitylen]);
                     }
                 } else if wordcount == 13 {
                     m.skip(14);
@@ -361,12 +381,15 @@ impl Smb {
                 bsb.skip(40);
                 self.state[which] = if flags & SMB2_FLAGS_SERVER_TO_REDIR == 0 {
                     match cmd {
+                        0x01 if crate::config::arkime7() => SMB2_SESSION_SETUP,
                         0x03 => SMB2_TREE_CONNECT,
                         0x05 => SMB2_CREATE,
                         _ => SMB_SKIP,
                     }
                 } else if cmd == 0 {
                     SMB2_NEGOTIATE
+                } else if cmd == 1 && crate::config::arkime7() {
+                    SMB2_SESSION_SETUP
                 } else {
                     SMB_SKIP
                 };
@@ -378,6 +401,34 @@ impl Smb {
                     remlen = next_command - 64;
                 }
                 self.remlen[which] = remlen;
+            }
+            SMB2_SESSION_SETUP => {
+                // Request: StructureSize(2)=25 Flags(1) SecurityMode(1) Capabilities(4) Channel(4) SecurityBufferOffset(2) SecurityBufferLength(2)
+                // Response: StructureSize(2)=9 SessionFlags(2) SecurityBufferOffset(2) SecurityBufferLength(2)
+                // the offset is from the start of the 64 byte SMB2 header
+                if (bsb.remaining() as u64) < remlen as u64 {
+                    return true;
+                }
+                let body = bsb.sub(remlen as usize);
+                self.remlen[which] = 0;
+                self.state[which] = SMB_NETBIOS;
+                let mut m = body;
+                let ss = m.u16le().unwrap_or(0);
+                match ss {
+                    25 => m.skip(10),
+                    9 => m.skip(2),
+                    _ => return false,
+                }
+                let off = m.u16le().unwrap_or(0) as usize;
+                let slen = m.u16le().unwrap_or(0) as usize;
+                if m.is_error() || off < 64 || slen == 0 {
+                    return false;
+                }
+                let mut m = body;
+                m.skip(off - 64);
+                if !m.is_error() && m.remaining() >= slen {
+                    security_blob(s, &m.work()[..slen]);
+                }
             }
             SMB2_NEGOTIATE | SMB2_TREE_CONNECT | SMB2_CREATE => {
                 if (bsb.remaining() as u64) < remlen as u64 {

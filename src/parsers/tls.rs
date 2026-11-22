@@ -31,6 +31,88 @@ struct F {
     ja4_raw: FieldId,
     ja4_raw_on: bool,
     ja3_strings: bool,
+    /// Arkime 7 (dev7 tls.c): tls.alpn, tls.clientAlpn, tls.group, tls.alert (NONE in the Arkime 6 profile).
+    alpn: FieldId,
+    client_alpn: FieldId,
+    group: FieldId,
+    alert: FieldId,
+}
+
+/// dev7 tls_add_group.
+fn add_group(s: &mut Session, group: u16) {
+    let f = f();
+    if f.group == FieldId::NONE {
+        return;
+    }
+    let name = match group {
+        0x13 => "secp192r1",
+        0x15 => "secp224r1",
+        0x16 => "secp256k1",
+        0x17 => "secp256r1",
+        0x18 => "secp384r1",
+        0x19 => "secp521r1",
+        0x1a => "brainpoolP256r1",
+        0x1b => "brainpoolP384r1",
+        0x1c => "brainpoolP512r1",
+        0x1d => "x25519",
+        0x1e => "x448",
+        0x100 => "ffdhe2048",
+        0x101 => "ffdhe3072",
+        0x102 => "ffdhe4096",
+        0x103 => "ffdhe6144",
+        0x104 => "ffdhe8192",
+        0x11eb => "SecP256r1MLKEM768",
+        0x11ec => "X25519MLKEM768",
+        0x6399 => "X25519Kyber768Draft00",
+        0x639a => "SecP256r1Kyber768Draft00",
+        g if is_grease(g as u32) => return,
+        g => {
+            s.add_str(f.group, &format!("0x{g:04x}"));
+            return;
+        }
+    };
+    s.add_str(f.group, name);
+}
+
+/// dev7 tls_alert_name.
+fn alert_name(desc: u8) -> Option<&'static str> {
+    Some(match desc {
+        0 => "close_notify",
+        10 => "unexpected_message",
+        20 => "bad_record_mac",
+        21 => "decryption_failed",
+        22 => "record_overflow",
+        30 => "decompression_failure",
+        40 => "handshake_failure",
+        41 => "no_certificate",
+        42 => "bad_certificate",
+        43 => "unsupported_certificate",
+        44 => "certificate_revoked",
+        45 => "certificate_expired",
+        46 => "certificate_unknown",
+        47 => "illegal_parameter",
+        48 => "unknown_ca",
+        49 => "access_denied",
+        50 => "decode_error",
+        51 => "decrypt_error",
+        60 => "export_restriction",
+        70 => "protocol_version",
+        71 => "insufficient_security",
+        80 => "internal_error",
+        86 => "inappropriate_fallback",
+        90 => "user_canceled",
+        100 => "no_renegotiation",
+        109 => "missing_extension",
+        110 => "unsupported_extension",
+        111 => "certificate_unobtainable",
+        112 => "unrecognized_name",
+        113 => "bad_certificate_status_response",
+        114 => "bad_certificate_hash_value",
+        115 => "unknown_psk_identity",
+        116 => "certificate_required",
+        120 => "no_application_protocol",
+        _ => return None,
+    })
 }
 
 static FIELDS: OnceLock<F> = OnceLock::new();
@@ -159,6 +241,31 @@ fn server_hello(s: &mut Session, data: &[u8]) {
                 }
                 continue;
             }
+            if f.alpn != FieldId::NONE && etype == 0x10 {
+                // dev7: the selected protocol is recorded, h2 is http2
+                let mut ab = eb.sub(elen);
+                let llen = ab.u16().unwrap_or(0) as usize;
+                ab.shrink_remaining(llen);
+                let alen = ab.u8().unwrap_or(0) as usize;
+                let astr = ab.ptr(alen);
+                if alen > 0
+                    && let Some(a) = astr
+                    && ab.not_error()
+                {
+                    s.add_string(f.alpn, a);
+                    if a == b"h2" {
+                        s.add_protocol("http2");
+                    }
+                }
+                continue;
+            }
+            if f.group != FieldId::NONE && (etype == 0x33 || etype == 0x28) && elen >= 4 {
+                // key_share (0x28 in TLS 1.3 drafts): the server picks one group
+                let g = eb.u16().unwrap_or(0);
+                eb.skip(elen - 2);
+                add_group(s, g);
+                continue;
+            }
             if etype == 0x10 && elen == 5 && eb.remaining() >= 5 && eb.work()[..5] == *b"\x00\x03\x02\x68\x32" {
                 s.add_protocol("http2");
             }
@@ -192,6 +299,14 @@ fn server_handshake_record(s: &mut Session, data: &[u8]) -> bool {
         match h[0] {
             2 => server_hello(s, &h[4..hlen]),
             11 => certs::process_server_certificate(s, &h[4..hlen]),
+            12 if f().group != FieldId::NONE => {
+                // dev7: ServerKeyExchange, ECDHE starts with curve_type named_curve(3), the group and the point
+                // length; a DHE message starts with the prime length (a 0x03xx prime needs a far longer message)
+                let declared = ((h[1] as u32) << 16) | ((h[2] as u32) << 8) | h[3] as u32;
+                if hlen >= 8 && h[4] == 3 && (declared < 2 + (((h[4] as u32) << 8) | h[5] as u32) + 6 || h[7] < 0x80) {
+                    add_group(s, ((h[5] as u16) << 8) | h[6] as u16);
+                }
+            }
             14 => return true,
             _ => {}
         }
@@ -342,13 +457,28 @@ fn client_hello(s: &mut Session, data: &[u8]) {
                         let mut b = eb.sub(elen);
                         let llen = b.u16().unwrap_or(0) as usize;
                         b.shrink_remaining(llen);
-                        let alen = b.u8().unwrap_or(0) as usize;
-                        let astr = b.ptr(alen);
-                        if alen > 0
-                            && let Some(a) = astr
-                            && b.not_error()
-                        {
-                            ja4_alpn = alpn_to_ja4alpn(a);
+                        if f.client_alpn != FieldId::NONE {
+                            // dev7: every offered protocol, the first one for JA4
+                            let mut first = true;
+                            while b.remaining() >= 2 {
+                                let alen = b.u8().unwrap_or(0) as usize;
+                                let astr = b.ptr(alen);
+                                let Some(a) = astr.filter(|_| alen > 0 && b.not_error()) else { break };
+                                if first {
+                                    ja4_alpn = alpn_to_ja4alpn(a);
+                                }
+                                first = false;
+                                s.add_string(f.client_alpn, a);
+                            }
+                        } else {
+                            let alen = b.u8().unwrap_or(0) as usize;
+                            let astr = b.ptr(alen);
+                            if alen > 0
+                                && let Some(a) = astr
+                                && b.not_error()
+                            {
+                                ja4_alpn = alpn_to_ja4alpn(a);
+                            }
                         }
                     }
                     0x2b => {
@@ -549,6 +679,16 @@ impl Parser for Tls {
         while self.pb.len(which) >= 5 {
             let b = &self.pb.buf[which];
             if b[0] != 0x16 {
+                // dev7: alerts before ChangeCipherSpec are in the clear
+                if b[0] == 0x15
+                    && b.len() >= 7
+                    && b[3] == 0
+                    && b[4] == 2
+                    && f().alert != FieldId::NONE
+                    && let Some(n) = alert_name(b[6])
+                {
+                    s.add_str(f().alert, n);
+                }
                 return self.side_done(which);
             }
             let need = (((b[3] as usize) << 8) | b[4] as usize) + 5;
@@ -655,7 +795,33 @@ pub fn init(c: &mut ParserInit) {
         ja3s_str = r.define("tls", "lotermfield", "tls.ja3sstring", "JA3SSTR", "tls.ja3sstring", "SSL/TLS JA3S String field", gh, cnt);
         ja3_str = r.define("tls", "lotermfield", "tls.ja3string", "JA3STR", "tls.ja3string", "SSL/TLS JA3 String field", gh, cnt);
     }
-    let _ = FIELDS.set(F { host, ver, cipher, ja3, ja3s, src_id, dst_id, ja3_str, ja3s_str, ja4, ja4_raw, ja4_raw_on, ja3_strings });
+    let (mut alpn, mut client_alpn, mut group, mut alert) = (FieldId::NONE, FieldId::NONE, FieldId::NONE, FieldId::NONE);
+    if c.cfg.arkime7 {
+        let sh = FieldType::StrHash;
+        alpn = r.define("tls", "termfield", "tls.alpn", "ALPN", "tls.alpn", "SSL/TLS application protocol selected by the server", sh, cnt);
+        client_alpn = r.define("tls", "termfield", "tls.alpn.src", "Client ALPN", "tls.clientAlpn", "SSL/TLS application protocols offered by the client", sh, cnt);
+        group = r.define("tls", "termfield", "tls.group", "Group", "tls.group", "SSL/TLS key exchange group selected by the server", sh, cnt);
+        alert = r.define("tls", "termfield", "tls.alert", "Alert", "tls.alert", "SSL/TLS alerts seen during the handshake", sh, cnt);
+    }
+    let _ = FIELDS.set(F {
+        host,
+        ver,
+        cipher,
+        ja3,
+        ja3s,
+        src_id,
+        dst_id,
+        ja3_str,
+        ja3s_str,
+        ja4,
+        ja4_raw,
+        ja4_raw_on,
+        ja3_strings,
+        alpn,
+        client_alpn,
+        group,
+        alert,
+    });
     c.tcp("tls", "", 0, b"\x16\x03", classify);
     c.add_named_func("tls_process_client_hello", process_client_hello);
     c.add_named_func("tls_process_server_hello", process_server_hello);
