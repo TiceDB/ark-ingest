@@ -1405,6 +1405,12 @@ pub fn init(c: &mut ParserInit) {
     r.define("dns", "uptermfield", "dns.query.type", "DNS Query Type", "dns.qt", "DNS lookup query type", StrHash, CNT | FAKE);
     r.define("dns", "uptermfield", "dns.query.class", "DNS Query Class", "dns.qc", "DNS lookup query class", StrHash, CNT | FAKE);
     r.define("dns", "lotermfield", "dns.query.host", "DNS Query Host", "dns.queryHost", "DNS Query Name", Int, CNT | FAKE);
+    // arkime_field_by_exp_add_internal positions (each right after its fake field in dns.c)
+    let host = r.add_internal_pos("dns.host");
+    r.add_internal_alias("host.dns", host);
+    for e in ["host.dns.nameserver", "host.dns.mailserver", "dns.puny", "dns.status", "dns.opcode", "dns.query.type", "dns.query.class", "dns.query.host"] {
+        r.add_internal_pos(e);
+    }
     r.define("dns", "integer", "dns.answer.cnt", "DNS Answers Cnt", "dns.answersCnt", "Count of DNS Answers", Int, FAKE);
     for (kind, exp, friendly, db, help) in [
         ("uptermfield", "dns.answer.type", "DNS Answer Type", "dns.answers.type", "DNS Answer Type"),
