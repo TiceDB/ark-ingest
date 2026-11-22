@@ -611,17 +611,22 @@ fn load(cfg: &Config) -> Result<Rules, String> {
 /// fields) is installed. Starts the reload monitor when rules files are configured.
 pub fn init(cfg: &Config) -> Result<(), String> {
     let mut res = Ok(());
-    INIT.call_once(|| match load(cfg) {
-        Ok(r) => {
-            install(r);
-            let files = cfg.raw.str_list("rulesFiles", None).unwrap_or_default();
-            let secs = cfg.raw.int("rulesReloadSeconds", 10, 0, 86400) as u64;
-            if !files.is_empty() && secs > 0 {
-                let cfg = cfg.clone();
-                let _ = std::thread::Builder::new().name("rules-reload".into()).spawn(move || monitor(cfg, files, secs));
+    INIT.call_once(|| {
+        // Baseline mtimes are taken BEFORE loading (and not in the monitor thread): a file changed after this
+        // point is newer than the baseline and gets reloaded, so no change between load and thread start is lost.
+        let files = cfg.raw.str_list("rulesFiles", None).unwrap_or_default();
+        let modify: Vec<Option<std::time::SystemTime>> = files.iter().map(|f| stat(f).map(|x| x.0)).collect();
+        match load(cfg) {
+            Ok(r) => {
+                install(r);
+                let secs = cfg.raw.int("rulesReloadSeconds", 10, 0, 86400) as u64;
+                if !files.is_empty() && secs > 0 {
+                    let cfg = cfg.clone();
+                    let _ = std::thread::Builder::new().name("rules-reload".into()).spawn(move || monitor(cfg, files, modify, secs));
+                }
             }
+            Err(e) => res = Err(e),
         }
-        Err(e) => res = Err(e),
     });
     res
 }
@@ -633,8 +638,7 @@ fn stat(f: &str) -> Option<(std::time::SystemTime, u64)> {
 }
 
 /// `arkime_config_reload_files` for the rules files.
-fn monitor(cfg: Config, files: Vec<String>, secs: u64) {
-    let mut modify: Vec<Option<std::time::SystemTime>> = files.iter().map(|f| stat(f).map(|x| x.0)).collect();
+fn monitor(cfg: Config, files: Vec<String>, mut modify: Vec<Option<std::time::SystemTime>>, secs: u64) {
     let mut size: Vec<u64> = vec![0; files.len()];
     loop {
         std::thread::sleep(std::time::Duration::from_secs(secs));
