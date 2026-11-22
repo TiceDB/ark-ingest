@@ -194,21 +194,22 @@ cargo test --release            # all pass (213 lib tests + integration tests; t
 
 ## Phase 10 — Improvements and inputs: partly done
 - Flow sources (`src/flows`, `ark-ingest --flows netflow|ipfix|sflow|nfcapd|auto`): NetFlow v1/v5/v7/v9,
-  IPFIX (options, varlen, biflow; UDP, TCP and SCTP transport with per-session templates), sFlow v5 (incl.
+  IPFIX (options, varlen, biflow; UDP, TCP and SCTP transport with per-session templates; NetFlow v9 over
+  SCTP and over TCP framed by parsing), sFlow v5 (incl.
   extended user/url/VNI/router/gateway/MPLS/NAT records; unknown enterprise records counted), nfcapd (nfdump
   1.6 layout 1 and 1.7 layout 2, none/LZO/BZ2/LZ4/ZSTD, both byte orders) -> packet-less sessions,
   bidirectional merge, deterministic ids (docs/INPUTS.md); exporter data without an Arkime field (next hops,
   AS, interfaces, masks, ToS, NAT, VLAN in/out, MPLS, sampling, exporter/domain, sFlow router/gateway/MPLS/NAT
   records) as the `flow.*` field group, registered in `<prefix>fields` (`flowExtraFields=true`).
-- Spooler `crates/spooler` (`ark-spool`): PCAP-over-IP server/client, TZSP, flow UDP, IPFIX over TCP/SCTP
+- Spooler `crates/spooler` (`ark-spool`): PCAP-over-IP server/client, TZSP, flow UDP, IPFIX / NetFlow v9 over TCP/SCTP
   (template replay per file) -> rolling atomic pcaps, disk-full back-pressure, kill -9 safe, coordinator
   registration.
-- Verified by: `tests/flows/run.sh` (all pass: generated v1/v5/v7/v9/IPFIX-UDP/TCP/SCTP/sFlow data verify
+- Verified by: `tests/flows/run.sh` (all pass: generated v1/v5/v7/v9-UDP/TCP/SCTP/IPFIX-UDP/TCP/SCTP/sFlow data verify
   exactly; nfcapd files written by real nfdump 1.6.25, 1.7.6 and 1.7.6 on big-endian s390x (qemu) in every
   compression equal nfdump's own record dump incl. the `flow.*` values, 14/14 files x 1668 records; every
   `flow.*` field each format carries verified exactly; stock viewer `flow.* == value` search = ES count for
-  all 26 fields, IP fields mapped `ip` (docs/INPUTS.md §3); IPFIX over TCP/SCTP through
-  ark-spool), `cargo test --test flows` (fixtures, garbled inputs), `tests/flows/compare_perl.py`
+  all 26 fields, IP fields mapped `ip` (docs/INPUTS.md §3); IPFIX and NetFlow v9 over TCP/SCTP
+  through ark-spool), `cargo test --test flows` (fixtures, garbled inputs), `tests/flows/compare_perl.py`
   (vs contrib/netflow2arkime.pl), `tests/spool/spool_test.py`; stock viewer list/detail/spiview/
   connections/unique/tags pass on flow docs.
 - Hash-partitioned streams (PLAN §4.4): the coordinator splits a batch into K partition leases (interface policy
@@ -309,8 +310,10 @@ indexed exactly the expected docs. With `compressESLevel=6` mixed sends 51.9 MB 
 
 ## Known gaps / future work
 Inputs
-- NetFlow v9 over TCP is not framed (not standardised; IPFIX only). Encrypted nfcapd files do not exist (no
-  nfdump version implements it).
+- NetFlow v9 over TCP is framed by parsing (RFC 3954 defines no TCP mapping, the header has a record count,
+  no length): a v9 packet whose data FlowSet has no known template yet cannot be framed and is skipped
+  (counted, `stream_unframed`), unlike UDP/SCTP where it is buffered (docs/INPUTS.md §1 Transport).
+  Encrypted nfcapd files do not exist (no nfdump version implements it).
 Viewer at thousands of nodes (stock viewer, no code change; docs/DEPLOY.md §4)
 - `/api/parliament` (`size: 1000`) and the Capture Stats retention column (files terms agg `size: 1000`) are
   per-viewer limits in the viewer code; solved config-only by node-group viewers (`viewer-scale.sh groups`:

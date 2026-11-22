@@ -2,7 +2,7 @@
 """Check ark-ingest --flows --tests output against flowgen.py's truth.json.
 
   verify.py TRUTH.json TESTS.json KIND [OUT]   KIND: netflow1 | netflow5 | netflow7 | netflow9 | ipfix | nfcapd |
-                                               sflow | ipfix-tcp | ipfix-sctp
+                                               sflow | ipfix-tcp | ipfix-sctp | netflow9-tcp | netflow9-sctp
   VERIFY_EXPORTER=ip overrides the expected `flow.exporter` (exports re-sent from another address).
   OUT: the `ark-ingest --tests` stdout; its final `ark-ingest flows:` counters are checked where truth.json
   has expectations (sFlow unknown records/samples).
@@ -18,8 +18,8 @@ import os
 import sys
 
 EXPORTER = {'netflow1': '192.0.2.5', 'netflow5': '192.0.2.1', 'netflow7': '192.0.2.6', 'netflow9': '192.0.2.2',
-            'ipfix': '192.0.2.3', 'ipfix-tcp': '192.0.2.7', 'ipfix-sctp': '192.0.2.8', 'sflow': '192.0.2.4'}
-DOMAIN = {'netflow5': 1, 'netflow9': 1, 'ipfix': 1, 'ipfix-tcp': 1, 'ipfix-sctp': 1}
+            'ipfix': '192.0.2.3', 'ipfix-tcp': '192.0.2.7', 'ipfix-sctp': '192.0.2.8', 'sflow': '192.0.2.4', 'netflow9-tcp': '192.0.2.9', 'netflow9-sctp': '192.0.2.10'}
+DOMAIN = {'netflow5': 1, 'netflow9': 1, 'ipfix': 1, 'ipfix-tcp': 1, 'ipfix-sctp': 1, 'netflow9-tcp': 1, 'netflow9-sctp': 1}
 # a reverse record's values describe the other direction: src/dst and in/out are swapped when merged
 SWAP = {'srcAs': 'dstAs', 'prevAs': 'nextAs', 'inIf': 'outIf', 'srcMask': 'dstMask', 'natSrcIp': 'natDstIp',
         'natSrcPort': 'natDstPort', 'inVlan': 'outVlan'}
@@ -36,7 +36,7 @@ def norm(leaf, v):
 
 def flow_fields(kind, f, rev, domain=None):
     """Expected `flow` object (db leaf -> sorted values) for flow f merged with its reverse half."""
-    kk = {'ipfix-tcp': 'ipfix', 'ipfix-sctp': 'ipfix'}.get(kind, kind)
+    kk = {'ipfix-tcp': 'ipfix', 'ipfix-sctp': 'ipfix', 'netflow9-tcp': 'netflow9', 'netflow9-sctp': 'netflow9'}.get(kind, kind)
     out = {'exporterIp': {os.environ.get('VERIFY_EXPORTER', EXPORTER[kind])}}
     d = domain if domain is not None else DOMAIN.get(kind)
     if d:
@@ -84,7 +84,8 @@ def main():
                  first=min(f['first'], rev['first']) if rev else f['first'],
                  last=max(f['last'], rev['last']) if rev else f['last'])
         expected[key(f['src'], sp, f['dst'], dp, f['proto'])] = e
-    if kind == 'netflow9':
+    # data before its template: buffered over UDP / SCTP; over TCP the packet cannot be framed (skipped)
+    if kind in ('netflow9', 'netflow9-sctp'):
         for f in truth['netflow9_orphans']:
             expected[key(f['src'], f['sport'], f['dst'], f['dport'], f['proto'])] = dict(
                 packets=f['packets'], bytes=f['bytes'], rpackets=0, rbytes=0, first=f['first'], last=f['last'],

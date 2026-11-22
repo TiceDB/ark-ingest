@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Send the IPFIX messages of a pcap (UDP payloads to port 4739, e.g. flowgen's ipfix.pcap) to a
-collector over TCP (RFC 7011 §10.4, back to back) or SCTP (one message per SCTP user message, stream id
-cycling over 0..3 with the stream set per message via SCTP_SNDINFO).
+"""Send the IPFIX messages / NetFlow v9 packets of a pcap (UDP payloads to port 4739, or --dport, e.g.
+flowgen's ipfix.pcap / netflow9.pcap with --dport 2055) to a collector over TCP (back to back) or
+SCTP (one message per SCTP user message, stream id cycling over 0..3 with the stream set per message via SCTP_SNDINFO).
 
-  send_stream.py PCAP tcp|sctp HOST PORT [--delay-ms D] [--chunk N]
+  send_stream.py PCAP tcp|sctp HOST PORT [--delay-ms D] [--chunk N] [--dport P]
 
 --chunk N (TCP): write the stream in N-byte pieces that ignore message boundaries.
 """
@@ -28,8 +28,9 @@ def main():
     ap.add_argument('port', type=int)
     ap.add_argument('--delay-ms', type=float, default=1.0)
     ap.add_argument('--chunk', type=int, default=0)
+    ap.add_argument('--dport', type=int, default=4739)
     a = ap.parse_args()
-    msgs = [p[2] for p in map(udp_payload, records(a.pcap)) if p and p[1] == 4739]
+    msgs = [p[2] for p in map(udp_payload, records(a.pcap)) if p and p[1] == a.dport]
     if a.proto == 'tcp':
         s = socket.create_connection((a.host, a.port))
         data = b''.join(msgs)
