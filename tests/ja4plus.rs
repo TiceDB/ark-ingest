@@ -102,7 +102,12 @@ fn ja4plus_values() {
     let x = values(&docs, |b| b["cert"].as_array().map(|a| a.iter().map(|c| c["ja4x"].as_str().unwrap().to_string()).collect()).unwrap_or_default());
     assert_eq!(x, ["a373a9f83c6b_2bab15409345_29378ef12ee8", "a373a9f83c6b_a373a9f83c6b_52cc06d4c2b4", "e7bc7ebc3d9e_a373a9f83c6b_97731fcbbbd7"]);
     let docs = run("ike-cert_synthetic", &["ja4plus=true", "ja4Raw=true"]);
-    let x = values(&docs, |b| b["cert"].as_array().map(|a| a.iter().map(|c| format!("{} {}", c["ja4x"].as_str().unwrap(), c["ja4x_r"].as_str().unwrap())).collect()).unwrap_or_default());
+    let x = values(&docs, |b| {
+        b["cert"]
+            .as_array()
+            .map(|a| a.iter().map(|c| format!("{} {}", c["ja4x"].as_str().unwrap(), c["ja4x_r"].as_str().unwrap())).collect())
+            .unwrap_or_default()
+    });
     assert_eq!(x, ["7022c563de38_7022c563de38_000000000000 550403_550403_"]);
 
     // ssh2: client payloads 21,792,24,144,16,48,64 (all distinct -> smallest), server 23,640,152,464,48,80;
