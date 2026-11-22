@@ -59,16 +59,20 @@ fn hash_partitions_union_equals_whole_stream() {
     if pcaps.is_empty() {
         return;
     }
-    let all: Vec<&str> = pcaps.iter().map(|s| s.as_str()).collect();
-    // maxStreams is a per-shard (per-partition) cap: keep it out of the way
+    // maxStreams is a per-shard (per-partition) cap: keep it out of the way. One stream per file: like the
+    // shard count, partitioning is output-neutral for streams whose clock does not jump back across
+    // sessions (Arkime's idle queues are FIFO; a session with a far-future last packet blocks the sweep
+    // of the sessions queued behind it in the same shard/partition, e.g. bt-tcp followed by long-session).
     let base = "timeoutMode=exact\nmaxStreams=16000000";
-    let whole = docs(&all, &format!("{base}\npacketThreads=1"));
-    for (k, threads) in [(2, 1), (3, 1), (3, 2)] {
-        let mut union = vec![];
-        for i in 0..k {
-            union.extend(docs(&all, &format!("{base}\npacketThreads={threads}\nhashPartition={i}/{k}")));
+    for p in &pcaps {
+        let whole = docs(&[p], &format!("{base}\npacketThreads=1"));
+        for (k, threads) in [(2, 1), (3, 1), (3, 2)] {
+            let mut union = vec![];
+            for i in 0..k {
+                union.extend(docs(&[p], &format!("{base}\npacketThreads={threads}\nhashPartition={i}/{k}")));
+            }
+            union.sort();
+            assert_eq!(whole, union, "{p}: {k} partitions, {threads} threads");
         }
-        union.sort();
-        assert_eq!(whole, union, "{k} partitions, {threads} threads");
     }
 }
