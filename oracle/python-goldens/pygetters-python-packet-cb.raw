@@ -1,0 +1,4 @@
+{"sessions3": [
+  {"header":{"index":{"_index":"tests_sessions3-24m01"}},
+  "body":{"packetRange":{"gte":1704067200001,"lte":1704067200003},"firstPacket":1704067200001,"lastPacket":1704067200003,"length":2,"ipProtocol":17,"ethertype":34997,"srcPayload8":"707974686f6e2070","@timestamp":1795312425774,"source":{"ip":"10.0.0.1","port":12345,"bytes":130,"packets":2,"mac-cnt":1,"mac":["00:11:22:33:44:55"]},"destination":{"ip":"10.0.0.2","port":54321,"bytes":0,"packets":0,"mac-cnt":1,"mac":["66:77:88:99:00:11"]},"network":{"packets":2,"bytes":130,"community_id":"1:/eYBI7HzyuLLYtOcn6WxOtByjRo="},"client":{"bytes":46},"server":{"bytes":0},"totDataBytes":46,"segmentCnt":1,"node":"test","packetPos":[105,267],"packetLen":[81,81],"fileId":[],"protocolCnt":1,"protocol":["udp"],"pyget":{"out":["pos=918,918,917,916,915,914,913,912,911,910,949"]},"srcOuiCnt":1,"srcOui":["CIMSYS Inc"],"srcTTLCnt":1,"srcTTL":[64]}}
+]}
