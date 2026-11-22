@@ -16,6 +16,7 @@ pub mod nfcapd;
 pub mod sflow;
 pub mod stream;
 pub mod tap;
+pub mod v9frame;
 
 use crate::config::Config;
 use crate::engine::DocSink;
@@ -420,6 +421,8 @@ pub struct FlowStats {
     pub stream_messages: u64,
     pub stream_resyncs: u64,
     pub stream_skipped_bytes: u64,
+    /// NetFlow v9 packets in a TCP stream that could not be framed (template unknown), skipped.
+    pub stream_unframed: u64,
     pub merged: u64,
     pub dedup_dropped: u64,
     pub docs: u64,
@@ -429,7 +432,7 @@ pub struct FlowStats {
 impl FlowStats {
     pub fn line(&self) -> String {
         format!(
-            "datagrams={} unknown={} malformed={} records={} no_ip={} options={} templates={} no_template={} orphan_bytes_dropped={} sflow_samples={} sflow_counters={} sflow_undecodable={} sflow_unknown_records={} sflow_unknown_samples={} tcp_sessions={} sctp_associations={} stream_messages={} stream_resyncs={} stream_skipped_bytes={} merged={} dedup_dropped={} docs={}",
+            "datagrams={} unknown={} malformed={} records={} no_ip={} options={} templates={} no_template={} orphan_bytes_dropped={} sflow_samples={} sflow_counters={} sflow_undecodable={} sflow_unknown_records={} sflow_unknown_samples={} tcp_sessions={} sctp_associations={} stream_messages={} stream_resyncs={} stream_skipped_bytes={} stream_unframed={} merged={} dedup_dropped={} docs={}",
             self.datagrams,
             self.datagrams_unknown,
             self.datagrams_malformed,
@@ -449,6 +452,7 @@ impl FlowStats {
             self.stream_messages,
             self.stream_resyncs,
             self.stream_skipped_bytes,
+            self.stream_unframed,
             self.merged,
             self.dedup_dropped,
             self.docs
