@@ -217,17 +217,34 @@ interval = one day of ~5-minute hourly batches, 240 of the 600 s interval = 10 d
 |---|---|
 | Capture Stats `/api/stats` (200 rows/page) | 245 ms, all 3000 rows returned to the server and paged there (3.7 MB unpaged); `hide=old` 46 ms → only the 68 nodes updated in the last 5 min |
 | Capture Graphs (200 nodes/page → 200 `/api/dstats` calls, 6 in parallel) | 5.7 s per page; one node 50 ms. Cost grows with the page size, not with the fleet |
-| `/api/dstats` **Total / Average** | **fails** in the stock viewer at any node count: it asks for `size=100000` and `dstats` keeps ES's default `max_result_window` 10000 (viewer log `search_phase_execution_exception`, empty graph). With the window raised to 100000 it answers in 6.6 s but sums only 100 000 of the 348 k docs of the day (29 % of the true total) — wrong numbers |
+| `/api/dstats` **Total / Average** (per-node dstats, before the fixes below) | **fails** in the stock viewer at any node count: it asks for `size=100000` and `dstats` keeps ES's default `max_result_window` 10000 (viewer log `search_phase_execution_exception`, empty graph). With the window raised to 100000 it answers in 6.6 s but sums only 100 000 of the 348 k docs of the day (29 % of the true total) — wrong numbers |
 | ES Nodes `/api/esstats` | 24 ms (independent of capture nodes) |
-| Parliament `/api/parliament` | lists only 1000 nodes (`size: 1000`) |
-| Capture Stats "retention" column | 0 for every node: the viewer aggregates `files` with `locked: 0` only, and only for 1000 nodes; ark-ingest's in-place files are locked (`noLockPcap=false`) |
+| Parliament `/api/parliament` | lists only 1000 nodes (`size: 1000`); fixed below with a Parliament viewer on the `fleet` pseudo-node |
+| Capture Stats "retention" column | 0 for every node with the default `noLockPcap=false` (in-place files are locked, the viewer aggregates `locked: 0` only); 1000 nodes with `noLockPcap=true` |
 | Sessions `/api/sessions` (24 h, 50 rows / one node / `node == if-ux00*`) | 50 / 47 / 63 ms — node count does not matter; spiview `node` 48 ms |
 
-Recommendations: open Capture Stats/Graphs with `hide=old` (the "hide out of date nodes" choice is
-kept in the URL/user settings) and keep the graph page length at 50–200; do not use the Total/Average
-graphs with hundreds of nodes (use the Grafana dashboard, `arkworker_*` metrics, for fleet totals);
-`dstatsIntervals=600` alone halves the `dstats` docs (one per hourly batch), `dstatsIntervals=` (empty)
-disables them, `stats` docs are always written; Parliament is not usable beyond 1000 nodes.
+Why each one fails (stock viewer source, `viewer/apiStats.js`) and what fixes it without a viewer code
+change — `tests/viewer_ux/nodes_ux.py --nodes 3000 --scale` applies the setup below and checks it against
+ES (`bench/viewer-3000-nodes-scale.log`: every check PASS):
+
+| Problem | Cause in the viewer code | Fix (config / ES / how ark-ingest writes) | Verified at 3000 nodes |
+|---|---|---|---|
+| Total/Average graph empty | `getDetailedStats`: `nodeName` Total/Average → no node filter, `size = 100000`, no sort; ES rejects `from+size` above `index.max_result_window` (default 10000) | `scripts/viewer-scale.sh dstats`: `max_result_window=100000` on `<prefix>dstats` + legacy template `<prefix>dstats_scale` (`<prefix>dstats_v*`) so `db.pl recreate-dstats`/upgrade keep it | request answers (30–60 ms) |
+| Total/Average sums 29 % | the 100000 hits are an arbitrary subset of the `interval` docs in the window: 3000 nodes × 120 slots/day = 348 k docs at 60 s (10 days at 600 s: 717 k); the viewer then sums `data[node][pos]` over the hits it got | ark-ingest `dstatsNode=fleet`: dstats go to one pseudo-node; every writer adds its deltas by a scripted upsert (`src/esout.rs` `AGG_SCRIPT`, painless, longs) into `fleet-<slot>-<iv>` with `currentTime` aligned to the interval (writes at aligned boundaries, flushed at exit). At most 1440 docs per interval whatever the node count, so the 100000 cap never truncates | Total = Average = `fleet` = ES sum of the per-interface data, exactly (deltaPackets and deltaBytes, 60 s/24 h over 345 k interface points, 600 s/10 d over 717 k); 12 concurrent real ark-ingest processes: fleet sum = packets read |
+| Parliament lists 1000 nodes | `getParliament`: `size: 1000` on `<prefix>stats`, no paging; ES never returns more hits than `size`, so >1000 stats docs **cannot** all be listed by a stock viewer | a second stock viewer for Parliament only, `prefix=<pp>` + `usersPrefix=<prefix>` + `usersElasticsearch=<same ES>` (usersPrefix is ignored without it, `viewer/db.js`), no `cronQueries`; `scripts/viewer-scale.sh parliament <pp> fleet` makes `<pp>stats` a filtered alias of `<prefix>stats` (the `fleet` doc ark-ingest also upserts; or `--filter JSON`, at most 1000 docs), aliases `dstats/sequence/fields`, an empty `<pp>files_v30` with the files mapping and `<pp>queries`, and `<pp>sessions3_template` with `molochDbVersion` (what the viewer checks at start). Point Parliament's cluster `url` at it | Parliament viewer: `fleet` with the fleet rate + ES nodes; main viewer: 1000 of 3001 |
+| Retention column 0 | `getStats`: terms agg on `files.node` over `locked: 0` files with `size: 1000`, matched to the stats `_id` | ark-ingest `noLockPcap=true` (files written `locked: 0`, as Arkime's live capture writes them); `viewer-scale.sh unlock-files <node regexp>` converts existing files docs. Keep `freeSpaceG=0` on every viewer (the viewer's own expire only deletes unlocked files of nodes on its host). Above 1000 nodes only 1000 rows can have a retention value: the agg `size` is in the code (which 1000 depends on the per-shard term order) | 1000 of 3000 rows (all 200 at 200 nodes) |
+
+Worker settings (`ingestConfig.default`): `dstatsNode: fleet`, `noLockPcap: true`, optionally
+`dstatsIntervals: "600"`. With `dstatsNode` set no per-interface dstats are written (the viewer's Total
+would sum them twice), so the per-interface Capture Graphs rows are flat: open Capture Graphs with the
+node filter `fleet$` (the `fleet` stats doc keeps fleet rates: deltas summed over the writers of the
+current `statsInterval` slot, other fields from the slot's first writer, `writers` = count), and use the
+Grafana dashboard (`arkworker_*`) per interface. The stock Capture Graphs page draws one row per `stats`
+doc and never asks for `nodeName=Total` itself (only API clients do), so the `fleet` row is the fleet total
+in the UI. `stats` docs stay per interface (Capture Stats,
+`hide=old`). Postgres cluster db (`dbUrl=postgres://`): `dstatsNode` is ignored (per-node dstats).
+`viewer-scale.sh check` prints the dstats window, stats count and nodes with unlocked files.
+Recommendations otherwise unchanged: Capture Stats/Graphs with `hide=old`, page length 50–200.
 No viewer code change is needed for sessions, SPI view, pcap or ES pages.
 
 ## 5. Sizing for < 10 TB/day (PLAN §4.10)
@@ -243,7 +260,7 @@ No viewer code change is needed for sessions, SPI view, pcap or ES pages.
 | Grace period | `terminationGracePeriodSeconds` ≥ budget / shared-FS write speed + margin (300 s default covers 32 GiB at ~150 MB/s). |
 | Coordinator | 2 replicas × 100m/64–256 MiB is plenty; Postgres 2 instances, 1–2 vCPU, 10 GiB holds years of ledger rows for thousands of interfaces. |
 | Elasticsearch | The real constraint. Size ES for the session rate (≈ docs/s × ~1–2 KB), not for pcap bytes; keep `esMaxInflightBulks` low per worker and raise worker count only while ES bulk latency stays flat (dashboard). |
-| Thousands of interfaces | `node` = interface: one `stats` doc each; restrict `dstatsIntervals` (PLAN §4.14). Consider `indexMode: grouped` for per-interface deletion at scale (PLAN §4.11). |
+| Thousands of interfaces | `node` = interface: one `stats` doc each; `dstatsNode: fleet`, `noLockPcap: true` and `scripts/viewer-scale.sh` for the stock viewer (§4), restrict `dstatsIntervals` (PLAN §4.14). Consider `indexMode: grouped` for per-interface deletion at scale (PLAN §4.11). |
 
 ## 6. Running on kind
 

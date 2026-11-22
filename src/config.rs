@@ -296,6 +296,7 @@ const KNOWN_KEYS: &[&str] = &[
     "idMode",
     "idProvenance",
     "dstatsIntervals",
+    "dstatsNode",
     "statsInterval",
     "esMaxInflightBulks",
     "esInflightBudgetMB",
