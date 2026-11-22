@@ -16,6 +16,7 @@ fn fr(id: i64, status: &str) -> FileResult {
         packets: Some(5),
         arkime_file_num: Some(101),
         error: None,
+        files_doc: None,
     }
 }
 
@@ -29,6 +30,7 @@ fn complete_req(generation: i64, files: Vec<FileResult>, state: &str, ckpt: &str
         state: state.into(),
         deadletters: vec![],
         wise_retry: vec![],
+        partition: None,
     }
 }
 
@@ -81,7 +83,9 @@ async fn stale_generation_rejected_after_expiry_and_regrant() {
     assert_eq!((l1.generation, l1.kind.as_str()), (1, "ingest"));
     // Not re-grantable while live.
     assert!(lease::acquire(&st, &lease_req("w2", "standard")).await.unwrap().is_empty());
-    lease::heartbeat(&st, "eth0", &HeartbeatRequest { generation: 1, worker_id: Some("w1".into()), checkpoint_ref: None }).await.unwrap();
+    lease::heartbeat(&st, "eth0", &HeartbeatRequest { generation: 1, worker_id: Some("w1".into()), checkpoint_ref: None, partition: None })
+        .await
+        .unwrap();
     // Expire it.
     exec(&st, "UPDATE streams SET lease_expires = now() - interval '1 second'", &[]).await;
     let l2 = lease::acquire(&st, &lease_req("w2", "standard")).await.unwrap().remove(0);
@@ -89,13 +93,16 @@ async fn stale_generation_rejected_after_expiry_and_regrant() {
     assert_eq!(l2.files.len(), 1);
     assert_eq!(l2.files[0].file_id, f.file_id);
     // Old holder is fenced out everywhere.
-    let hb = lease::heartbeat(&st, "eth0", &HeartbeatRequest { generation: 1, worker_id: None, checkpoint_ref: None }).await;
+    let hb = lease::heartbeat(&st, "eth0", &HeartbeatRequest { generation: 1, worker_id: None, checkpoint_ref: None, partition: None }).await;
     assert!(matches!(hb, Err(Error::Conflict(_))));
     let c = lease::complete(&st, "eth0", &complete_req(1, vec![fr(f.file_id, "done")], "waiting", "ck-old")).await;
     assert!(matches!(c, Err(Error::Conflict(_))), "{c:?}");
-    let r =
-        lease::release(&st, "eth0", &ReleaseRequest { generation: 1, worker_id: None, reason: "x".into(), checkpoint_ref: None, watermark: None })
-            .await;
+    let r = lease::release(
+        &st,
+        "eth0",
+        &ReleaseRequest { generation: 1, worker_id: None, reason: "x".into(), checkpoint_ref: None, watermark: None, partition: None },
+    )
+    .await;
     assert!(matches!(r, Err(Error::Conflict(_))));
     // The current holder commits.
     lease::complete(&st, "eth0", &complete_req(2, vec![fr(f.file_id, "done")], "waiting", "ck-2")).await.unwrap();
@@ -189,6 +196,7 @@ async fn release_and_promotion() {
             reason: "budget_exhausted".into(),
             checkpoint_ref: None,
             watermark: None,
+            partition: None,
         },
     )
     .await

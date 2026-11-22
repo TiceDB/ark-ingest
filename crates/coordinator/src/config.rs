@@ -58,6 +58,13 @@ pub struct LeaseConfig {
     pub allow_lower_classes: bool,
     /// Max streams granted in one `POST /v1/lease` (`capacity` is clamped to this). Default 64.
     pub max_capacity: u32,
+    /// Hash-partitioned processing (PLAN §4.4): a batch whose data rate (sum of file sizes over the
+    /// packet time span of the batch) exceeds this many bytes per hour is split into
+    /// `ceil(rate / threshold)` partition leases (at most `maxPartitions`). 0 = off (default).
+    /// An interface policy `partitions: K` sets K explicitly (1 = never partition).
+    pub partition_bytes_per_hour: u64,
+    /// Upper bound for automatic and explicit partition counts. Default 16.
+    pub max_partitions: u32,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -250,7 +257,15 @@ impl Default for DatabaseConfig {
 }
 impl Default for LeaseConfig {
     fn default() -> Self {
-        LeaseConfig { ttl_seconds: 60, max_batch_files: 64, max_batch_bytes: 64 << 30, allow_lower_classes: true, max_capacity: 64 }
+        LeaseConfig {
+            ttl_seconds: 60,
+            max_batch_files: 64,
+            max_batch_bytes: 64 << 30,
+            allow_lower_classes: true,
+            max_capacity: 64,
+            partition_bytes_per_hour: 0,
+            max_partitions: 16,
+        }
     }
 }
 impl Default for ClassConfig {
