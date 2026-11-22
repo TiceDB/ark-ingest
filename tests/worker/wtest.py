@@ -993,10 +993,16 @@ def test_rewrite_chaos(kills=12):
     streams = [('rm', sorted(glob.glob(f'{d}/m*.pcap'))), ('rc', sorted(glob.glob(f'{d}/c*.pcap')))]
     ok = True
     results = {}
-    for name, pt in (('rwclean', 1), ('rwchaos', 1), ('rwclean2', 2), ('rwchaos2', 2)):
+    variants = {
+        'rwclean': (1, ''), 'rwchaos': (1, ''), 'rwclean2': (2, ''), 'rwchaos2': (2, ''),
+        # several pcapDir entries + localPcapIndex (uncompressed outputs, index files beside the first dir)
+        'rwcleanix': (1, 'localPcapIndex=true\nsimpleCompression=none\n'), 'rwchaosix': (1, 'localPcapIndex=true\nsimpleCompression=none\n'),
+    }
+    for name, (pt, extra) in variants.items():
         pcapdir = f'{WORK}/{name}-pcap'
         shutil.rmtree(pcapdir, ignore_errors=True)
-        env = Env(name, f'wk{name}', ttl=3, extra_cfg=f'pcapWriteMethod=rewrite\npcapDir={pcapdir}\ntimeoutMode=exact\npacketThreads={pt}\n')
+        dirs = pcapdir if not extra else f'{pcapdir}/a;{pcapdir}/b'
+        env = Env(name, f'wk{name}', ttl=3, extra_cfg=f'pcapWriteMethod=rewrite\npcapDir={dirs}\ntimeoutMode=exact\npacketThreads={pt}\n{extra}')
         try:
             for iface, files in streams:
                 for i, p in enumerate(files):
@@ -1042,7 +1048,7 @@ def test_rewrite_chaos(kills=12):
                              ledger_ok(env, allowed=('done',)), env.deadletters())
         finally:
             env.cleanup()
-    for name, ref in (('rwchaos', 'rwclean'), ('rwchaos2', 'rwclean2')):
+    for name, ref in (('rwchaos', 'rwclean'), ('rwchaos2', 'rwclean2'), ('rwchaosix', 'rwcleanix')):
         want, got = results[ref], results[name]
         a, b = diff_multisets(want[0], got[0])
         same_pkts = want[1] == got[1]
@@ -1058,7 +1064,7 @@ def read_session_packets(docs, files):
     out = {}
     cache = {}
     for i, s in docs.items():
-        pos = s.get('packetPos') or []
+        pos = expand_local_index(s.get('packetPos') or [], s.get('node'), files)
         h = hashlib.sha256()
         cur = None
         for p in pos:
@@ -1073,6 +1079,32 @@ def read_session_packets(docs, files):
                 data = cache[cur['name']] = load_rewritten(cur)
             h.update(record_at(data, cur, p))
         out[i] = h.hexdigest()
+    return out
+
+
+def expand_local_index(pos, node, files):
+    """localPcapIndex triples [-file, offset, len] -> [-file, positions...] (viewer db.js fixPacketPos)."""
+    if not pos or not any(p < 0 and files.get((node, -p), {}).get('packetPosEncoding') == 'localIndex' for p in pos):
+        return pos
+    out = []
+    for k in range(0, len(pos) - 2, 3):
+        f = files.get((node, -pos[k]), {})
+        out.append(pos[k])
+        with open(f['indexFilename'], 'rb') as fh:
+            fh.seek(pos[k + 1])
+            b = fh.read(pos[k + 2])
+        last = gap = 0
+        val, shift = 0, 0
+        for c in b:
+            val |= (c & 0x7f) << shift
+            shift += 7
+            if c & 0x80:
+                if val == 0:
+                    val = gap
+                gap = val
+                last += val
+                out.append(last)
+                val, shift = 0, 0
     return out
 
 

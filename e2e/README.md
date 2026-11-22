@@ -99,6 +99,18 @@ the 12 inputs (22 sessions, 13 rewritten files), for rewrite/zstd, aes-256-ctr +
 aes-256-ctr + aes-256-gcm DEK with gzip, and default `auto` (3 rewritten files, rest in place). Soft differences:
 only the files list and spiview `fileand` (file names).
 
+Storage options (2026-11-22, same 12 inputs and baseline, two pcapDirs):
+```bash
+COMPARE_INI=run/rw-enc.ini E2E_VIEWER_EXTRA=run/rw-keks.ini ARK_INGEST_CMD="$B -c {config} -n {node} \
+  -o pcapWriteMethod=rewrite -o simpleEncoding=xor-2048 -o simpleKEKId=rwkek1 -o simpleShortHeader=true \
+  -o localPcapIndex=true -o 'pcapDir={pcapdir}/a;{pcapdir}/b' --stats-json {statsjson} {rpcaps}" \
+  ./run-e2e.sh sta 8951 run/st-a.json ./ingest-ark.sh $PCAPS $IN
+```
+also `simpleCompression=none simpleEncoding=xor-2048 localPcapIndex=true simpleMaxQ=50 pcapWriteSize=65536
+pcapDirAlgorithm=max-free-percent` and `simpleCompression=gzip simpleEncoding=aes-256-ctr
+simpleDEKEncoding=aes-256-gcm simpleShortHeader=true pcapDirAlgorithm=max-free-bytes`: 22/22 sessions, 0 hard
+differences each (soft: file names only). The viewer resolves localIndex triples because it runs with `-n e2e`.
+
 ## Result on upstream capture (2026-11-21)
 10 pcaps -> 19 sessions (tcp, udp, icmp, icmpv6, sctp; http, dns, tls, http2, smtp, gre/erspan/vxlan, ipv6).
 All 9 global checks and 7 x 19 per-session checks PASS; two independent upstream runs (`e2ea`, `e2eb`)

@@ -56,6 +56,31 @@ fn geo_obj(out: &mut String, g: &GeoInfo) {
     }
 }
 
+fn str_array(v: &[String]) -> String {
+    v.iter().map(|s| serde_json::to_string(s).unwrap()).collect::<Vec<_>>().join(",")
+}
+
+/// `user`, `http.host`/`http.uri` and `vni` as `db.rs` writes them (CNT fields: `<name>Cnt`).
+fn extra_fields(o: &mut String, x: &super::FlowExtra) {
+    if !x.users.is_empty() {
+        o.push_str(&format!("\"userCnt\":{},\"user\":[{}],", x.users.len(), str_array(&x.users)));
+    }
+    if !x.vni.is_empty() {
+        let v: Vec<String> = x.vni.iter().map(|v| v.to_string()).collect();
+        o.push_str(&format!("\"vniCnt\":{},\"vni\":[{}],", v.len(), v.join(",")));
+    }
+    if !x.hosts.is_empty() || !x.uris.is_empty() {
+        let mut h = Vec::new();
+        if !x.hosts.is_empty() {
+            h.push(format!("\"hostCnt\":{},\"host\":[{}]", x.hosts.len(), str_array(&x.hosts)));
+        }
+        if !x.uris.is_empty() {
+            h.push(format!("\"uriCnt\":{},\"uri\":[{}]", x.uris.len(), str_array(&x.uris)));
+        }
+        o.push_str(&format!("\"http\":{{{}}},", h.join(",")));
+    }
+}
+
 fn mac(m: &[u8; 6]) -> String {
     m.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":")
 }
@@ -217,6 +242,9 @@ impl DocBuilder {
             o.push_str(&format!("\"icmp\":{{\"type\":[{t}],\"code\":[{c}]}},"));
         }
         o.push_str(&format!("\"protocolCnt\":1,\"protocol\":[\"{}\"],", proto_name(r.proto)));
+        if let Some(x) = &r.extra {
+            extra_fields(&mut o, x);
+        }
         let tags = self.tags(r);
         let tj: Vec<String> = tags.iter().map(|t| serde_json::to_string(t).unwrap()).collect();
         o.push_str(&format!("\"tagsCnt\":{},\"tags\":[{}]", tags.len(), tj.join(",")));

@@ -316,6 +316,14 @@ const KNOWN_KEYS: &[&str] = &[
     "simpleDEKEncoding",
     "maxFileSizeG",
     "maxFileTimeM",
+    "simpleShortHeader",
+    "simpleMaxQ",
+    "localPcapIndex",
+    "pcapDirAlgorithm",
+    // packet dedup (src/dedup.rs)
+    "dedupSeconds",
+    "dedupPackets",
+    "dedupVlanVni",
     // threading and memory model (src/engine.rs, src/spill.rs, src/mem.rs)
     "timeoutMode",
     "hashPartition",
@@ -655,9 +663,6 @@ impl Config {
             extra_ops: Vec::new(),
             raw,
         };
-        if cfg.raw.boolean("enablePacketDedup", false) {
-            eprintln!("WARNING - enablePacketDedup is not implemented (wall-clock keyed in Arkime); ignored");
-        }
         Ok(cfg)
     }
 

@@ -6,12 +6,15 @@
 //! -> [`netflow`]/[`sflow`] decoder -> [`FlowRecord`] -> [`merge::Merger`] (bidirectional combine,
 //! optional dedup) -> [`doc::build`] -> `DocSink`.
 
+pub mod bz2;
 pub mod cli;
 pub mod doc;
+pub mod lzo;
 pub mod merge;
 pub mod netflow;
 pub mod nfcapd;
 pub mod sflow;
+pub mod stream;
 pub mod tap;
 
 use crate::config::Config;
@@ -25,12 +28,15 @@ pub enum FlowKind {
     Ipfix,
     Sflow,
     Nfcapd,
+    // appended: `kind as u8` feeds the document id
+    NetflowV1,
+    NetflowV7,
 }
 
 impl FlowKind {
     pub fn tags(self) -> &'static [&'static str] {
         match self {
-            FlowKind::NetflowV5 | FlowKind::NetflowV9 => &["netflow"],
+            FlowKind::NetflowV1 | FlowKind::NetflowV5 | FlowKind::NetflowV7 | FlowKind::NetflowV9 => &["netflow"],
             FlowKind::Ipfix => &["netflow", "ipfix"],
             FlowKind::Sflow => &["sflow"],
             FlowKind::Nfcapd => &["netflow", "nfcapd"],
@@ -38,7 +44,9 @@ impl FlowKind {
     }
     pub fn name(self) -> &'static str {
         match self {
+            FlowKind::NetflowV1 => "netflow-v1",
             FlowKind::NetflowV5 => "netflow-v5",
+            FlowKind::NetflowV7 => "netflow-v7",
             FlowKind::NetflowV9 => "netflow-v9",
             FlowKind::Ipfix => "ipfix",
             FlowKind::Sflow => "sflow",
@@ -79,6 +87,47 @@ pub struct FlowRecord {
     pub dst_mac: Option<[u8; 6]>,
     /// Sampling rate applied to the counters (1 = unsampled).
     pub sampling: u32,
+    /// Optional per-flow values with an Arkime field (sFlow extended user/url/VNI records).
+    pub extra: Option<Box<FlowExtra>>,
+}
+
+/// Values only some exporters carry; written as the Arkime fields `user`, `http.host`, `http.uri`, `vni`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FlowExtra {
+    pub users: Vec<String>,
+    pub hosts: Vec<String>,
+    pub uris: Vec<String>,
+    pub vni: Vec<u32>,
+}
+
+impl FlowExtra {
+    /// Distinct values, at most 16 per field.
+    pub fn merge(&mut self, o: &FlowExtra) {
+        fn add<T: PartialEq + Clone>(v: &mut Vec<T>, x: &[T]) {
+            for i in x {
+                if v.len() < 16 && !v.contains(i) {
+                    v.push(i.clone());
+                }
+            }
+        }
+        add(&mut self.users, &o.users);
+        add(&mut self.hosts, &o.hosts);
+        add(&mut self.uris, &o.uris);
+        add(&mut self.vni, &o.vni);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.users.is_empty() && self.hosts.is_empty() && self.uris.is_empty() && self.vni.is_empty()
+    }
+}
+
+/// Merge optional extras (`None` stays `None` when both are empty).
+pub fn merge_extra(dst: &mut Option<Box<FlowExtra>>, src: &Option<Box<FlowExtra>>) {
+    if let Some(s) = src
+        && !s.is_empty()
+    {
+        dst.get_or_insert_with(Default::default).merge(s);
+    }
 }
 
 pub fn v4(a: [u8; 4]) -> [u8; 16] {
@@ -159,12 +208,12 @@ impl FlowOptions {
             return true;
         }
         let n = match k {
-            FlowKind::NetflowV5 | FlowKind::NetflowV9 => "netflow",
+            FlowKind::NetflowV1 | FlowKind::NetflowV5 | FlowKind::NetflowV7 | FlowKind::NetflowV9 => "netflow",
             FlowKind::Ipfix => "ipfix",
             FlowKind::Sflow => "sflow",
             FlowKind::Nfcapd => "nfcapd",
         };
-        self.formats.iter().any(|f| f == n || (n == "netflow" && (f == "v5" || f == "v9")))
+        self.formats.iter().any(|f| f == n || (n == "netflow" && matches!(f.as_str(), "v1" | "v5" | "v7" | "v9")))
     }
 }
 
@@ -185,6 +234,15 @@ pub struct FlowStats {
     pub sflow_samples: u64,
     pub sflow_counter_samples: u64,
     pub sflow_undecodable: u64,
+    /// sFlow flow records / samples of unknown (enterprise or undocumented) formats, skipped.
+    pub sflow_unknown_records: u64,
+    pub sflow_unknown_samples: u64,
+    /// Export over TCP / SCTP (see [`stream`]).
+    pub tcp_sessions: u64,
+    pub sctp_associations: u64,
+    pub stream_messages: u64,
+    pub stream_resyncs: u64,
+    pub stream_skipped_bytes: u64,
     pub merged: u64,
     pub dedup_dropped: u64,
     pub docs: u64,
@@ -194,7 +252,7 @@ pub struct FlowStats {
 impl FlowStats {
     pub fn line(&self) -> String {
         format!(
-            "datagrams={} unknown={} malformed={} records={} no_ip={} options={} templates={} no_template={} orphan_bytes_dropped={} sflow_samples={} sflow_counters={} sflow_undecodable={} merged={} dedup_dropped={} docs={}",
+            "datagrams={} unknown={} malformed={} records={} no_ip={} options={} templates={} no_template={} orphan_bytes_dropped={} sflow_samples={} sflow_counters={} sflow_undecodable={} sflow_unknown_records={} sflow_unknown_samples={} tcp_sessions={} sctp_associations={} stream_messages={} stream_resyncs={} stream_skipped_bytes={} merged={} dedup_dropped={} docs={}",
             self.datagrams,
             self.datagrams_unknown,
             self.datagrams_malformed,
@@ -207,6 +265,13 @@ impl FlowStats {
             self.sflow_samples,
             self.sflow_counter_samples,
             self.sflow_undecodable,
+            self.sflow_unknown_records,
+            self.sflow_unknown_samples,
+            self.tcp_sessions,
+            self.sctp_associations,
+            self.stream_messages,
+            self.stream_resyncs,
+            self.stream_skipped_bytes,
             self.merged,
             self.dedup_dropped,
             self.docs
@@ -222,6 +287,7 @@ pub struct Collector {
     pub merger: merge::Merger,
     pub docs: doc::DocBuilder,
     pub stats: FlowStats,
+    pub streams: stream::Streams,
     recs: Vec<FlowRecord>,
 }
 
@@ -235,6 +301,7 @@ impl Collector {
             docs: doc::DocBuilder::new(cfg, opt.clone()),
             opt,
             stats: FlowStats::default(),
+            streams: stream::Streams::default(),
             recs: Vec::new(),
         }
     }
@@ -247,10 +314,36 @@ impl Collector {
     /// One export datagram (UDP payload) from `exporter`, received at `recv_ms`.
     /// Returns false when the payload is not a flow export of an accepted format.
     pub fn datagram(&mut self, exporter: [u8; 16], payload: &[u8], recv_ms: i64, sink: &mut dyn DocSink) -> bool {
+        self.message(exporter, 0, payload, recv_ms, sink)
+    }
+
+    /// One TCP segment (`proto` 6) or SCTP packet (132) of export traffic from `src` to the collector
+    /// address `dst` (`l4` = transport header + payload): reassembled, framed and decoded.
+    pub fn transport(&mut self, src: [u8; 16], dst: [u8; 16], proto: u8, l4: &[u8], recv_ms: i64, sink: &mut dyn DocSink) {
+        let mut evs = Vec::new();
+        match proto {
+            6 => self.streams.tcp(src, dst, l4, &mut evs, &mut self.stats),
+            132 => self.streams.sctp(src, dst, l4, &mut evs, &mut self.stats),
+            _ => return,
+        }
+        for e in evs {
+            match e {
+                stream::Ev::Msg { exporter, session, data } => {
+                    self.message(exporter, session, &data, recv_ms, sink);
+                }
+                stream::Ev::End { exporter, session } => self.nf.end_session(exporter, session, &mut self.stats),
+            }
+        }
+    }
+
+    /// One export message of transport `session` (0 = UDP datagram).
+    pub fn message(&mut self, exporter: [u8; 16], session: u64, payload: &[u8], recv_ms: i64, sink: &mut dyn DocSink) -> bool {
         self.stats.datagrams += 1;
         let ok = match detect(payload) {
-            Some(k @ (FlowKind::NetflowV5 | FlowKind::NetflowV9 | FlowKind::Ipfix)) if self.opt.accepts(k) => {
-                self.nf.datagram(exporter, payload, recv_ms, &mut self.recs, &mut self.stats)
+            Some(k @ (FlowKind::NetflowV1 | FlowKind::NetflowV5 | FlowKind::NetflowV7 | FlowKind::NetflowV9 | FlowKind::Ipfix))
+                if self.opt.accepts(k) =>
+            {
+                self.nf.message(exporter, session, payload, recv_ms, &mut self.recs, &mut self.stats)
             }
             Some(FlowKind::Sflow) if self.opt.accepts(FlowKind::Sflow) => self.sf.datagram(payload, recv_ms, &mut self.recs, &mut self.stats),
             _ => {
@@ -314,7 +407,9 @@ pub fn detect(p: &[u8]) -> Option<FlowKind> {
         return Some(FlowKind::Sflow);
     }
     match v16 {
+        1 if p.len() >= 16 => Some(FlowKind::NetflowV1),
         5 if p.len() >= 24 => Some(FlowKind::NetflowV5),
+        7 if p.len() >= 24 => Some(FlowKind::NetflowV7),
         9 if p.len() >= 20 => Some(FlowKind::NetflowV9),
         10 if p.len() >= 16 => Some(FlowKind::Ipfix),
         _ => None,
@@ -342,4 +437,25 @@ pub fn udp_of(p: &crate::packet::Packet) -> Option<([u8; 16], u16, u16, &[u8])> 
     let ulen = u16::from_be_bytes([h[4], h[5]]) as usize;
     let end = (o + ulen.max(8)).min(o + p.m.payload_len as usize).min(p.buf.len());
     Some((src, sport, dport, p.buf.get(o + 8..end.max(o + 8))?))
+}
+
+/// TCP or SCTP part of a decoded packet: (src addr, dst addr, protocol, dst port, transport header + payload).
+pub fn transport_of(p: &crate::packet::Packet) -> Option<([u8; 16], [u8; 16], u8, u16, &[u8])> {
+    use crate::packet::MProto;
+    let proto = p.m.ip_protocol;
+    if !matches!((proto, p.m.mprotocol), (6, MProto::Tcp) | (132, MProto::Sctp)) {
+        return None;
+    }
+    let ipo = p.m.ip_offset as usize;
+    let (src, dst) = if p.m.v6 {
+        (p.buf.get(ipo + 8..ipo + 24)?.try_into().ok()?, p.buf.get(ipo + 24..ipo + 40)?.try_into().ok()?)
+    } else {
+        (v4(p.buf.get(ipo + 12..ipo + 16)?.try_into().ok()?), v4(p.buf.get(ipo + 16..ipo + 20)?.try_into().ok()?))
+    };
+    let o = p.m.payload_offset as usize;
+    let l4 = p.buf.get(o..(o + p.m.payload_len as usize).min(p.buf.len()))?;
+    if l4.len() < 4 {
+        return None;
+    }
+    Some((src, dst, proto, u16::from_be_bytes([l4[2], l4[3]]), l4))
 }
