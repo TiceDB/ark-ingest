@@ -84,6 +84,46 @@ cargo test --release                            # unit + integration tests
 tests/worker/wtest.py                           # worker chaos/split/dup/overlap/late/budget/wise tests
 ```
 
+## CI, fuzzing and the dev stack
+
+`.github/workflows/ci.yml` runs on every push/PR (Rust 1.93.1 pinned; fuzzing on nightly):
+
+| job | what | local equivalent |
+|---|---|---|
+| lint | rustfmt check (`rustfmt.toml`), clippy `-D warnings` for the workspace, coordinator, spooler | `cargo fmt --check`, `cargo clippy --workspace --all-targets --all-features -- -D warnings` |
+| deny | cargo-deny advisories, licenses, bans, sources (`deny.toml`) for all three lockfiles | `cargo deny check`, `cargo deny --manifest-path crates/coordinator/Cargo.toml --config deny.toml check` |
+| test | `cargo test --release --workspace` + spooler, with the upstream `tests/` corpus | `cargo test --release` |
+| coordinator | coordinator tests with Postgres 18 and ES 8.15 service containers | `(cd crates/coordinator && cargo test --release)` |
+| oracle | builds upstream capture at da152a668 (`scripts/build-oracle.sh --deps`), checks the goldens are reproducible, runs `scripts/all-oracles.sh` | `scripts/build-oracle.sh && oracle/gen-goldens.sh /tmp/g && python3 oracle/compare.py oracle/goldens /tmp/g` |
+| fuzz-smoke | every fuzz target for 60 s | `fuzz/run-all.sh 60` |
+
+Fuzzing (cargo-fuzz / libFuzzer, needs a nightly toolchain: `rustup toolchain install nightly`,
+`cargo install cargo-fuzz`). The targets in `fuzz/fuzz_targets/` share the harness `src/fuzzkit.rs`:
+`pcap_file` (reader), `link` (decoder, one linktype per input), `tcp_any` (TCP/UDP/SCTP reassembly and classifier
+dispatch), parser groups `dns`, `http`, `tls` (tls/certs/dtls/quic/ssh/openvpn), `smb` (smb/dcerpc/ntlm),
+`smtp` (smtp/mime/imap/pop3), `asn1` (snmp/krb5/ldap/m3ua+tcap), `flow_export` (NetFlow v5/v9, IPFIX, sFlow) and
+`wise_reply` (WISE `/get` reply decoder). Flow-style targets turn the input into a synthetic conversation
+(handshake, both directions, gaps, retransmissions, reordering) so the whole path from decoder to document
+builder runs.
+
+```bash
+python3 fuzz/seeds.py /path/to/arkime/tests/pcap fuzz/corpus   # seed corpora (run-all.sh does this if missing)
+JOBS=2 fuzz/run-all.sh 120                     # every target for 2 min; crashes land in fuzz/artifacts/
+cargo +nightly fuzz run -O dns                 # one target, open-ended
+cargo test --release --test fuzz_regress       # replays tests/fuzz-regressions/<target>/* on stable
+```
+
+A crash or timeout gets a minimal fix and its input copied to `tests/fuzz-regressions/<target>/`.
+
+Dev stack (`dev/`): ES 8.15 (2 GB heap), Postgres 18, the stock viewer and WISE from the pinned Arkime checkout
+(node 22 containers, checkout mounted read-only) and the coordinator. Host ports are +20000 so they do not clash
+with a local Arkime: ES 29200, Postgres 25432, viewer 28005, WISE 28081, coordinator 28090.
+
+```bash
+dev/up.sh        # starts everything, db.pl init for prefix "dev", viewer user admin/admin
+dev/down.sh -v   # stop and delete the volumes
+```
+
 ## Repository layout
 
 | path | contents |
@@ -99,7 +139,10 @@ tests/worker/wtest.py                           # worker chaos/split/dup/overlap
 | `bench/` | benchmark drivers, raw results, RESULTS.md, NOTES.md, deletion and kind scale results |
 | `deploy/` | Helm chart, kind scripts, Grafana dashboard |
 | `docker/` | Dockerfiles for ark-ingest and ark-coordinator |
-| `scripts/` | parity, all-oracles, cgroup runs, grouped-index tooling |
+| `scripts/` | parity, all-oracles, build-oracle (upstream capture at the pin), cgroup runs, grouped-index tooling |
+| `fuzz/` | cargo-fuzz targets, seed builder, run-all script |
+| `dev/` | docker compose dev stack |
+| `.github/workflows/` | CI |
 
 ## Documentation
 
