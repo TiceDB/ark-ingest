@@ -250,7 +250,7 @@ An earlier, less loaded round (load ~2.5) gave GIL single 317.5 s and per-shard 
 - **Variant mp** (upstream throttle off) changes nothing material at maxStreams=1.5M except bulk.pcap, where
   upstream t1 drops from 7.7 s to 3.6 s (dryrun) and both tools emit 8 docs instead of 48.
 
-## 7. Hostile Elasticsearch (bench/ES-STRESS.md, 2026-11-22)
+## 6. Hostile Elasticsearch (bench/ES-STRESS.md, 2026-11-22)
 `bench/es-stress.sh`: scan + mixed into a temporary ES 8.15 under baseline, starved (512 MB heap, 0.5 CPU, write
 queue 10), docker restart mid-ingest, toxiproxy (2 s latency, connection resets, 20 s blackhole), forced disk
 flood-stage block, index write block (403), and mapping conflicts. ark-ingest: 0 lost, 0 duplicated, exit 0 in every
