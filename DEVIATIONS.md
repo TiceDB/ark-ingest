@@ -139,6 +139,11 @@ so +-20%):
 * `maxStreams` binding (`oracle/compare.ini` maxStreams=1000 = 64 UDP sessions): every UDP queue head is
   evicted by count, so 35% of the packets wait for the shards (405,614 barriers): 2 shards 61.8 s, 4 shards
   82.1 s vs one shard 8.7 s (7-9x slower than one shard; each barrier is a thread round trip).
+Python: `pythonMode=single` forces one shard (strict mode then is plain `arkime`); with `per-shard` (and
+`free-threaded`) Python callbacks run on the shard threads and act on sessions only through the same logged
+paths (`mark_for_close`, mid-save flags, `incref` holds after the session left the queues), so strict holds:
+python oracle 35/35 files, 4657/4657 values with `-o pythonMode=per-shard|free-threaded -o packetThreads=2|4
+-o timeoutMode=arkime-strict` (free-threaded: `target-ft` build on CPython 3.14.4t).
 When to use: parity checks and replays that must equal an upstream `packetThreads=1` capture byte for byte
 with more than one shard. Otherwise `exact` (shard-count independent, uncapped) is the cheaper choice. With
 WISE, Python holds or `_dropBy*` rules, which act asynchronously or across sessions, strict mode is only as
