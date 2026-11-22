@@ -191,6 +191,11 @@ pub struct EsOptions {
     pub locked: bool,
     pub stats_interval: u64,
     pub dstats_intervals: Vec<u64>,
+    /// `dstatsNode`: write dstats (and one extra stats doc) for this aggregate pseudo-node, summed over
+    /// every writer by a scripted upsert into time-aligned slots, instead of per-node dstats. Lets the
+    /// stock viewer's Capture Graphs Total/Average (capped at 100000 dstats docs) stay exact with
+    /// thousands of nodes (docs/DEPLOY.md §4).
+    pub dstats_node: Option<String>,
     pub pcap_dirs: Vec<String>,
     /// `disableParsers` without `.so`: fields of these groups are not registered (Arkime never loads them).
     pub disabled_parsers: Vec<String>,
@@ -232,6 +237,7 @@ impl EsOptions {
             locked: !raw.boolean("noLockPcap", false),
             stats_interval: raw.int("statsInterval", 2, 1, 3600) as u64,
             dstats_intervals,
+            dstats_node: raw.str("dstatsNode", None).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
             pcap_dirs: raw.str_list("pcapDir", None).unwrap_or_default(),
             disabled_parsers: cfg.disable_parsers.iter().map(|d| d.trim_end_matches(".so").to_string()).collect(),
             schema_version: raw.str("schemaVersion", None).and_then(|v| v.trim().parse().ok()),
@@ -1310,6 +1316,14 @@ impl StatsState {
             self.start_sec,
         );
         self.last.insert(iv, cur);
+        let agg = es.opt.dstats_node.as_deref().filter(|_| es.pg.is_none());
+        if let Some(name) = agg {
+            let period = if iv == 0 { es.opt.stats_interval } else { iv };
+            self.write_aggregate(name, iv, period, &doc);
+            if iv != 0 {
+                return; // per-node dstats would be summed twice by the viewer's Total
+            }
+        }
         if let Some(pg) = &es.pg {
             // db.pg.c: stats upserted by node (unversioned for an offline capture), dstats by slot
             let r = if iv == 0 {
@@ -1357,6 +1371,68 @@ impl StatsState {
     }
 }
 
+/// Fields summed into an aggregate (`dstatsNode`) doc by every writer of the same slot; the others
+/// come from the slot's first writer.
+const AGG_SUM_FIELDS: &[&str] = &[
+    "monitoring",
+    "cpu",
+    "memory",
+    "esQueue",
+    "frags",
+    "fragsQueue",
+    "tcpSessions",
+    "udpSessions",
+    "icmpSessions",
+    "sctpSessions",
+    "espSessions",
+    "otherSessions",
+    "deltaPackets",
+    "deltaBytes",
+    "deltaWrittenBytes",
+    "deltaUnwrittenBytes",
+    "deltaSessions",
+    "deltaSessionBytes",
+    "deltaDropped",
+    "deltaFragsDropped",
+    "deltaOverloadDropped",
+    "deltaESDropped",
+    "deltaDupDropped",
+];
+
+/// Scripted upsert of one writer's contribution to an aggregate slot: a newer slot (the 1440-slot ring
+/// wrapped, or the next stats period) replaces the doc, the same slot adds (as long: JSON numbers below
+/// 2^31 arrive as Integer and would wrap), an older one is ignored.
+pub const AGG_SCRIPT: &str = "def d = params.d; def c = ctx._source.currentTime; \
+if (c == null || c < d.currentTime) { ctx._source.clear(); ctx._source.putAll(d); ctx._source.writers = 1; } \
+else if (c == d.currentTime) { for (k in params.add) { def v = d[k]; if (v != null) { def o = ctx._source[k]; \
+ctx._source[k] = o == null ? v : ((Number) o).longValue() + ((Number) v).longValue(); } } ctx._source.writers = (ctx._source.writers == null ? 0 : ctx._source.writers) + 1; } \
+else { ctx.op = 'noop'; }";
+
+impl StatsState {
+    /// Add this writer's deltas to the `dstatsNode` pseudo-node: dstats `<name>-<slot>-<iv>` (iv != 0)
+    /// or the stats doc `<name>` (iv 0), `currentTime` aligned to the period so every writer of a slot
+    /// lands on the same doc and the viewer maps it to one graph point.
+    fn write_aggregate(&self, name: &str, iv: u64, period: u64, doc: &str) {
+        let Ok(mut d) = serde_json::from_str::<Value>(doc) else { return };
+        let t = now_ms() / 1000 / period * period;
+        d["nodeName"] = json!(name);
+        d["currentTime"] = json!(t);
+        d["deltaMS"] = json!(period * 1000);
+        let (index, id) = if iv == 0 { ("stats", path_enc(name)) } else { ("dstats", format!("{}-{}-{iv}", path_enc(name), (t / iv) % 1440)) };
+        let body = json!({
+            "scripted_upsert": true,
+            "upsert": {},
+            "script": {"lang": "painless", "source": AGG_SCRIPT, "params": {"d": d, "add": AGG_SUM_FIELDS}},
+        });
+        let key = format!("/{}{index}/_update/{id}?retry_on_conflict=50", self.es.opt.prefix);
+        match self.es.csink().request_raw("POST", &key, body.to_string().as_bytes()) {
+            Ok(r) if !status_ok(&r) => eprintln!("WARNING - {index} aggregate write HTTP {}: {}", r.status, r.body),
+            Err(e) => eprintln!("WARNING - {index} aggregate write: {e}"),
+            _ => {}
+        }
+    }
+}
+
 /// Background stats/dstats writer (db.c arkime_db_stats_thread).
 pub struct StatsThread {
     stop: Arc<AtomicBool>,
@@ -1374,11 +1450,15 @@ impl StatsThread {
                 let mut ivs: Vec<(u64, u64)> = vec![(0, st.es.opt.stats_interval)];
                 ivs.extend(st.es.opt.dstats_intervals.iter().map(|&i| (i, i)));
                 let mut last_run: HashMap<u64, u64> = HashMap::new();
+                // aggregate mode: write once per aligned period so writers meet in the same slot
+                let aligned = st.es.opt.dstats_node.is_some() && st.es.pg.is_none();
+                let t0 = now_ms() / 1000;
                 while !stop2.load(Ordering::Relaxed) {
                     let now = now_ms() / 1000;
                     for &(iv, every) in &ivs {
-                        let l = last_run.entry(iv).or_insert(0);
-                        if now - *l >= every {
+                        let l = last_run.entry(iv).or_insert(if aligned && iv != 0 { t0 } else { 0 });
+                        let due = if aligned { now / every != *l / every } else { now - *l >= every };
+                        if due {
                             st.update(iv);
                             *l = now;
                         }
@@ -1402,6 +1482,12 @@ impl StatsThread {
         if let Some(h) = self.handle.take()
             && let Ok(mut st) = h.join()
         {
+            // aggregate mode: flush the deltas since the last dstats slot so the fleet sums stay exact
+            if st.es.opt.dstats_node.is_some() && st.es.pg.is_none() {
+                for iv in st.es.opt.dstats_intervals.clone() {
+                    st.update(iv);
+                }
+            }
             st.update(0);
         }
     }

@@ -4,13 +4,20 @@ with thousands of nodes"). Populates a temporary prefix with what N interfaces l
 day of hourly ingest, starts the stock viewer image against it and times the APIs behind the Capture
 Stats, Capture Graphs, ES Nodes and Sessions pages.
 
-  nodes_ux.py --es http://localhost:9201 [--nodes 3000] [--prefix wkux] [--keep]
+  nodes_ux.py --es http://localhost:9201 [--nodes 3000] [--prefix wkux] [--keep] [--scale]
 
 Per node: one `stats` doc (5 % of the nodes "current", the rest last updated 1-24 h ago like hourly
 batches), `dstats` slots the worker's stats thread writes while a lease runs (~5 min per hour:
 120 slots of the 60 s interval, 240 of the 600 s one = 10 days of hourly batches), 24 hourly `files`
 docs and 10 sessions (cloned from a real ark-ingest document) spread over the last 24 h.
 Everything lives under <prefix>_ (db.pl init / deleted by exact index name afterwards).
+
+--scale applies the docs/DEPLOY.md §4 "thousands of nodes" setup and checks it against ES:
+scripts/viewer-scale.sh dstats + parliament, ark-ingest `dstatsNode=fleet` (the per-interface dstats
+go to a scratch <prefix>_dstatsraw index only to compute the expected sums; the `fleet` pseudo-node
+is built with ark-ingest's own scripted upsert (src/esout.rs AGG_SCRIPT) by 30 simulated writers of
+100 interfaces each) and `noLockPcap=true` (files locked=0). A second stock viewer with
+prefix=<prefix>_parl_ serves Parliament. Total/Average must equal the ES sums exactly.
 """
 import argparse, json, os, random, statistics, subprocess, sys, time
 import requests
@@ -60,7 +67,27 @@ def session_templates():
     return [s['body'] for s in json.loads(out)['sessions3']]
 
 
-def populate(es, prefix, n, now):
+def agg_script():
+    """AGG_SCRIPT / AGG_SUM_FIELDS exactly as ark-ingest sends them (src/esout.rs)."""
+    src = open(f'{REPO}/src/esout.rs').read()
+    a = src.index('pub const AGG_SCRIPT: &str = "') + len('pub const AGG_SCRIPT: &str = "')
+    script = src[a:src.index('";', a)].replace('\\\n', '')
+    b = src.index('const AGG_SUM_FIELDS: &[&str] = &[')
+    fields = [x.strip().strip('"') for x in src[b:src.index('];', b)].split('= &[', 1)[1].split(',') if x.strip()]
+    return script, fields
+
+
+def agg_lines(prefix, name, contribs, iv, script, fields):
+    """bulk scripted upserts of one writer's per-slot sums into <name>-<slot>-<iv> (as write_aggregate)"""
+    out = []
+    for t, d in sorted(contribs.items()):
+        d = dict(d, ver='5.8.0-ark-ingest', hostname='worker-small-abc', nodeName=name, interval=iv, currentTime=t, deltaMS=iv * 1000)
+        out += [json.dumps({'update': {'_index': f'{prefix}_dstats', '_id': f'{name}-{(t // iv) % 1440}-{iv}', 'retry_on_conflict': 50}}),
+                json.dumps({'scripted_upsert': True, 'upsert': {}, 'script': {'lang': 'painless', 'source': script, 'params': {'d': d, 'add': fields}}})]
+    return out
+
+
+def populate(es, prefix, n, now, scale=False):
     rnd = random.Random(7)
     nodes = [f'if-ux{i:04d}' for i in range(n)]
     tmpls = session_templates()
@@ -71,24 +98,40 @@ def populate(es, prefix, n, now):
         t = now - (rnd.randint(0, 120) if i in cur else rnd.randint(3600, 86400))
         lines += [json.dumps({'index': {'_index': f'{prefix}_stats', '_id': node}}), json.dumps(stats_doc(node, t, 1, rnd))]
     bulk(es, lines)
-    # dstats: the worker writes <node>-<(now/iv)%1440>-<iv> every iv seconds while a lease runs
+    # dstats: the worker writes <node>-<(now/iv)%1440>-<iv> every iv seconds while a lease runs.
+    # --scale: those per-interface docs only feed <prefix>_dstatsraw (the expected sums); ark-ingest with
+    # dstatsNode=fleet adds each writer's deltas into the aligned slots of the `fleet` pseudo-node.
     total = 0
+    raw_index = f'{prefix}_dstatsraw' if scale else f'{prefix}_dstats'
+    script, fields = agg_script() if scale else (None, None)
+    writer = {}  # (iv, aligned t) -> summed fields of the current writer (100 interfaces)
     for i, node in enumerate(nodes):
         lines = []
         minute = rnd.randint(0, 59)
-        for h in range(24):  # 60 s interval: 5 slots per hourly batch, last 24 h
-            for m in range(5):
-                t = (now // 3600 - h) * 3600 + (minute + m) * 60
-                lines += [json.dumps({'index': {'_index': f'{prefix}_dstats', '_id': f'{node}-{(t // 60) % 1440}-60'}}),
-                          json.dumps(stats_doc(node, t, 60, rnd))]
-        for h in range(240):  # 600 s interval: one slot per hourly batch, 10 days
-            t = (now // 3600 - h) * 3600 + minute * 60
-            lines += [json.dumps({'index': {'_index': f'{prefix}_dstats', '_id': f'{node}-{(t // 600) % 1440}-600'}}),
-                      json.dumps(stats_doc(node, t, 600, rnd))]
+        pts = [(60, (now // 3600 - h) * 3600 + (minute + m) * 60) for h in range(24) for m in range(5)]  # 5 slots/batch, 24 h
+        pts += [(600, (now // 3600 - h) * 3600 + minute * 60) for h in range(240)]  # one slot per batch, 10 days
+        for iv, t in pts:
+            if t > now:
+                continue
+            doc = stats_doc(node, t, iv, rnd)
+            if scale:
+                doc['alignedTime'] = t // iv * iv
+                w = writer.setdefault((iv, t // iv * iv), {})
+                for f in fields:
+                    w[f] = w.get(f, 0) + doc[f]
+            lines += [json.dumps({'index': {'_index': raw_index, '_id': f'{node}-{(t // iv) % 1440}-{iv}'}}), json.dumps(doc)]
+        if scale and (i % 100 == 99 or i == n - 1):  # one writer = 100 interfaces
+            for iv in (60, 600):
+                lines += agg_lines(prefix, 'fleet', {t: d for (v, t), d in writer.items() if v == iv}, iv, script, fields)
+            writer = {}
         total += len(lines) // 2
         bulk(es, lines)
         if i % 500 == 499:
             log(f'  dstats: {i + 1} nodes, {total} docs')
+    if scale:  # the fleet stats doc ark-ingest keeps next to the per-interface ones
+        lines = [json.dumps({'index': {'_index': f'{prefix}_stats', '_id': 'fleet'}}),
+                 json.dumps(dict(stats_doc('fleet', now - 1, 2, rnd), writers=n // 20))]
+        bulk(es, lines)
     # files + sessions
     lines = []
     for i, node in enumerate(nodes):
@@ -96,7 +139,7 @@ def populate(es, prefix, n, now):
             t = (now // 3600 - h) * 3600
             lines += [json.dumps({'index': {'_index': f'{prefix}_files', '_id': f'{node}-{100 + h}'}}),
                       json.dumps({'num': 100 + h, 'name': f'/data/incoming/{node}/{t}.pcap', 'first': t, 'node': node,
-                                  'filesize': 3_000_000, 'locked': 1, 'scheme': 'file', 'lastTimestamp': t + 3500,
+                                  'filesize': 3_000_000, 'locked': 0 if scale else 1, 'scheme': 'file', 'lastTimestamp': t + 3500,
                                   'finishTimestamp': t + 3600})]
         for j in range(10):
             b = json.loads(json.dumps(tmpls[j % len(tmpls)]))
@@ -115,18 +158,19 @@ def populate(es, prefix, n, now):
             bulk(es, lines)
             lines = []
     bulk(es, lines)
-    for x in ('stats', 'dstats', 'files', 'sessions3-*'):
+    kinds = ('stats', 'dstats', 'files', 'sessions3-*') + (('dstatsraw',) if scale else ())
+    for x in kinds:
         requests.post(f'{es}/{prefix}_{x}/_refresh')
-    cnt = {x: requests.get(f'{es}/{prefix}_{x}/_count').json().get('count') for x in ('stats', 'dstats', 'files', 'sessions3-*')}
+    cnt = {x: requests.get(f'{es}/{prefix}_{x}/_count').json().get('count') for x in kinds}
     log('populated', cnt)
     return nodes, cnt
 
 
-def start_viewer(es, prefix, port, d):
+def start_viewer(es, prefix, port, d, extra=''):
     os.makedirs(d, exist_ok=True)
     with open(f'{d}/config.ini', 'w') as f:
         f.write(f'[default]\nelasticsearch={es}\nprefix={prefix}_\npcapDir=/tmp\nviewHost=0.0.0.0\nviewPort={port}\n'
-                'isLocalViewRegExp=.*\nfreeSpaceG=0\npasswordSecret=uxtest\nserverSecret=uxtest\n')
+                f'isLocalViewRegExp=.*\nfreeSpaceG=0\npasswordSecret=uxtest\nserverSecret=uxtest\n{extra}')
     name = f'ark-ux-viewer-{port}'
     subprocess.run(['sudo', 'docker', 'rm', '-f', name], capture_output=True)
     subprocess.run(['sudo', 'docker', 'run', '-d', '--name', name, '--network', 'host', '-v', f'{d}/config.ini:/opt/arkime/etc/config.ini:ro',
@@ -214,6 +258,92 @@ def measure(url, nodes, now):
     return res
 
 
+def es_sum(index, iv, start, stop, field='deltaPackets', tfield='currentTime'):
+    q = {'size': 0, 'track_total_hits': True, 'query': {'bool': {'filter': [
+        {'term': {'interval': iv}}, {'range': {tfield: {'gte': str(start), 'lte': str(stop)}}}]}},
+        'aggs': {'s': {'sum': {'field': field}}}}
+    r = requests.post(f'{ES_URL}/{index}/_search', json=q).json()
+    return int(r['aggregations']['s']['value']), r['hits']['total']['value']
+
+
+def check_writers(es, prefix, W):
+    """the real ark-ingest path: 4 interfaces x 3 runs as concurrent processes with dstatsNode=fleet;
+    the fleet dstats of every interval must hold exactly the packets read (deltas flushed at exit)"""
+    import glob
+    from concurrent.futures import ThreadPoolExecutor
+    W.es_prefix_init(prefix)
+    pcaps = sorted(glob.glob(f'{ARKIME}/tests/pcap/*.pcap'))[:40]
+
+    def run(node):
+        read = 0
+        for _ in range(3):
+            out = subprocess.run([BIN, '-c', f'{REPO}/oracle/compare.ini', '-n', node, '-o', f'elasticsearch={es}', '-o', f'prefix={prefix}_',
+                                  '-o', 'dstatsNode=fleet', '-o', 'dstatsIntervals=1;60', '-o', 'noLockPcap=true']
+                                 + [x for f in pcaps for x in ('-r', f)], capture_output=True, text=True, cwd=f'{ARKIME}/tests').stderr
+            read += int(out.rsplit('packets_read=', 1)[1].split()[0])
+        return read
+
+    try:
+        with ThreadPoolExecutor(4) as ex:
+            read = sum(ex.map(run, [f'if-rw{i}' for i in range(4)]))
+        requests.post(f'{es}/{prefix}_dstats,{prefix}_files/_refresh')
+        got = {iv: es_sum(f'{prefix}_dstats', iv, 0, int(time.time()) + 60) for iv in (1, 60)}
+        locked = requests.post(f'{es}/{prefix}_files/_count', json={'query': {'term': {'locked': 1}}}).json()['count']
+        ok = all(v[0] == read for v in got.values()) and locked == 0
+        log(f'{"PASS" if ok else "FAIL"} ark-ingest writers: {read} packets read by 12 processes; fleet dstats sums '
+            f'{ {iv: v[0] for iv, v in got.items()} } over { {iv: v[1] for iv, v in got.items()} } docs; locked files={locked}')
+        return ok
+    finally:
+        W.es_prefix_delete(prefix)
+
+
+def measure_scale(url, purl, nodes, now):
+    """--scale: exact Total/Average, Parliament through the filtered prefix, retention column"""
+    res, ok = {}, True
+
+    def check(name, cond, note):
+        nonlocal ok
+        ok &= bool(cond)
+        res[name] = {'ok': bool(cond), 'note': note}
+        log(f'{"PASS" if cond else "FAIL"} {name}: {note}')
+
+    def get(u, path, params=None):
+        t0 = time.time()
+        r = requests.get(f'{u}{path}', params=params, auth=HTTPDigestAuth('admin', 'admin'), timeout=300)
+        r.raise_for_status()
+        return r.json(), time.time() - t0
+
+    for iv, span in ((60, 86400), (600, 864000)):
+        start, stop = now - span, now
+        raw, rawdocs = es_sum(f'{PREFIX}_dstatsraw', iv, start, stop, tfield='alignedTime')
+        agg, aggdocs = es_sum(f'{PREFIX}_dstats', iv, start, stop)
+        for f in ('deltaPackets', 'deltaBytes'):
+            exp = es_sum(f'{PREFIX}_dstatsraw', iv, start, stop, f, 'alignedTime')[0]
+            for nn in ('Total', 'Average', 'fleet'):
+                j, t = get(url, '/api/dstats', {'start': start, 'stop': stop, 'step': iv, 'interval': iv, 'nodeName': nn, 'name': f})
+                got = sum(j) if isinstance(j, list) else j
+                check(f'dstats {nn} {f} {iv}s/{span // 3600}h', got == exp,
+                      f'viewer {got} == ES sum over {rawdocs} per-interface docs {exp} ({aggdocs} fleet docs, {t * 1000:.0f} ms)')
+        check(f'fleet docs {iv}s = per-interface sum', agg == raw, f'{agg} == {raw}')
+    j, t = get(url, '/api/stats', {'length': 5000})
+    ret = [x['nodeName'] for x in j['data'] if x.get('retention')]
+    # apiStats.js getStats: terms {field: 'node', size: 1000} over locked=0 files -> at most 1000 nodes
+    check('retention column', len(ret) == min(1000, len(nodes)),
+          f'{len(ret)} of {len(j["data"])} rows have retention (files terms agg size 1000: at most 1000 nodes, '
+          f'first {ret[:1]} last {ret[-1:]}), {t * 1000:.0f} ms')
+    j, t = get(url, '/api/stats', {'length': 50, 'filter': 'fleet$'})
+    check('Capture Graphs fleet row', [x['nodeName'] for x in j['data']] == ['fleet'], f'filter fleet$ -> {[x["nodeName"] for x in j["data"]]}')
+    j, t = get(url, '/api/parliament')
+    check('main viewer /api/parliament (stock cap)', len(j['data']) == min(1000, len(nodes) + 1), f'{len(j["data"])} of {j["recordsTotal"]} stats docs')
+    j, t = get(purl, '/api/parliament')
+    d = {x['nodeName']: x for x in j['data']}
+    check('Parliament viewer /api/parliament', list(d) == ['fleet'] and j['recordsTotal'] == 1 and d['fleet']['deltaPacketsPerSec'] > 0,
+          f'nodes={list(d)} recordsTotal={j["recordsTotal"]} esNodes={len(j.get("esNodes", []))} '
+          f'deltaPacketsPerSec={d.get("fleet", {}).get("deltaPacketsPerSec")} ({t * 1000:.0f} ms)')
+    res['ok'] = ok
+    return res
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--es', default='http://localhost:9201')
@@ -222,6 +352,7 @@ def main():
     ap.add_argument('--port', type=int, default=8125)
     ap.add_argument('--keep', action='store_true')
     ap.add_argument('--out', default=None)
+    ap.add_argument('--scale', action='store_true', help='apply and verify the docs/DEPLOY.md §4 thousands-of-nodes setup')
     a = ap.parse_args()
     assert a.prefix.isalnum() and a.prefix.islower()
     sys.path.insert(0, f'{REPO}/tests/worker')
@@ -230,24 +361,39 @@ def main():
     W.ES = a.es
     W.es_prefix_init(a.prefix)
     now = int(time.time())
-    name = None
+    names = []
+    res = {}
     try:
-        nodes, cnt = populate(a.es, a.prefix, a.nodes, now)
-        name, url = start_viewer(a.es, a.prefix, a.port, f'/var/tmp/ark-ux/{a.prefix}')
+        nodes, cnt = populate(a.es, a.prefix, a.nodes, now, a.scale)
         global ES_URL, PREFIX
         ES_URL, PREFIX = a.es, a.prefix
-        res = measure(url, nodes, now)
+        if a.scale:
+            vs = [f'{REPO}/scripts/viewer-scale.sh', '--es', a.es, '--prefix', f'{a.prefix}_']
+            subprocess.run(vs + ['dstats'], check=True)
+            subprocess.run(vs + ['parliament', f'{a.prefix}_parl_', 'fleet'], check=True)
+        name, url = start_viewer(a.es, a.prefix, a.port, f'/var/tmp/ark-ux/{a.prefix}')
+        names.append(name)
+        if a.scale:
+            pname, purl = start_viewer(a.es, f'{a.prefix}_parl', a.port + 1, f'/var/tmp/ark-ux/{a.prefix}parl',
+                                       f'usersPrefix={a.prefix}_\nusersElasticsearch={a.es}\n')
+            names.append(pname)
+            res = measure_scale(url, purl, nodes, now)
+            res['ok'] &= check_writers(a.es, f'{a.prefix}rw', W)
+        else:
+            res = measure(url, nodes, now)
         out = {'nodes': a.nodes, 'docs': cnt, 'results': res}
         if a.out:
             json.dump(out, open(a.out, 'w'), indent=1)
     finally:
-        if name:
+        for name in names:
             lg = subprocess.run(['sudo', 'docker', 'logs', name], capture_output=True, text=True)
             errs = [l for l in (lg.stdout + lg.stderr).splitlines() if 'ERROR' in l or 'Error' in l]
-            log(f'viewer log: {len(errs)} error lines', *errs[:3])
+            log(f'{name} log: {len(errs)} error lines', *errs[:3])
             subprocess.run(['sudo', 'docker', 'rm', '-f', name], capture_output=True)
         if not a.keep:
             W.es_prefix_delete(a.prefix)
+    if a.scale and not res.get('ok'):
+        sys.exit(1)
 
 
 if __name__ == '__main__':
