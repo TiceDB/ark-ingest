@@ -119,11 +119,11 @@ worker (`ark-ingest worker`, re-enrich) still needs an Elasticsearch cluster db.
 Verified against dev7 capture b4ebe088a built with libpq (`scripts/arkime7-pg-compare.py`, then
 `scripts/arkime7-compare.py --pg-a/--pg-b` for the ClickHouse sessions): same config except the database
 (`d7meta_up` vs `d7meta_ours` on Postgres 18) and sessions prefix, `arkimeVersion=7`, the 198 corpus pcaps
-plus generated 2-interface, 3-section and IDB-after-packet pcapng: table schemas (columns, generated
-columns, indexes), every files doc (incl. per-section docs, `interfaceOffsets`, close updates and row
-versions), the sequence and all field docs identical, stats/dstats rows equal in their run independent
-columns, and every ClickHouse session identical with its fileId/packetPos resolved through the Postgres
-files docs.
+plus generated 2-interface, 3-section and IDB-after-packet pcapng (`e2e/mkpcapng.py`,
+`e2e/mkpcapng-sections.py`): table schemas (columns, generated columns, indexes), all 202 files docs (incl.
+per-section docs, `interfaceOffsets`, close updates and row versions), the sequence and all 863 field docs
+identical, stats/dstats rows equal in their run independent columns, and all 880 ClickHouse sessions
+identical with their fileId/packetPos resolved through the Postgres files docs.
 
 ## `dbPrefix`, `sessionsDbPrefix`, `dbUrl`, `sessionsDbUrl` (Arkime 7 config.c)
 
@@ -155,9 +155,13 @@ target info names), smb (SMB1/SMB2 session setup security blobs), socks (version
 address), ldap (op, result), krb5 (msgType, options, ticketEtype), ntp (stratumNum, poll, precision, root
 delay/dispersion, timestamps, extensions, dotted refId), email (reply, date, replyTo, inReplyTo, imap
 Message-ID), mqtt payloadLen, ftp responseMsg, dhcp (serverIp, leaseTime, domain, 244 byte minimum),
-dns (json size accounting, svcb caps), protocols (ah, erspan, esp NAT-T, tcap), classifiers (bgp both
+dns (json size accounting, svcb caps), IPv6 reassembly and dev7's fragment rules (overlapping ip6
+fragments and ip4 ones with different bytes drop the datagram, duplicates are ignored, 128 per datagram,
+`disableIp6Defrag`), protocols (ah, erspan, esp NAT-T, tcap), classifiers (bgp both
 directions, dcerpc data representation, sip request lines), arp.so loaded by default, one session table
 per mProtocol, igmp/pim sessions per address pair and lldp/xid/esis/isis per MAC pair, TCP sessions
 without a handshake synced on their lowest sequence, and the matching field docs. Parity: 100% vs the
-dev7 goldens (`oracle/arkime7/run.sh`, goldens from `oracle/arkime7/gen-goldens.sh`), while the default
-profile stays 100% vs the Arkime 6 goldens.
+dev7 goldens (`oracle/arkime7/run.sh`, goldens from `oracle/arkime7/gen-goldens.sh`: the corpus plus the
+fragment cases of `oracle/arkime7/mkfrags.py`), while the default profile stays 100% vs the Arkime 6
+goldens. Not ported: dev7's raw UTF-8 DNS labels (kept as sent when visible, `dns:raw-utf8`), which no
+corpus pcap exercises.
