@@ -362,7 +362,8 @@ disables wise.so), `oracle/delta.py` (compares the *feature delta* per session, 
   partitions everything but their sessions; the last `complete` merges the K results in the coordinator
   (packets_read once, sessions/discards/docs summed, `other_partition` dropped, rewritten outputs
   concatenated) and commits the batch in one transaction. In-place files docs: one per input (number shared
-  through `filenum`), closed by partition 0, session counters summed by the coordinator; stats/dstats are written
+  through `filenum`), closed by partition 0, session counters summed by the coordinator, recorded with the batch commit
+  (`files_counters`) and applied afterwards by the coordinator or a worker until acknowledged; stats/dstats are written
   by partition 0 only; partition 0 asks for re-parse windows.
 * **Rewritten outputs and crashes**: outputs are keyed per (input, linktype, shard, rotation) and every
   output's number is recorded with the coordinator under that key (`filenum` with `key`, `file_nums`) before the

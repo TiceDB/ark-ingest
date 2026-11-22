@@ -4,7 +4,9 @@
 //! - `POST /v1/files` manifest `{interface, path, sha256?, first_ts?, last_ts? (seconds), sequence?,
 //!   final?, meta?}` → 201/200 `{file_id, status, existing, duplicate_of, node, error}` after commit.
 //! - `GET /v1/files?status=a,b&interface=&after_id=&limit=`, `GET /v1/files/{id}`
-//! - `POST /v1/lease {worker_id, class, capacity?, max_files?, max_bytes?}` → `{leases:[Lease]}`
+//! - `POST /v1/lease {worker_id, class, capacity?, max_files?, max_bytes?, cluster_db?}` → `{leases:[Lease],
+//!   files_counters?}` (`cluster_db: "postgres"`: merged files doc counters to write, counters.rs);
+//!   `POST /v1/files_counters/applied {ids}` acknowledges them.
 //! - `POST /v1/lease/{stream}/heartbeat {gen, checkpoint_ref?}` (progress checkpoint, becomes the resume
 //!   point if the lease expires); `.../filenum {gen, file_id, num}` (Arkime file number allocated by the
 //!   worker, first one wins, returned); `.../complete {gen, files:[{file_id, status,
