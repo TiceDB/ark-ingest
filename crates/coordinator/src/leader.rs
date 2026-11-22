@@ -57,6 +57,9 @@ async fn lead(st: &AppState) -> anyhow::Result<()> {
             if let Err(e) = jobs::run_jobs_once(st).await {
                 tracing::warn!("job runner failed: {e}");
             }
+            if let Err(e) = crate::counters::tick(st).await {
+                tracing::warn!("files doc counters: {e:#}");
+            }
             next_jobs = Instant::now() + Duration::from_secs(cfg.jobs.poll_seconds);
         }
         if cfg.groups.auto_rebalance && now >= next_rebal {

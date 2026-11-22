@@ -352,8 +352,8 @@ async fn delete_step(st: &AppState, tx: &Transaction<'_>, iface: &str, params: &
                 }
             }
             "aux" => {
-                let (files, seq, stats, dstats) = match st.cfg.elasticsearch.cluster_db_url.as_deref().filter(|u| u.starts_with("postgres")) {
-                    Some(url) => pg_cluster_delete(url, p, &node).await?,
+                let (files, seq, stats, dstats) = match &st.cluster_pg {
+                    Some(t) => pg_cluster_delete(t, p, &node).await?,
                     None => (
                         es.delete_by_query(&format!("{p}files"), &node_q).await?,
                         es.delete_doc(&format!("{p}sequence"), &format!("fn-{node}")).await?,
@@ -393,6 +393,7 @@ async fn delete_step(st: &AppState, tx: &Transaction<'_>, iface: &str, params: &
                 let n = tx.execute("DELETE FROM files_ledger WHERE interface_id = $1", &[&iface]).await?;
                 tx.execute("DELETE FROM deadletters WHERE interface_id = $1", &[&iface]).await?;
                 tx.execute("DELETE FROM wise_retry WHERE interface_id = $1", &[&iface]).await?;
+                tx.execute("DELETE FROM files_counters WHERE interface_id = $1", &[&iface]).await?;
                 tx.execute("DELETE FROM stream_files WHERE interface_id = $1", &[&iface]).await?;
                 tx.execute("DELETE FROM streams WHERE interface_id = $1", &[&iface]).await?;
                 tx.execute("UPDATE interface_groups SET valid_to = now() WHERE interface_id = $1 AND valid_to IS NULL", &[&iface]).await?;
@@ -425,8 +426,8 @@ impl crate::es::EsClient {
 /// The node's rows of an Arkime 7 Postgres cluster db (`elasticsearch.clusterDbUrl`, tables
 /// `<prefix><name>` as dev7 db.pg.c creates them): files docs, the `fn-<node>` sequence, stats, dstats.
 /// A missing table counts as nothing to delete. Returns (files, sequence, stats, dstats) like the ES path.
-async fn pg_cluster_delete(url: &str, prefix: &str, node: &str) -> anyhow::Result<(i64, bool, bool, i64)> {
-    let (client, h) = pg_cluster_connect(url, prefix).await?;
+async fn pg_cluster_delete(t: &crate::pgtls::PgTarget, prefix: &str, node: &str) -> anyhow::Result<(i64, bool, bool, i64)> {
+    let (client, h) = t.connect().await?;
     let del = |sql: String, arg: String| {
         let client = &client;
         async move {
@@ -444,37 +445,4 @@ async fn pg_cluster_delete(url: &str, prefix: &str, node: &str) -> anyhow::Resul
     drop(client);
     let _ = h.await;
     Ok((files, seq, stats, dstats))
-}
-
-/// Connect to the workers' Postgres cluster db. The coordinator has no TLS client (like its own
-/// database connection): the workers' TLS settings (libpq sslmode values tokio-postgres doesn't know,
-/// root certificates) are dropped.
-async fn pg_cluster_connect(url: &str, prefix: &str) -> anyhow::Result<(tokio_postgres::Client, tokio::task::JoinHandle<()>)> {
-    anyhow::ensure!(prefix.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'), "cluster prefix '{prefix}' isn't a Postgres table prefix");
-    let url = match url.split_once('?') {
-        Some((base, q)) => {
-            let keep: Vec<&str> = q.split('&').filter(|kv| !kv.starts_with("ssl") && !kv.starts_with("requiressl")).collect();
-            if keep.is_empty() { base.to_string() } else { format!("{base}?{}", keep.join("&")) }
-        }
-        None => url.to_string(),
-    };
-    let (client, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await?;
-    let h = tokio::spawn(async move {
-        let _ = conn.await;
-    });
-    Ok((client, h))
-}
-
-/// Merged session counters of in-place files docs (`{"num", "started", "present"}`) of a partitioned
-/// batch into the Postgres cluster db's files docs (db.pg.c update: `doc || $2`).
-pub async fn pg_cluster_files_sessions(url: &str, prefix: &str, node: &str, docs: &[Value]) -> anyhow::Result<()> {
-    let (client, h) = pg_cluster_connect(url, prefix).await?;
-    let sql = format!("UPDATE {prefix}files SET doc = doc || $2::text::jsonb, version = version + 1 WHERE id = $1");
-    for d in docs {
-        let (Some(num), Some(a), Some(b)) = (d["num"].as_i64(), d["started"].as_i64(), d["present"].as_i64()) else { continue };
-        client.execute(sql.as_str(), &[&format!("{node}-{num}"), &json!({"sessionsStarted": a, "sessionsPresent": b}).to_string()]).await?;
-    }
-    drop(client);
-    let _ = h.await;
-    Ok(())
 }

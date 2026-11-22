@@ -25,6 +25,7 @@
 
 pub mod api;
 pub mod config;
+pub mod counters;
 pub mod db;
 pub mod error;
 pub mod es;
@@ -36,6 +37,7 @@ pub mod maxwait;
 pub mod metrics;
 pub mod naming;
 pub mod pcapinfo;
+pub mod pgtls;
 pub mod reenrich;
 pub mod registry;
 pub mod scanner;
