@@ -155,7 +155,17 @@ impl FieldRegistry {
 
     /// `arkime_field_define`. Returns `FieldId::NONE` for FAKE fields (they only exist in the viewer).
     #[allow(clippy::too_many_arguments)]
-    pub fn define(&mut self, group: &str, kind: &str, expression: &str, friendly: &str, db: &str, help: &str, ftype: FieldType, flags: u32) -> FieldId {
+    pub fn define(
+        &mut self,
+        group: &str,
+        kind: &str,
+        expression: &str,
+        friendly: &str,
+        db: &str,
+        help: &str,
+        ftype: FieldType,
+        flags: u32,
+    ) -> FieldId {
         self.define_ex(group, kind, expression, friendly, db, help, ftype, flags, Vec::new())
     }
 
@@ -340,6 +350,17 @@ pub fn define_runtime(f: impl FnOnce(&mut FieldRegistry) -> FieldId) -> FieldId 
     let _g = RUNTIME_LOCK.lock().unwrap();
     let Some(cur) = try_registry() else { return FieldId::NONE };
     let before = cur.infos.len();
+    if before >= RUNTIME_FIELDS_MAX {
+        // Arkime exits ("Max Fields is too large") once ARKIME_FIELDS_MAX fields exist; a WISE server must
+        // not be able to grow the (leaked, copy-on-write) registry without bound, so new fields are refused.
+        let mut probe = cur.clone();
+        let id = f(&mut probe);
+        if probe.infos.len() == before {
+            return id; // an existing field
+        }
+        println!("ERROR - Max Fields is too large {before}, ignoring runtime field definition");
+        return FieldId::NONE;
+    }
     let mut next = cur.clone();
     let id = f(&mut next);
     if next.infos.len() == before {
@@ -356,6 +377,9 @@ pub fn define_runtime(f: impl FnOnce(&mut FieldRegistry) -> FieldId) -> FieldId 
     }
     id
 }
+
+/// Arkime's ARKIME_FIELDS_MAX: no runtime definitions beyond this many fields.
+pub const RUNTIME_FIELDS_MAX: usize = 1024;
 
 /// `arkime_field_define_text` at runtime.
 pub fn define_text_runtime(text: &str) -> FieldId {

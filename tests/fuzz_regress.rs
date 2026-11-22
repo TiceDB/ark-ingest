@@ -49,3 +49,33 @@ fn flow_export() {
 fn wise_reply() {
     replay("wise_reply", fuzzkit::wise_reply);
 }
+
+/// A WISE reply defining thousands of new fields: every runtime definition clones (and leaks) the field
+/// registry, and positions are u16, so an unbounded number of definitions used to grow memory
+/// quadratically and finally panic ("too many fields"). Definitions past Arkime's field limit are ignored.
+#[test]
+fn wise_many_field_defs() {
+    let base = {
+        fuzzkit::wise_reply(&[0]);
+        ark_ingest::field::registry().infos.len()
+    };
+    let mut body = Vec::new();
+    body.extend_from_slice(&1_700_000_000u32.to_be_bytes());
+    body.extend_from_slice(&2u32.to_be_bytes());
+    body.extend_from_slice(b"fffffffffffffffffffffffffffffff1");
+    let n = 3000u16;
+    body.extend_from_slice(&n.to_be_bytes());
+    for i in 0..n {
+        let d = format!("field:fz.f{i};db:fz.f{i};kind:termfield\0");
+        body.extend_from_slice(&(d.len() as u16).to_be_bytes());
+        body.extend_from_slice(d.as_bytes());
+    }
+    let mut input = vec![0u8];
+    input.extend_from_slice(&body);
+    let t0 = Instant::now();
+    fuzzkit::wise_reply(&input);
+    let after = ark_ingest::field::registry().infos.len();
+    eprintln!("fields: base {base}, after {after}, {:?}", t0.elapsed());
+    assert!(after <= 1024.max(base), "runtime fields not capped: {after}");
+    assert!(t0.elapsed() < LIMIT);
+}
