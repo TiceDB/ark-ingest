@@ -224,7 +224,11 @@ fn run_output(cfg: Config, files: &[String], mode: Mode, stats_json: Option<&str
     let es: Option<Arc<EsClient>> = if mode == Mode::Es {
         let c = EsClient::new(&cfg, opt.clone()).unwrap_or_else(|e| die(e));
         let ver = c.check_db().unwrap_or_else(|e| die(e));
-        eprintln!("INFO - {} database version {ver}, sessions output {}", if c.pg.is_some() { ark_ingest::pgdb::redact_url(&c.opt.cluster_url) } else { c.opt.url.clone() }, c.doc_output());
+        eprintln!(
+            "INFO - {} database version {ver}, sessions output {}",
+            if c.pg.is_some() { ark_ingest::pgdb::redact_url(&c.opt.cluster_url) } else { c.opt.url.clone() },
+            c.doc_output()
+        );
         c.seed_sequence().unwrap_or_else(|e| die(e));
         let existing = c.load_fields().unwrap_or_else(|e| die(e));
         field::set_preloaded(existing);

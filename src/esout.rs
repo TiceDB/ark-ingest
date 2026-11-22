@@ -211,8 +211,10 @@ impl EsOptions {
             .collect();
         let cluster_url = crate::config::db_url(raw);
         let sessions_url = raw.str("sessionsDbUrl", None).filter(|u| {
-            matches!(crate::sink::url_scheme(u).as_deref(), None | Some("http" | "https" | "elasticsearch" | "opensearch" | "elasticsearchs" | "opensearchs"))
-                && !u.trim().is_empty()
+            matches!(
+                crate::sink::url_scheme(u).as_deref(),
+                None | Some("http" | "https" | "elasticsearch" | "opensearch" | "elasticsearchs" | "opensearchs")
+            ) && !u.trim().is_empty()
         });
         let url = match sessions_url {
             Some(u) => u,
@@ -239,7 +241,10 @@ impl EsOptions {
 
 /// The url (list) names an Elasticsearch/OpenSearch cluster (no scheme = http).
 pub fn is_es_url(url: &str) -> bool {
-    matches!(crate::sink::url_scheme(url).as_deref(), None | Some("http" | "https" | "elasticsearch" | "opensearch" | "elasticsearchs" | "opensearchs"))
+    matches!(
+        crate::sink::url_scheme(url).as_deref(),
+        None | Some("http" | "https" | "elasticsearch" | "opensearch" | "elasticsearchs" | "opensearchs")
+    )
 }
 
 pub fn system_hostname() -> String {
@@ -281,7 +286,9 @@ impl EsClient {
         let pg = match crate::sink::url_scheme(&opt.cluster_url).as_deref() {
             Some("postgres" | "postgresql") => {
                 if sessions_url.is_none() {
-                    return Err("dbUrl scheme 'postgres' can't hold the sessions db, use Elasticsearch/OpenSearch or ClickHouse or set sessionsDbUrl".into());
+                    return Err(
+                        "dbUrl scheme 'postgres' can't hold the sessions db, use Elasticsearch/OpenSearch or ClickHouse or set sessionsDbUrl".into(),
+                    );
                 }
                 Some(crate::pgdb::PgCluster::new(&opt.cluster_url, &opt.prefix, &opt.node)?)
             }
@@ -722,9 +729,15 @@ fn existing_from_source(id: &str, src: &Value) -> Option<(String, ExistingField)
 /// One fields write: a new field doc, or attributes merged into an existing one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FieldOp {
-    Index { id: String, doc: Vec<u8> },
+    Index {
+        id: String,
+        doc: Vec<u8>,
+    },
     /// `doc` is the partial object (`{"name": value}`).
-    Update { id: String, doc: Vec<u8> },
+    Update {
+        id: String,
+        doc: Vec<u8>,
+    },
 }
 
 /// Fields ops as an ES `_bulk` body.
@@ -816,7 +829,53 @@ pub fn fields_bulk(prefix: &str, existing: &HashMap<String, ExistingField>, disa
 /// The field writes `fields_bulk` sends, as ops. Returns (ops, added, updated).
 /// Field docs of the table that `db.pl init` (and the viewer) create, not capture: a Postgres cluster
 /// db (Arkime 7) gets none of them from capture.
-const DB_PL_FIELDS: &[&str] = &["asn", "asn.dst", "asn.src", "bytes", "bytes.dst", "bytes.src", "country", "country.dst", "country.src", "databytes", "databytes.dst", "databytes.src", "destination.as.number", "destination.as.organization.name", "file", "host", "huntId", "huntName", "id", "ip", "ip.dst", "ip.protocol", "ip.src", "node", "packets", "payload8.dst.hex", "payload8.dst.utf8", "payload8.hex", "payload8.src.hex", "payload8.src.utf8", "payload8.utf8", "port", "port.dst", "port.src", "rir", "rir.dst", "rir.src", "rootId", "scrubbed.by", "source.as.number", "source.as.organization.name", "srcNode", "starttime", "stoptime", "view"];
+const DB_PL_FIELDS: &[&str] = &[
+    "asn",
+    "asn.dst",
+    "asn.src",
+    "bytes",
+    "bytes.dst",
+    "bytes.src",
+    "country",
+    "country.dst",
+    "country.src",
+    "databytes",
+    "databytes.dst",
+    "databytes.src",
+    "destination.as.number",
+    "destination.as.organization.name",
+    "file",
+    "host",
+    "huntId",
+    "huntName",
+    "id",
+    "ip",
+    "ip.dst",
+    "ip.protocol",
+    "ip.src",
+    "node",
+    "packets",
+    "payload8.dst.hex",
+    "payload8.dst.utf8",
+    "payload8.hex",
+    "payload8.src.hex",
+    "payload8.src.utf8",
+    "payload8.utf8",
+    "port",
+    "port.dst",
+    "port.src",
+    "rir",
+    "rir.dst",
+    "rir.src",
+    "rootId",
+    "scrubbed.by",
+    "source.as.number",
+    "source.as.organization.name",
+    "srcNode",
+    "starttime",
+    "stoptime",
+    "view",
+];
 
 /// `capture_only`: leave out the table's db.pl docs (`DB_PL_FIELDS`), for a Postgres cluster db.
 pub fn fields_ops(existing: &HashMap<String, ExistingField>, disabled_groups: &[String], capture_only: bool) -> (Vec<FieldOp>, usize, usize) {

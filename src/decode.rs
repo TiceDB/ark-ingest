@@ -1524,7 +1524,10 @@ impl Decoder {
 
     fn dhcp_enqueue(&mut self, p: &mut Packet, off: usize, len: i32) -> Rc {
         // dev7 accepts a 244 byte minimum (fixed part + cookie + 4 option bytes)
-        if len < (if crate::config::arkime7() { 244 } else { 256 }) || (p.at(off) != 1 && p.at(off) != 2) || p.bytes(off + 236, 4) != [0x63, 0x82, 0x53, 0x63] {
+        if len < (if crate::config::arkime7() { 244 } else { 256 })
+            || (p.at(off) != 1 && p.at(off) != 2)
+            || p.bytes(off + 236, 4) != [0x63, 0x82, 0x53, 0x63]
+        {
             return Rc::UnknownIp;
         }
         if p.at(off + 1) != 1 || p.at(off + 2) != 6 {
