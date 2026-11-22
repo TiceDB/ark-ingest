@@ -243,16 +243,16 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 fn action_line(op: &Op) -> Vec<u8> {
-    let mut m = serde_json::Map::new();
-    m.insert("_index".into(), op.index.clone().into());
+    // Written by hand so the key order (_index, _id, as Arkime writes it) does not depend on whether
+    // some other crate in the build enables serde_json's `preserve_order`.
+    let s = |x: &str| serde_json::to_string(x).expect("serialise string");
+    let mut v = format!("{{{}:{{\"_index\":{}", s(op.action.name()), s(&op.index));
     if let Some(id) = &op.id {
-        m.insert("_id".into(), id.clone().into());
+        v.push_str(",\"_id\":");
+        v.push_str(&s(id));
     }
-    let mut outer = serde_json::Map::new();
-    outer.insert(op.action.name().into(), m.into());
-    let mut v = serde_json::to_vec(&serde_json::Value::Object(outer)).expect("serialise action");
-    v.push(b'\n');
-    v
+    v.push_str("}}\n");
+    v.into_bytes()
 }
 
 impl EsSink {
