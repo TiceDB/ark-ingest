@@ -9,8 +9,9 @@ One command re-checks all offline parity (builds the release binary if missing, 
 scripts/all-oracles.sh          # ALL PASS on edbd401
   corpus       198/198 files   905/905 sessions   54176/54176 values
   rules        198/198 files   880/880 sessions   58561/58561 values
-  python        28/28 files                        4140/4140 values
-  filenameops    6/6 files                          959/959 values
+  python        35/35 files                        4657/4657 values  (also PYOPTS="-o pythonMode=per-shard -o packetThreads=2|4")
+  filenameops   12/12 files                         1926/1926 values
+  magic        219/219 files                       93006/93006 values (magicMode=libmagic|libmagicnotext|both)
 cargo test --release            # all pass (194 lib tests + integration tests)
 (cd crates/coordinator && cargo test --release)   # all pass (needs Postgres; ES for delete tests: ARKCOORD_TEST_ES)
 ```
@@ -89,12 +90,14 @@ cargo test --release            # all pass (194 lib tests + integration tests)
   369164 sessions identical; mixed split into 7 chunks identical to unsplit. Remaining upstream differences are
   upstream nondeterminism (`process_commands` skipped under queue back-up), identical with that switched off.
 
-## Phase 4 — Python host: done (`pythonMode=single`)
+## Phase 4 — Python host: done (`pythonMode=single`, `per-shard`; `free-threaded` on a free-threaded build)
 - `src/python` (cargo feature `python`, default on): modules `arkime`, `arkime_session`, `arkime_packet`
   (API 608), scripts from `parsersDir`/`plugins=`, heap accounting; per-session state pickled into spill
   records and checkpoints (unpicklable state pinned and counted).
 - Verified by: `oracle/python/run.sh compare` (Arkime's `tests/plugins/python*.py` + `oracle/python/plugins`,
-  `oracle/python/python.ini` disables only `arp.so`): 28/28 files, 4140/4140 values; `cargo test --release
+  `oracle/python/python.ini` disables only `arp.so`): 35/35 files, 4657/4657 values in `single` and in
+  `per-shard` with packetThreads 1, 2, 4 (`PYOPTS=...`; incl. `pygetters`: parser getter fields by name and
+  Arkime position, `arkime_packet.get` reader/writer positions); `cargo test --release
   --test python_host` (python.t assertions + hazard script); `--test ckpt_python` (11 pcaps split in 4 with
   checkpoints, also with spill-force, = unsplit).
 - Overhead (bench/RESULTS.md §4, mixed): +1.6% wall, +8 MB RSS (upstream +1.8%, +14 MB).
@@ -182,15 +185,15 @@ Storage / rewrite
 Parsers / fields
 - ja4plus-only named functions (`tls_process_certificate_wInfo`: ja4x/ja4s), `ssh_counting200`,
   `dtls_process_server_hello` (no open-source provider).
-- libmagic modes (`magicMode=both|libmagic|libmagicnotext`) fall back to the built-in sniffer.
-- `filenameOps` regex: no look-around / back-references (Rust `regex`).
 Python
-- Only `pythonMode=single`; per-shard sub-interpreters / free-threaded modes not implemented.
-- Getter fields of other parsers (`dns.host`, `cert.alt`, ...) and `arkime_packet.get` writer/reader positions.
+- `pythonMode=free-threaded` is implemented but untested: no free-threaded CPython (python3.14t) package in apt
+  on the dev box; a GIL build refuses the mode with an error.
 Engine / scaling
 - Hash-partitioned processing of one huge stream across several workers.
-- `timeoutMode=exact` vs `arkime` with more than one shard: Arkime's per-packet sweep caps cannot be reproduced
-  with N > 1 (output differs from upstream when many sessions expire in the same second, e.g. mixed.pcap).
+- `timeoutMode=arkime` with more than one shard: Arkime's per-packet sweep caps are not reproduced across shards
+  (output differs from upstream when many sessions expire in the same second: corpus with `-o packetThreads=2`
+  or `4` = 197/198 files, only `arkime_synthetic` differs; mixed.pcap); why, and what an exact implementation
+  would need: DEVIATIONS.md, "Timeout sweep caps with several shards".
 - Throughput penalty of heavy spilling (mixed at a 50% cgroup limit: 8.5x wall time; RSS pressure overshoots
   because of malloc fragmentation).
 Outputs / targets

@@ -9,3 +9,4 @@ pypresave | pypresave.py | http-301-get.pcap,dns-udp.pcap,icmp-frame-relay.pcap,
 pyrobust | pyrobust.py | http-301-get.pcap,http-content-gzip.pcap |
 all-namekeys | pythontest.py;pylineproto.py;pyudpstate.py;pypresave.py;pyrobust.py | http-301-get.pcap,dns-udp.pcap,aerospike.pcap | pythonCallbackNameKeys=true
 all | pythontest.py;pylineproto.py;pyudpstate.py;pypresave.py;pyrobust.py | http-301-get.pcap,dns-udp.pcap,aerospike.pcap,v6-http.pcap |
+pygetters | pygetters.py | dns-udp.pcap,dns-mx.pcap,dns-punycode.pcap,dns-error.pcap,python-packet-cb.pcap,badcurveball.pcap,https-connect.pcap |

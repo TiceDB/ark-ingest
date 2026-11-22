@@ -47,7 +47,7 @@ or where Arkime behaviour looks like a bug that we currently *match*.
 | BPF compile | libpcap linked | libpcap `dlopen`ed when a BPF is configured; Rust cBPF interpreter |
 | Rules `log: true` | logs matched field values | logs rule name and endpoints |
 | Rules reload on file change | every 10 s, size-stable check, parse error exits | same check every `rulesReloadSeconds` (10, 0 = off); a reload that fails to parse keeps the old rules (error logged); old rule sets stay allocated |
-| `filenameOps` regex | glib PCRE | Rust `regex` (no look-around / back-references); expansion supports `\0`-`\9`, `\g<n>`, `\g<name>` and character escapes |
+| `filenameOps` regex | glib GRegex (PCRE2, UTF + UCP) | PCRE2 (`pcre2` crate, UTF + UCP); replacement is a port of `g_match_info_expand_references` (`\0`-`\99`, octal, `\x`, `\g<>`, `\l\u\L\U\E`, broken replacement = no op). Parity: oracle/filenameops `pcre-*` |
 | Sessions index names | `<prefix>sessions3-<suffix>` | same with `indexMode=shared` (default); `indexMode=grouped` writes `<prefix>g<NNN>_sessions3-<suffix>` (viewer reads them via `queryExtraIndices`; ids become `x@<index>:<id>`; tags/hunts on them become searchable after the index refresh interval because the viewer only refreshes its own `sessions3*` pattern; `db.pl expire` ignores them -> `scripts/grouped-indices.py retention`) |
 | Per-node cleanup (`db.pl rm-node`) | manual | coordinator delete job: sessions (delete_by_query or dropping dedicated group indices), files, `sequence fn-<node>`, `stats`, `dstats`, ledger, optional pcaps |
 
@@ -97,7 +97,7 @@ or where Arkime behaviour looks like a bug that we currently *match*.
 * synchrophasor.c: the UDP parser unregisters on the first datagram that is shorter than 16 bytes or lacks the 0xAA sync.
 * opcua.c: SenderCertificate parsing needs the certs parser to register "tls_process_single_certificate" via
   `add_named_func` (until then `cert` fields from OPN messages are missing).
-* http.c: `magicMode` both/libmagic/libmagicnotext fall back to the built-in basic table (libmagic is not linked); `none` disables.
+* http.c / smtp.c / http2.c `magicMode`: libmagic is `dlopen`ed (`libmagic.so.1`, upstream flags and default database, one cookie per thread); without it `both`/`libmagic`/`libmagicnotext` fall back to the built-in table with a warning. Parity: `oracle/magic/run.sh` (73 pcaps x 3 modes).
 * http.c: header names are truncated to 39 bytes (`char header[40]`) before lookup/tagging; a header line without a colon is
   appended to the next header's name (http_parser only calls on_header_field again).
 * http.c: `g_base64_decode_inplace` does not NUL terminate, so a Basic credential without ':' keeps trailing base64 text.
@@ -107,13 +107,40 @@ or where Arkime behaviour looks like a bug that we currently *match*.
 * http.c: X-Forwarded-For parts are passed to `inet_aton` unstripped, so "a, b" drops `b` (leading space).
 * http2.c: HPACK is a Rust reimplementation of nghttp2's inflater (same error/stickiness semantics, header-by-header processing).
 
+## Timeout sweep caps with several shards (why `timeoutMode=arkime` output needs one shard)
+Arkime's single packet thread runs `arkime_session_process_commands` before every packet with
+`lps` = that thread's last packet second (it can go backwards) and, per call, saves at most 10 heads of the
+closing queue, 10 heads of each mprotocol LRU queue (`last_sec + timeout < lps` or queue longer than
+`maxStreams`) and mid-saves at most 50 heads of the TCP write queue (`save_time < lps`). The global result
+depends on the global order of those queues and on the packet index at which each capped batch runs. Making
+N shards reproduce it was investigated with the dispatcher computing the sweep (it sees every packet in order
+and could insert explicit close / mid-save commands into the owning shard's channel before packet k):
+* The dispatcher can mirror creation, LRU order (global packet sequence) and idle candidates from the packets
+  alone, but queue membership also changes inside the shards, invisibly to it: FIN/RST moves a session to the
+  closing queue with `save_time = last_packet + tcpClosingTimeout` (TCP state machine), `_closeNow`/rules and
+  parser `mark_for_close` save immediately, maxPackets/JSON-size mid-saves move a session to the TCP queue
+  tail, WISE holds and Python `incref` delay saves, parser timers (`pq`) fire per shard.
+* A capped decision at packet k needs the exact state after packet k-1 for the queue heads involved. Idle
+  heads are at least `timeout` seconds old, so lagged shard feedback would do for them, but closing / mid-save
+  heads and the `maxStreams` count need the shards' events up to k-1: a barrier (all shards drained) at least
+  at every change of `lps`, plus per-packet lockstep whenever a packet hits a session that is a pending sweep
+  candidate or a queue is at `maxStreams`, then a snapshot of every shard's candidate prefixes merged by global
+  sequence, simulated per packet with Arkime's caps.
+* Cost: sparse captures (one packet per second, the common case in the corpus) degenerate to full lockstep,
+  i.e. slower than one shard; dense captures still drain the pipeline once per packet-second. It also needs a
+  second, exact copy of the session-queue bookkeeping in the dispatcher (session identity incl. vlan/tunnel
+  keys, per-mprotocol timeouts, closing/TCP queues) kept bit-identical with the shards.
+Not implemented for that reason: `timeoutMode=exact` (default for >1 shard) gives shard-count-independent
+output (identical to upstream except when caps bind: corpus `arkime_synthetic`, mixed.pcap), and
+`timeoutMode=arkime` with `packetThreads=1` gives upstream's exact output.
+
 ## Python host (`src/python`, API 608)
 Parity: `oracle/python/run.sh compare` (upstream capture with `disablePython=false` on Arkime's own
 `tests/plugins/python*.py` + our parsers in `oracle/python/plugins`) — 28/28 files identical.
 
 | Area | Arkime | ark-ingest |
 |---|---|---|
-| Interpreters | one sub-interpreter per packet thread and per reader thread, every script run in each | `pythonMode=single`: one interpreter, scripts run once (module globals shared by packet and session callbacks) |
+| Interpreters | one sub-interpreter per packet thread and per reader thread, every script run in each | `pythonMode=single` (default): one interpreter, scripts run once (module globals shared by packet and session callbacks), forces one shard. `pythonMode=per-shard` (Python >= 3.12): the thread that started Python (decoder: packet callbacks, single inline shard) uses the main interpreter; every other callback thread (shard threads) gets an isolated sub-interpreter with its own GIL (`_PyInterpreterConfig_INIT`) running every script, pooled and reused by later threads; scripts' module globals are per interpreter like Arkime. Python objects are released on their own thread (sub-interpreter modules are built with plain `setattr`, never through pyo3's cross-thread deferred-decref pool or its interned `__all__`). `pythonMode=free-threaded`: one interpreter without GIL, only on a `Py_GIL_DISABLED` build (refused otherwise) |
 | Callback registry key | `"<name>:<__name__>"`: a second registration with the same key (e.g. a loop registering one function on several patterns, or two scripts both naming their hook `pre_save`) is silently dropped and the first registration calls the newest function | keyed by registration (every call registers); `pythonCallbackNameKeys=true` restores Arkime's behaviour (covered by the `*-namekeys` parity cases) |
 | Handles | raw pointers as ints; any int is dereferenced | opaque ids validated on every call: sessions while one of their callbacks runs or while held by `incref`, parser-buf/packet/batch handles during their callback; anything else raises `ValueError("Invalid Arkime handle")` |
 | memoryviews | point into packet memory; a kept view reads freed memory later | view of a private copy, `release()`d after the callback (a kept view raises `ValueError`) |
@@ -126,8 +153,8 @@ Parity: `oracle/python/run.sh compare` (upstream capture with `disablePython=fal
 | `decref` without `incref` | uint16 wraps, session never saved | ignored with a warning |
 | Parser return < -1 | added to the uint8 `consumed` counter | treated as 0 |
 | Packet callback returning an out-of-range PacketRC | out-of-bounds stats write | treated as CORRUPT with a warning; `DONT_PROCESS_OR_FREE` == `DONT_PROCESS` |
-| Getter fields of other parsers (`dns.host`, `cert.alt`, ...) | supported | not yet (core getters `ip.*`, `port.*`, `tcpflags.*`, `tcp.synSet`, `packets.*`, `databytes.*`, `communityId`, `dst.ip:port` are) |
-| `arkime_packet.get` `readerPos`, `writerFileNum`, `writerFilePos`, `copied` | reader index / writer state | 0 |
+| Internal field positions (`field_get("dns.host")`, `field_get("x.cnt")`) | counted down from 1024 in registration order | same numbers: `.cnt` of every non-fake CNT define call and parser getters are allocated in Arkime's order (`protocols.cnt` last, nothing for a disabled `arp.so`); `get()` of a `.cnt` position is None like Arkime |
+| `arkime_packet.get` `writerFileNum`, `writerFilePos`, `copied` | writer state (0 when packet callbacks run: before the writer) | 0; `readerPos` = reader slot of the input file (1 for the first) |
 | `.py` in `parsersDir` | loaded interleaved with `.so` files | loaded after the Rust parsers (sorted), plugins after `[custom-fields]` like Arkime |
 * dns.c: puny names are looked up by the raw name but stored lower-cased, so an upper-case `XN--` name repeats in `dns.puny`;
   CAA `valueLen` is `rdlength - tagLen - 2` as uint16 (wraps); svcb (HTTPS) compression pointers are relative to the rdata;
@@ -139,7 +166,6 @@ Parity: `oracle/python/run.sh compare` (upstream capture with `disablePython=fal
 * g_hostname_to_unicode does not validate punycode output: invalid code points produce glib's loose UTF-8 (5/6-byte forms).
 
 ## Approximations (no effect on the corpus goldens)
-* `magicMode=both|libmagic`: only the built-in basic sniffer is used (`util/magic.rs`); libmagic is not consulted.
 * smtp RFC 2047 charsets: utf-8, iso-8859-1, us-ascii and CP1252 are exact ports of glibc iconv; any other charset is decoded
   with encoding_rs (WHATWG tables, e.g. gb2312 as GBK); charsets unknown to encoding_rs fall back to the raw value like an
   iconv error.
