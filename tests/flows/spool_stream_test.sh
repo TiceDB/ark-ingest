@@ -1,8 +1,10 @@
 #!/bin/bash
 # Usage: spool_stream_test.sh DATADIR   (DATADIR from flowgen.py; needs a kernel with SCTP)
-# IPFIX over TCP and SCTP through ark-spool (`flow-tcp`, `flow-sctp`, rotation every ~8 kB so a
-# connection spans several files), then ark-ingest on the spooled files:
-#  1. all files of a connection in one run: every flow verifies exactly (verify.py ipfix);
+# IPFIX and NetFlow v9 over TCP and SCTP through ark-spool (`flow-tcp`, `flow-sctp`, rotation every
+# ~8 kB so a connection spans several files), then ark-ingest on the spooled files:
+#  1. all files of a connection in one run: every flow verifies exactly (verify.py ipfix; v9: netflow9-tcp,
+#     where the data packet sent before its template cannot be framed and is discarded by the spooler,
+#     and netflow9-sctp, where it is buffered and decoded);
 #  2. every file in its own run: thanks to the template replay each file decodes on its own
 #     (same number of records as run 1, no record without template).
 set -euo pipefail
@@ -19,22 +21,26 @@ fi
 S=$(mktemp -d)
 trap 'kill $SPID 2>/dev/null || true; rm -rf "$S"' EXIT
 printf '[default]\nelasticsearch=http://127.0.0.1:1\n' > "$S/c.ini"
-PT=$((20000 + RANDOM % 20000)); PS=$((PT + 1))
+PT=$((20000 + RANDOM % 20000)); PS=$((PT + 1)); PT9=$((PT + 2)); PS9=$((PT + 3))
 "$SPOOL" --dir "$S/out" --input "flow-tcp,iptcp,127.0.0.1:$PT" --input "flow-sctp,ipsctp,127.0.0.1:$PS" \
+  --input "flow-tcp,nftcp,127.0.0.1:$PT9" --input "flow-sctp,nfsctp,127.0.0.1:$PS9" \
   --rotate-bytes 8000 --no-fsync > "$S/log" 2>&1 &
 SPID=$!
 sleep 1
 python3 "$HERE/send_stream.py" "$D/ipfix.pcap" tcp 127.0.0.1 "$PT" --chunk 333
 python3 "$HERE/send_stream.py" "$D/ipfix.pcap" sctp 127.0.0.1 "$PS"
+python3 "$HERE/send_stream.py" "$D/netflow9.pcap" tcp 127.0.0.1 "$PT9" --chunk 333 --dport 2055
+python3 "$HERE/send_stream.py" "$D/netflow9.pcap" sctp 127.0.0.1 "$PS9" --dport 2055
 sleep 1
 kill -INT $SPID
 wait $SPID || true
 fail=0
-for i in iptcp ipsctp; do
+declare -A KIND=([iptcp]=ipfix [ipsctp]=ipfix [nftcp]=netflow9-tcp [nfsctp]=netflow9-sctp)
+for i in iptcp ipsctp nftcp nfsctp; do
   files=$(ls "$S/out/$i"/*.pcap)
   args=(); for f in $files; do args+=(-r "$f"); done
   "$BIN" --flows auto --tests -c "$S/c.ini" -n t -o flowCollectorPorts=any "${args[@]}" 2> "$S/$i.json" > "$S/$i.out"
-  VERIFY_EXPORTER=127.0.0.1 python3 "$HERE/verify.py" "$D/truth.json" "$S/$i.json" ipfix | tail -1 | sed "s/^/$i one run: /" || fail=1
+  VERIFY_EXPORTER=127.0.0.1 python3 "$HERE/verify.py" "$D/truth.json" "$S/$i.json" "${KIND[$i]}" | tail -1 | sed "s/^/$i one run: /" || fail=1
   want=$(grep -o ' records=[0-9]*' "$S/$i.out" | cut -d= -f2)
   got=0; orphans=0; n=0
   for f in $files; do

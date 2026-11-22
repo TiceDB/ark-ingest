@@ -1,10 +1,10 @@
 #!/bin/bash
 # All flow-input checks:  tests/flows/run.sh OUTDIR [NFDUMP16_BINDIR [S390X_ROOT]]
-#  1. flowgen.py -> verify.py for NetFlow v1/v5/v7/v9, IPFIX (UDP, TCP, SCTP pcaps), sFlow (incl.
+#  1. flowgen.py -> verify.py for NetFlow v1/v5/v7/v9 (UDP, TCP, SCTP), IPFIX (UDP, TCP, SCTP pcaps), sFlow (incl.
 #     extended/enterprise records and the unknown-record/sample counters)
 #  2. with nfcapd/nfdump in PATH: make-nfcapd.sh -> verify_nfdump.py for every nfdump version given and
 #     every block compression (exact multiset equality with nfdump's own record dump)
-#  3. with SCTP in the kernel: spool_stream_test.sh (IPFIX over TCP/SCTP through ark-spool)
+#  3. with SCTP in the kernel: spool_stream_test.sh (IPFIX and NetFlow v9 over TCP/SCTP through ark-spool)
 set -uo pipefail
 D=${1:?usage: run.sh OUTDIR [NFDUMP16_BINDIR [S390X_ROOT]]}
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -15,7 +15,7 @@ D=$(cd "$D" && pwd)
 printf '[default]\nelasticsearch=http://127.0.0.1:1\n' > "$D/c.ini"
 fail=0
 python3 "$HERE/flowgen.py" "$D" > /dev/null || exit 2
-for k in netflow1 netflow5 netflow7 netflow9 ipfix ipfix-tcp ipfix-sctp sflow; do
+for k in netflow1 netflow5 netflow7 netflow9 netflow9-tcp netflow9-sctp ipfix ipfix-tcp ipfix-sctp sflow; do
   "$BIN" --flows auto --tests -c "$D/c.ini" -n t -r "$D/$k.pcap" 2> "$D/$k.json" > "$D/$k.out"
   python3 "$HERE/verify.py" "$D/truth.json" "$D/$k.json" "$k" "$D/$k.out" | tail -1 || fail=1
 done
