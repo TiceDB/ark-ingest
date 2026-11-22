@@ -36,6 +36,10 @@ Ground truth = all `<prefix>_sessions3-*` docs read directly from ES. Global (on
 - `POST /api/sessions/addtags` by id and by expression (with the `x-arkime-cookie` token like the UI),
   read back via `tags == X` search and the detail page, then `removetags`
 
+Optional: `--field-search exp1,exp2,...` — per expression the viewer knows the field, ES maps its db field with
+the type its kind needs (ip → `ip`, integer → `long`), and `exp == <most common ES value>` returns exactly the
+sessions ES holds that value for; `--global-only` skips the per-session/pcap checks (packet-less flow docs).
+
 Per session (all, or an even sample of `--sample 200`):
 - `GET /api/session/<id>` JSON, `GET /api/session/<node>/<id>/detail` (HTML renders, no error)
 - `GET .../packets` natural, hex and `showFrames=true` (no "Problem loading packets", no error alert;
