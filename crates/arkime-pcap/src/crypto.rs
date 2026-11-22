@@ -183,6 +183,28 @@ pub fn unwrap_dek(passphrase: &str, info: &EncryptionInfo) -> io::Result<Vec<u8>
     Ok(dek)
 }
 
+/// Key material of an existing file from its files-doc fields (unwraps the DEK with the KEK).
+pub fn material_from_info(passphrase: &str, info: &EncryptionInfo) -> io::Result<KeyMaterial> {
+    let dek = unwrap_dek(passphrase, info)?;
+    let h = |s: &str| hex::decode(s).map_err(io::Error::other);
+    let mut m = KeyMaterial { dek: [0; 32], iv: [0; 12], dek_salt: [0; 16], dek_iv: [0; 12] };
+    let cp = |dst: &mut [u8], src: Vec<u8>| -> io::Result<()> {
+        if src.is_empty() {
+            return Ok(());
+        }
+        if src.len() != dst.len() {
+            return Err(io::Error::other("bad key material length"));
+        }
+        dst.copy_from_slice(&src);
+        Ok(())
+    };
+    cp(&mut m.dek, dek)?;
+    cp(&mut m.iv, h(&info.iv)?)?;
+    cp(&mut m.dek_salt, h(&info.dek_salt)?)?;
+    cp(&mut m.dek_iv, h(&info.dek_iv)?)?;
+    Ok(m)
+}
+
 /// Build the stream cipher and the files-doc fields for a new file.
 pub(crate) fn setup(kek: &Kek, m: &KeyMaterial, de: DekEncoding) -> (Aes256Ctr, EncryptionInfo) {
     let mut iv16 = [0u8; 16];

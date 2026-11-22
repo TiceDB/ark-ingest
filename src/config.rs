@@ -318,7 +318,9 @@ const KNOWN_KEYS: &[&str] = &[
     "maxFileTimeM",
     // threading and memory model (src/engine.rs, src/spill.rs, src/mem.rs)
     "timeoutMode",
+    "hashPartition",
     "memoryBudget",
+    "memoryRssMargin",
     "spillDir",
     "spillForce",
     "spillCompressLevel",

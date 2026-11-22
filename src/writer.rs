@@ -25,9 +25,10 @@ use std::io::{self, BufWriter, Read, Write};
 use std::sync::{Arc, Mutex};
 
 use arkime_pcap::{
-    Compression, DEFAULT_BLOCK_SIZE, DekEncoding, Encryption, FileDocParams, Kek, PcapWriter as SimpleWriter, WriterOptions, arkime_file_name,
-    files_close_update, files_doc,
+    Compression, DEFAULT_BLOCK_SIZE, DekEncoding, Encryption, EncryptionInfo, FileDocParams, FileStats, Kek, PcapWriter as SimpleWriter,
+    WriterOptions, WriterState, arkime_file_name, files_close_update, files_doc,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
 use crate::esout::{EsClient, InplaceWriter, SharedFiles};
@@ -214,6 +215,64 @@ struct Output {
     first_sec: i64,
     sessions_started: u32,
     sessions_present: u32,
+    /// Rotation index of this output for its (input, linktype, shard).
+    rot: u32,
+}
+
+/// Open outputs: one per (input idx, linktype, shard). With one shard this is one output per
+/// (input, linktype) like writer-simple; with several, each shard writes its own files so that
+/// packet positions do not depend on thread interleaving (reproducible replays, DEVIATIONS.md).
+type OutKey = (u32, u32, u32);
+
+/// Allocation key of a rewritten output (`o<linktype>.s<shard>.r<rotation>`), unique per input.
+pub fn output_key(linktype: u32, shard: u32, rot: u32) -> String {
+    format!("o{linktype}.s{shard}.r{rot}")
+}
+
+/// A rewritten output as recorded in a progress checkpoint (`Storage::snapshot`).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct OutputSnap {
+    pub idx: u32,
+    pub linktype: u32,
+    pub shard: u32,
+    pub rot: u32,
+    pub num: u32,
+    pub name: String,
+    pub first_sec: i64,
+    pub sessions_started: u32,
+    pub sessions_present: u32,
+    pub durable: u64,
+    pub block: Vec<u8>,
+    /// filesize, packets_size, packets, first (sec, usec), last (sec, usec)
+    pub stats: (u64, u64, u32, Option<(u32, u32)>, Option<(u32, u32)>),
+    /// aes-256-ctr files-doc fields: iv, dek, kek_id, dek_encoding, dek_salt, dek_iv, dek_tag
+    pub enc: Option<[String; 7]>,
+}
+
+/// Rewrite state of a progress checkpoint: open outputs and rotation counters.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct StorageSnap {
+    pub outputs: Vec<OutputSnap>,
+    pub rots: Vec<(OutKey, u32)>,
+    /// Inputs rewritten at the checkpoint (`auto` switches to rewrite at an oversize record).
+    pub rewrite_inputs: Vec<u32>,
+}
+
+fn enc_to_snap(e: &EncryptionInfo) -> [String; 7] {
+    [e.iv.clone(), e.dek.clone(), e.kek_id.clone(), e.dek_encoding.unwrap_or("").to_string(), e.dek_salt.clone(), e.dek_iv.clone(), e.dek_tag.clone()]
+}
+
+fn enc_from_snap(a: &[String; 7]) -> EncryptionInfo {
+    EncryptionInfo {
+        encoding: "aes-256-ctr",
+        iv: a[0].clone(),
+        dek: a[1].clone(),
+        kek_id: a[2].clone(),
+        dek_encoding: (a[3] == "aes-256-gcm").then_some("aes-256-gcm"),
+        dek_salt: a[4].clone(),
+        dek_iv: a[5].clone(),
+        dek_tag: a[6].clone(),
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -225,7 +284,7 @@ struct InputState {
 #[derive(Clone, Copy)]
 enum Target {
     Inplace,
-    Out((u32, u32)),
+    Out(OutKey),
 }
 
 /// A finished rewritten file (for logs/tests).
@@ -254,8 +313,15 @@ struct State {
     files: SharedFiles,
     inplace: InplaceWriter,
     inputs: Vec<InputState>,
-    open: HashMap<(u32, u32), Output>,
-    last: Target,
+    open: HashMap<OutKey, Output>,
+    /// Next rotation index per (input, linktype, shard).
+    rots: HashMap<OutKey, u32>,
+    /// Target of the last `write` per shard.
+    last: HashMap<u32, Target>,
+    /// Outputs keep their open block for progress checkpoints (`set_resumable`).
+    resumable: bool,
+    /// Inputs that were rewritten when the restored checkpoint was taken.
+    forced: std::collections::HashSet<u32>,
     dir_ready: bool,
     write_files: bool,
     pub closed: Vec<ClosedFile>,
@@ -265,13 +331,15 @@ struct State {
     num_alloc: Option<NumAlloc>,
 }
 
-/// `(input idx) -> Some(file number)` to use instead of a fresh `fn-<node>` sequence number.
-pub type NumAlloc = Box<dyn FnMut(u32) -> Option<u32> + Send>;
+/// `(input idx, output key) -> Some(file number)` to use instead of a fresh `fn-<node>` sequence
+/// number (`Ok(None)`). The lease worker records keyed numbers with the coordinator before use so
+/// that a replay reuses them.
+pub type NumAlloc = Box<dyn FnMut(u32, &str) -> Result<Option<u32>, String> + Send>;
 
-/// The `PcapWriter` of ES / dry-run modes. Cheap to clone (shared state): one handle goes into the
-/// shard, the caller keeps one for `set_input` / `finish_input` / `finish`.
+/// The `PcapWriter` of ES / dry-run modes. Cheap to clone (shared state): one handle goes into each
+/// shard (`set_shard`), the caller keeps one for `set_input` / `finish_input` / `finish`.
 #[derive(Clone)]
-pub struct Storage(Arc<Mutex<State>>);
+pub struct Storage(Arc<Mutex<State>>, u32);
 
 impl Storage {
     /// `es` None = dry run: numbers from `files.next_local`, packets compressed/encrypted into a
@@ -284,23 +352,29 @@ impl Storage {
             Err(e) => return Err(e),
         };
         let write_files = es.is_some();
-        Ok(Storage(Arc::new(Mutex::new(State {
-            mode,
-            opts,
-            opts_err,
-            inplace: InplaceWriter::new(files.clone(), es.clone()),
-            es,
-            files,
-            inputs: Vec::new(),
-            open: HashMap::new(),
-            last: Target::Inplace,
-            dir_ready: false,
-            write_files,
-            closed: Vec::new(),
-            error: None,
-            stats: RewriteStats::default(),
-            num_alloc: None,
-        }))))
+        Ok(Storage(
+            Arc::new(Mutex::new(State {
+                mode,
+                opts,
+                opts_err,
+                inplace: InplaceWriter::new(files.clone(), es.clone()),
+                es,
+                files,
+                inputs: Vec::new(),
+                open: HashMap::new(),
+                rots: HashMap::new(),
+                last: HashMap::new(),
+                resumable: false,
+                forced: Default::default(),
+                dir_ready: false,
+                write_files,
+                closed: Vec::new(),
+                error: None,
+                stats: RewriteStats::default(),
+                num_alloc: None,
+            })),
+            0,
+        ))
     }
 
     fn st(&self) -> std::sync::MutexGuard<'_, State> {
@@ -312,7 +386,120 @@ impl Storage {
         self.st().write_files = on;
     }
 
-    /// Numbers for rewritten outputs: asked first with the input index (None = next sequence number).
+    /// File numbers of the open outputs.
+    pub fn open_nums(&self) -> Vec<u32> {
+        self.st().open.values().map(|o| o.num).collect()
+    }
+
+    /// Can open outputs be checkpointed mid-file (`snapshot`)? Not with gzip compression.
+    pub fn resumable_outputs(&self) -> bool {
+        !matches!(self.st().opts.as_ref().map(|o| o.compression), Some(Compression::Gzip { .. }))
+    }
+
+    /// Keep each output's open block in memory so that `snapshot` can checkpoint mid-file.
+    pub fn set_resumable(&self, on: bool) {
+        self.st().resumable = on;
+    }
+
+    /// Flush and fsync every open output and return their resumable state. Call at a barrier (no
+    /// shard writes concurrently). Err if an output can't be resumed (gzip).
+    pub fn snapshot(&self) -> Result<StorageSnap, String> {
+        let mut st = self.st();
+        let fsync = st.opts.as_ref().map(|x| x.fsync).unwrap_or(true);
+        let mut outputs = vec![];
+        let mut keys: Vec<OutKey> = st.open.keys().copied().collect();
+        keys.sort();
+        for k in keys {
+            let o = st.open.get_mut(&k).unwrap();
+            let ws = o.w.snapshot().map_err(|e| format!("{}: {e}", o.name))?;
+            if let Out::File(bw) = o.w.get_mut() {
+                bw.flush().map_err(|e| format!("{}: {e}", o.name))?;
+                if fsync {
+                    bw.get_ref().sync_data().map_err(|e| format!("fsync {}: {e}", o.name))?;
+                }
+            }
+            let f = &ws.stats;
+            outputs.push(OutputSnap {
+                idx: k.0,
+                linktype: k.1,
+                shard: k.2,
+                rot: o.rot,
+                num: o.num,
+                name: o.name.clone(),
+                first_sec: o.first_sec,
+                sessions_started: o.sessions_started,
+                sessions_present: o.sessions_present,
+                durable: ws.durable,
+                block: ws.block,
+                stats: (f.filesize, f.packets_size, f.packets, f.first_packet, f.last_packet),
+                enc: ws.encryption.as_ref().map(enc_to_snap),
+            });
+        }
+        let mut rots: Vec<(OutKey, u32)> = st.rots.iter().map(|(k, v)| (*k, *v)).collect();
+        rots.sort();
+        let rewrite_inputs = st.inputs.iter().enumerate().filter(|(_, i)| i.rewrite).map(|(k, _)| k as u32).collect();
+        Ok(StorageSnap { outputs, rots, rewrite_inputs })
+    }
+
+    /// Reopen the outputs of a progress checkpoint: each file is truncated to its durable length
+    /// and continued from the checkpointed block (byte-identical to an uninterrupted run).
+    pub fn restore(&self, snap: &StorageSnap) -> Result<(), String> {
+        let mut st = self.st();
+        st.resumable = true;
+        for (k, v) in &snap.rots {
+            st.rots.insert(*k, *v);
+        }
+        st.forced.extend(snap.rewrite_inputs.iter().copied());
+        let o = st.opts.clone().ok_or_else(|| st.opts_err.clone().unwrap_or_else(|| "rewrite not configured".into()))?;
+        for s in &snap.outputs {
+            let out = if st.write_files {
+                let f = std::fs::OpenOptions::new().write(true).open(&s.name).map_err(|e| format!("reopen {}: {e}", s.name))?;
+                f.set_len(s.durable).map_err(|e| format!("truncate {}: {e}", s.name))?;
+                let mut f = f;
+                use std::io::Seek;
+                f.seek(io::SeekFrom::Start(s.durable)).map_err(|e| format!("{}: {e}", s.name))?;
+                Out::File(BufWriter::with_capacity(1 << 20, f))
+            } else {
+                Out::Null
+            };
+            let wo = WriterOptions {
+                linktype: s.linktype,
+                snaplen: 65535,
+                compression: o.compression,
+                block_size: o.block_size,
+                encryption: o.encryption.clone(),
+            };
+            let ws = WriterState {
+                durable: s.durable,
+                block: s.block.clone(),
+                stats: FileStats {
+                    filesize: s.stats.0,
+                    packets_size: s.stats.1,
+                    packets: s.stats.2,
+                    first_packet: s.stats.3,
+                    last_packet: s.stats.4,
+                },
+                encryption: s.enc.as_ref().map(enc_from_snap),
+            };
+            let w = SimpleWriter::resume(out, wo, &ws).map_err(|e| format!("resume {}: {e}", s.name))?;
+            st.dir_ready = true;
+            st.open.insert(
+                (s.idx, s.linktype, s.shard),
+                Output {
+                    num: s.num,
+                    name: s.name.clone(),
+                    w,
+                    first_sec: s.first_sec,
+                    sessions_started: s.sessions_started,
+                    sessions_present: s.sessions_present,
+                    rot: s.rot,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    /// Numbers for rewritten outputs: asked first with the input index and output key (None = next sequence number).
     pub fn set_num_allocator(&self, f: NumAlloc) {
         self.st().num_alloc = Some(f);
     }
@@ -338,7 +525,7 @@ impl Storage {
             StorageMode::Inplace => false,
             StorageMode::Rewrite => true,
             StorageMode::Auto => info.compressed || info.pcapng,
-        };
+        } || st.forced.contains(&idx);
         if st.mode == StorageMode::Inplace && (info.compressed || info.pcapng) {
             eprintln!(
                 "WARNING - input {idx} is {} but pcapWriteMethod=inplace: the viewer can't read its packets",
@@ -356,7 +543,8 @@ impl Storage {
     /// Close (flush, fsync, close update) every output of input `idx`. Call when the input is done.
     pub fn finish_input(&self, idx: u32) -> Result<(), String> {
         let mut st = self.st();
-        let keys: Vec<_> = st.open.keys().filter(|k| k.0 == idx).copied().collect();
+        let mut keys: Vec<_> = st.open.keys().filter(|k| k.0 == idx).copied().collect();
+        keys.sort();
         let mut res = Ok(());
         for k in keys {
             if let Err(e) = st.close(k) {
@@ -400,8 +588,10 @@ impl Storage {
 }
 
 impl State {
-    fn next_num(&mut self, idx: u32) -> Result<u32, String> {
-        if let Some(n) = self.num_alloc.as_mut().and_then(|f| f(idx)) {
+    fn next_num(&mut self, idx: u32, key: &str) -> Result<u32, String> {
+        if let Some(f) = self.num_alloc.as_mut()
+            && let Some(n) = f(idx, key)?
+        {
             return Ok(n);
         }
         match &self.es {
@@ -414,7 +604,7 @@ impl State {
         }
     }
 
-    fn open_output(&mut self, key: (u32, u32), p: &Packet) -> Result<(), String> {
+    fn open_output(&mut self, key: OutKey, p: &Packet) -> Result<(), String> {
         let o = match &self.opts {
             Some(o) => o.clone(),
             None => return Err(self.opts_err.clone().unwrap_or_else(|| "rewrite not configured".into())),
@@ -422,7 +612,9 @@ impl State {
         if o.dir.is_empty() {
             return Err("pcapDir must be set to rewrite pcap files".into());
         }
-        let num = self.next_num(key.0)?;
+        let rot = *self.rots.get(&key).unwrap_or(&0);
+        let num = self.next_num(key.0, &output_key(key.1, key.2, rot))?;
+        self.rots.insert(key, rot + 1);
         let first_sec = p.ts_sec.max(0) as u64;
         let name = arkime_file_name(&o.dir, &o.node, first_sec, num, o.extension());
         let out = if self.write_files {
@@ -438,7 +630,8 @@ impl State {
         };
         let wo =
             WriterOptions { linktype: key.1, snaplen: 65535, compression: o.compression, block_size: o.block_size, encryption: o.encryption.clone() };
-        let w = SimpleWriter::new(out, wo).map_err(|e| format!("{name}: {e}"))?;
+        let mut w = SimpleWriter::new(out, wo).map_err(|e| format!("{name}: {e}"))?;
+        w.set_resumable(self.resumable);
         if let Some(es) = &self.es {
             let doc = files_doc(
                 &FileDocParams {
@@ -457,12 +650,12 @@ impl State {
             es.create_files_doc(num, &doc)?;
         }
         self.stats.files += 1;
-        self.open.insert(key, Output { num, name, w, first_sec: p.ts_sec, sessions_started: 0, sessions_present: 0 });
+        self.open.insert(key, Output { num, name, w, first_sec: p.ts_sec, sessions_started: 0, sessions_present: 0, rot });
         Ok(())
     }
 
     /// finish -> flush -> fsync -> close update.
-    fn close(&mut self, key: (u32, u32)) -> Result<(), String> {
+    fn close(&mut self, key: OutKey) -> Result<(), String> {
         let Some(o) = self.open.remove(&key) else { return Ok(()) };
         let fsync = self.opts.as_ref().map(|x| x.fsync).unwrap_or(true);
         let (out, stats) = o.w.finish().map_err(|e| format!("{}: {e}", o.name))?;
@@ -490,7 +683,7 @@ impl State {
         Written { num: u32::MAX, pos: 0, truncated: false }
     }
 
-    fn write(&mut self, p: &Packet) -> Written {
+    fn write(&mut self, p: &Packet, shard: u32) -> Written {
         let idx = p.file_idx as usize;
         if self.inputs.len() <= idx {
             let rewrite = self.mode == StorageMode::Rewrite;
@@ -501,12 +694,12 @@ impl State {
             self.inputs[idx].rewrite = true;
         }
         if !self.inputs[idx].rewrite {
-            self.last = Target::Inplace;
+            self.last.insert(shard, Target::Inplace);
             let num = self.inplace.file_num(p.file_idx, p.ts_sec, p.ts_usec);
             return Written { num, pos: p.file_pos, truncated: false };
         }
         let linktype = if self.inputs[idx].info.pcapng { reader::dlt_to_linktype(p.dlt) } else { p.dlt };
-        let key = (p.file_idx, linktype);
+        let key = (p.file_idx, linktype, shard);
         if let Some(o) = self.open.get(&key) {
             let max_t = self.opts.as_ref().map(|x| x.max_file_time_s).unwrap_or(0);
             let max_b = self.opts.as_ref().map(|x| x.max_file_size_b).unwrap_or(u64::MAX);
@@ -525,7 +718,7 @@ impl State {
         match o.w.write_packet(p.ts_sec as u32, p.ts_usec as u32, &p.buf, p.orig_len) {
             Ok(w) => {
                 let num = o.num;
-                self.last = Target::Out(key);
+                self.last.insert(shard, Target::Out(key));
                 self.stats.packets += 1;
                 let truncated = p.oversize || w.truncated;
                 if truncated {
@@ -553,11 +746,16 @@ impl PcapWriter for Storage {
         st.inplace.file_num(file_idx, ts_sec, ts_usec)
     }
     fn write(&mut self, p: &Packet) -> Written {
-        self.st().write(p)
+        let k = self.1;
+        self.st().write(p, k)
+    }
+    fn set_shard(&mut self, k: usize) {
+        self.1 = k as u32;
     }
     fn session_started(&mut self, file_idx: u32) {
+        let k = self.1;
         let mut st = self.st();
-        match st.last {
+        match st.last.get(&k).copied().unwrap_or(Target::Inplace) {
             Target::Inplace => st.inplace.session_started(file_idx),
             Target::Out(k) => {
                 if let Some(o) = st.open.get_mut(&k) {
@@ -567,8 +765,9 @@ impl PcapWriter for Storage {
         }
     }
     fn session_present(&mut self, file_idx: u32) {
+        let k = self.1;
         let mut st = self.st();
-        match st.last {
+        match st.last.get(&k).copied().unwrap_or(Target::Inplace) {
             Target::Inplace => st.inplace.session_present(file_idx),
             Target::Out(k) => {
                 if let Some(o) = st.open.get_mut(&k) {

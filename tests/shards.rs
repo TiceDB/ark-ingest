@@ -50,3 +50,25 @@ fn shards_and_spill_do_not_change_output() {
         assert_eq!(arkime, docs(&[p], "packetThreads=1\nspillForce=true"), "{p} spill-force");
     }
 }
+
+#[test]
+fn hash_partitions_union_equals_whole_stream() {
+    let dir = "/home/ubuntu/arkime/tests/pcap";
+    let names = ["http-content-gzip", "dns-tcp", "bt-tcp", "long-session", "sctp-www", "smtp-starttls"];
+    let pcaps: Vec<String> = names.iter().map(|n| format!("{dir}/{n}.pcap")).filter(|p| std::path::Path::new(p).exists()).collect();
+    if pcaps.is_empty() {
+        return;
+    }
+    let all: Vec<&str> = pcaps.iter().map(|s| s.as_str()).collect();
+    // maxStreams is a per-shard (per-partition) cap: keep it out of the way
+    let base = "timeoutMode=exact\nmaxStreams=16000000";
+    let whole = docs(&all, &format!("{base}\npacketThreads=1"));
+    for (k, threads) in [(2, 1), (3, 1), (3, 2)] {
+        let mut union = vec![];
+        for i in 0..k {
+            union.extend(docs(&all, &format!("{base}\npacketThreads={threads}\nhashPartition={i}/{k}")));
+        }
+        union.sort();
+        assert_eq!(whole, union, "{k} partitions, {threads} threads");
+    }
+}

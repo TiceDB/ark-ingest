@@ -22,6 +22,8 @@ pub struct EngineState {
     pub decoder: DecoderState,
     /// Scalars of every exporting shard.
     pub shards: Vec<ShardScalars>,
+    /// `Engine::part_skipped` (partition leases; 0 otherwise).
+    pub part_skipped: u64,
 }
 
 type Reply = Box<dyn FnOnce() + Send>;
@@ -100,6 +102,7 @@ impl Engine {
             provenance: self.provenance.read().unwrap().clone(),
             decoder: self.decoder.ckpt_export(),
             shards: vec![],
+            part_skipped: self.part_skipped,
         };
         let mut info = ExportInfo::default();
         for r in res {
@@ -119,6 +122,7 @@ impl Engine {
         let t = &mut self.totals;
         [t.packets_read, t.bytes_read, t.skipped_oversize, t.truncated_tail_bytes, t.read_errors] = st.totals;
         self.file_seen = st.file_seen.clone();
+        self.part_skipped = st.part_skipped;
         *self.provenance.write().unwrap() = st.provenance.clone();
         self.decoder.ckpt_import(&st.decoder);
         let mut all = ShardScalars::default();

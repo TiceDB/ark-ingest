@@ -160,7 +160,7 @@ class Env:
         shutil.rmtree(self.dir, ignore_errors=True)
         for d in ('ckpt', 'spill', 'logs', 'dead', 'in'):
             os.makedirs(f'{self.dir}/{d}', exist_ok=True)
-        self.schema = f'wk_{name}'
+        self.schema = f'wk_{os.environ.get("WTEST_SCHEMA_TAG", "")}{name}'
         subprocess.run(['psql', PG, '-qc', f'DROP SCHEMA IF EXISTS "{self.schema}" CASCADE'], check=True,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if init_es:
@@ -912,7 +912,206 @@ def test_wise():
                 e.cleanup()
 
 
-TESTS = {'split': test_split, 'chaos': test_chaos, 'dups': test_dups, 'overlap': test_overlap,
+def part_run(name, prefix, k, streams_files, kill=False, extra_cfg='timeoutMode=exact\nmaxStreams=16000000\n', workers=2):
+    """One env, every interface with `partitions: k`; optional kill -9 of a partition worker."""
+    ifaces = [i for i, _ in streams_files]
+    pol = {i: {'policies': {'partitions': k}} for i in ifaces}
+    env = Env(name, prefix, ttl=3, extra_cfg=extra_cfg, coord_extra={'interfaces': pol})
+    for iface, files in streams_files:
+        for i, p in enumerate(files):
+            env.submit(iface, p, final=i == len(files) - 1)
+    opts = ('-o', 'checkpointEvery=0.5')
+    for w in range(workers):
+        env.start_worker(f'w{w}', *opts, streams=2)
+    kills = 0
+    if kill:
+        rnd = random.Random(k)
+        t0 = time.time()
+        while not env.idle(ifaces) and kills < 4 and time.time() - t0 < 600:
+            time.sleep(rnd.uniform(1.0, 4.0))
+            if env.idle(ifaces):
+                break
+            victim = f'w{rnd.randrange(workers)}'
+            env.kill(victim)
+            kills += 1
+            time.sleep(rnd.uniform(0, 1.0))
+            env.start_worker(victim, *opts, streams=2)
+    env.wait_idle(ifaces, timeout=1200)
+    docs = norm_full(es_docs(prefix), es_files(prefix))
+    files = es_files(prefix)
+    parts = sum(1 for l in open(f'{env.dir}/logs/w0.log') if ' partition ' in l and 'INFO - lease' in l)
+    return env, docs, files, kills, parts
+
+
+def test_partition():
+    """Hash-partitioned streams: K=2,3 (with kill -9 of partition workers) == K=1, by _id and _source;
+    in-place files docs: one per input with the summed session counters."""
+    mash, mixed = inputs()
+    d = f'{DATA}/part'
+    if not os.path.exists(f'{d}/m2.pcap'):
+        os.makedirs(d, exist_ok=True)
+        sh(sys.executable, MK, 'split', mixed, f'{d}/m', '3')
+        sh(sys.executable, MK, 'split', mash, f'{d}/c', '2')
+    streams = [('pm', sorted(glob.glob(f'{d}/m*.pcap'))), ('pc', sorted(glob.glob(f'{d}/c*.pcap')))]
+    ok = True
+    env1, want, files1, _, _ = part_run('part1', 'wkpart1', 1, streams)
+    env1.cleanup()
+    log(f'partition: K=1 has {len(want)} docs')
+    fkey = lambda fs: sorted((v['node'], os.path.basename(v['name']), v.get('packets'), v.get('sessionsStarted'), v.get('sessionsPresent'))
+                             for v in fs.values())
+    for k, kill in ((2, False), (3, False), (3, True)):
+        env, got, files, kills, nparts = part_run(f'part{k}{"k" if kill else ""}', f'wkpart{k}{"k" if kill else ""}', k, streams, kill=kill)
+        try:
+            diff = [i for i in want if i in got and want[i] != got[i]]
+            for i in diff[:2]:
+                a, b = json.loads(want[i]), json.loads(got[i])
+                for key in set(a) | set(b):
+                    if a.get(key) != b.get(key):
+                        log(f'  {i} {key}: K1={str(a.get(key))[:200]} K{k}={str(b.get(key))[:200]}')
+            bad = ledger_ok(env, allowed=('done',))
+            acc_ok = all((f.get('accounting') or {}).get('partitions') == k for f in env.files()) if k > 1 else True
+            ok &= check(f'partition/K{k}{"/kill" if kill else ""}',
+                        set(want) == set(got) and not diff and not bad and acc_ok and env.deadletters() == 0,
+                        f'docs K1={len(want)} K{k}={len(got)} missing={len(set(want) - set(got))} extra={len(set(got) - set(want))} '
+                        f'differing={len(diff)} kills={kills} bad={bad} accounting_merged={acc_ok}')
+            ok &= check(f'partition/K{k}{"/kill" if kill else ""}/files', fkey(files) == fkey(files1),
+                        f'{len(files)} files docs (K1 {len(files1)})')
+        finally:
+            env.cleanup()
+    return ok
+
+
+def test_rewrite_chaos(kills=12):
+    """pcapWriteMethod=rewrite with kill -9 during rewriting (mid-file progress checkpoints, partial
+    output cleanup): ES docs and every rewritten packet equal a clean run; no unfinished files docs."""
+    mash, mixed = inputs()
+    d = f'{DATA}/rwchaos'
+    if not os.path.exists(f'{d}/m2.pcap'):
+        os.makedirs(d, exist_ok=True)
+        sh(sys.executable, MK, 'split', mixed, f'{d}/m', '3')
+        sh(sys.executable, MK, 'split', mash, f'{d}/c', '2')
+    streams = [('rm', sorted(glob.glob(f'{d}/m*.pcap'))), ('rc', sorted(glob.glob(f'{d}/c*.pcap')))]
+    ok = True
+    results = {}
+    for name, pt in (('rwclean', 1), ('rwchaos', 1), ('rwchaos2', 2)):
+        pcapdir = f'{WORK}/{name}-pcap'
+        shutil.rmtree(pcapdir, ignore_errors=True)
+        env = Env(name, f'wk{name}', ttl=3, extra_cfg=f'pcapWriteMethod=rewrite\npcapDir={pcapdir}\ntimeoutMode=exact\npacketThreads={pt}\n')
+        try:
+            for iface, files in streams:
+                for i, p in enumerate(files):
+                    env.submit(iface, p, final=i == len(files) - 1)
+            opts = ('--max-files', '1', '-o', 'checkpointEvery=0.3')
+            rnd = random.Random(7)
+            n = 0
+            phases = {'random': 0, 'progress': 0}
+            logp = f'{env.dir}/logs/rw.log'
+            while not env.idle([s for s, _ in streams]):
+                env.start_worker('rw', *opts, streams=2)
+                if name == 'rwclean' or n >= kills:
+                    env.wait_idle([s for s, _ in streams], timeout=900)
+                    break
+                mode = rnd.choice(['random', 'progress'])
+                t0, size0, killed = time.time(), os.path.getsize(logp), False
+                while time.time() - t0 < 20 and env.workers['rw'].poll() is None:
+                    if mode == 'random' and time.time() - t0 > rnd.uniform(0.3, 3.0):
+                        killed = True
+                    elif mode == 'progress':
+                        with open(logp) as f:
+                            f.seek(size0)
+                            if 'recorded' in f.read():
+                                time.sleep(rnd.uniform(0.02, 0.4))
+                                killed = True
+                    if killed:
+                        break
+                    time.sleep(0.02)
+                env.kill('rw')
+                n += 1
+                phases[mode] += 1
+                time.sleep(rnd.uniform(0, 0.5))
+            env.wait_idle([s for s, _ in streams], timeout=900)
+            docs = es_docs(f'wk{name}')
+            files = es_files(f'wk{name}')
+            unfinished = [v['name'] for v in files.values() if v.get('finishTimestamp') is None]
+            # every packet referenced by a session must be readable at its position: compare the
+            # (file, pos) -> record bytes of all docs with the clean run via the doc ids
+            pkts = read_session_packets(docs, files)
+            logtxt = open(logp).read() if os.path.exists(logp) else ''
+            results[name] = (norm_content(docs, drop=('fileId', 'packetPos', 'node', 'rootId')), pkts, unfinished, n, phases,
+                             logtxt.count('removed partial rewritten output'), logtxt.count('progress checkpoint'),
+                             ledger_ok(env, allowed=('done',)), env.deadletters())
+        finally:
+            env.cleanup()
+    want = results['rwclean']
+    for name in ('rwchaos', 'rwchaos2'):
+        got = results[name]
+        a, b = diff_multisets(want[0], got[0])
+        same_pkts = want[1] == got[1]
+        ok &= check(f'rewrite-chaos/{name}', a == 0 and b == 0 and same_pkts and not got[2] and not got[7] and got[8] == 0,
+                    f'kills={got[3]} {got[4]} docs={len(got[0])} only-clean={a} only-chaos={b} packets_equal={same_pkts} '
+                    f'({len(got[1])} sessions) unfinished={got[2][:3]} partial_removed={got[5]} progress_ckpts={got[6]} bad={got[7]}')
+    return ok
+
+
+def read_session_packets(docs, files):
+    """doc _id -> sha256 of the packets the doc references (read back from the rewritten files)."""
+    sys.path.insert(0, f'{REPO}/e2e')
+    out = {}
+    cache = {}
+    for i, s in docs.items():
+        pos = s.get('packetPos') or []
+        h = hashlib.sha256()
+        cur = None
+        for p in pos:
+            if p < 0:
+                cur = files.get((s['node'], -p))
+                continue
+            if cur is None:
+                h.update(b'?')
+                continue
+            data = cache.get(cur['name'])
+            if data is None:
+                data = cache[cur['name']] = load_rewritten(cur)
+            h.update(record_at(data, cur, p))
+        out[i] = h.hexdigest()
+    return out
+
+
+def load_rewritten(fdoc):
+    """Uncompressed content of a writer-simple file (zstd blocks or plain), keyed by block offset."""
+    raw = open(fdoc['name'], 'rb').read()
+    if fdoc.get('compression') != 'zstd':
+        return {'plain': raw}
+    import zstandard
+    blocks = {}
+    off = 0
+    d = zstandard.ZstdDecompressor()
+    while off < len(raw):
+        dobj = d.decompressobj()
+        data = dobj.decompress(raw[off:])
+        used = len(raw) - off - len(dobj.unused_data)
+        blocks[off] = data
+        off += used
+    return {'blocks': blocks}
+
+
+def record_at(data, fdoc, pos):
+    if 'plain' in data:
+        b = data['plain']
+        off = pos
+    else:
+        bits = fdoc.get('uncompressedBits', 16)
+        boff, off = pos >> bits, pos & ((1 << bits) - 1)
+        b = data['blocks'].get(boff)
+        if b is None:
+            return b'!missing-block'
+    if off + 16 > len(b):
+        return b'!short'
+    caplen = int.from_bytes(b[off + 8:off + 12], 'little')
+    return b[off:off + 16 + caplen]
+
+
+TESTS = {'partition': test_partition, 'rewritechaos': test_rewrite_chaos, 'split': test_split, 'chaos': test_chaos, 'dups': test_dups, 'overlap': test_overlap,
          'finalize': test_finalize, 'multi': test_multi, 'late': test_late, 'drafts': test_drafts,
          'sigterm': test_sigterm, 'grouped': test_grouped, 'budget': test_budget, 'wise': test_wise}
 
