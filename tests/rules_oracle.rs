@@ -39,7 +39,11 @@ fn rules_oracle_field_set_subset() {
             .args(["-r", &format!("pcap/{p}.pcap")])
             .output()
             .unwrap();
-        assert!(out.status.success(), "{p}: ark-ingest failed");
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            let tail: String = err.chars().rev().take(2000).collect::<Vec<_>>().into_iter().rev().collect();
+            panic!("{p}: ark-ingest failed ({}):\n{tail}", out.status);
+        }
         std::fs::write(dir.join(format!("{p}.raw")), &out.stderr).unwrap();
     }
     let cmp = Command::new("python3")

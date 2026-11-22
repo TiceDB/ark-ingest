@@ -17,7 +17,7 @@ if [ "$1" = "--deps" ]; then
   sudo apt-get update -qq
   sudo apt-get install -y -qq git pkg-config g++ make flex bison dh-autoreconf libtool uuid-dev libmagic-dev \
     zlib1g-dev libffi-dev libssl-dev libyaml-dev libmaxminddb-dev libcurl4-openssl-dev libyara-dev \
-    libglib2.0-dev libpcap-dev libnghttp2-dev libzstd-dev python3-dev
+    libglib2.0-dev libpcap-dev libnl-genl-3-dev libnghttp2-dev libzstd-dev python3-dev
 fi
 
 if [ ! -d "$ARKIME/.git" ]; then
