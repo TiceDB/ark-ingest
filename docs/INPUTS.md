@@ -332,7 +332,8 @@ bench pcap + arkime_synthetic.pcap + bigendian.pcap):
   discarded by the spooler; SCTP: verify `netflow9-sctp`).
 * `cargo test --test flows`: nfcapd fixtures (`tests/flows/data`: 1.6 LZO/BZ2, 1.7 LZO, big-endian BZ2)
   decode to the identical 1668 records; truncated/bit-flipped copies of them and of the flow-export fuzz
-  seeds (`tests/fuzz-regressions/flow_export/seed-*`: v1, v7, sFlow enterprise, IPFIX over TCP/SCTP) and NetFlow v9 TCP framing garbage never
+  seeds (`tests/fuzz-regressions/flow_export/seed-*`: v1, v7, sFlow enterprise, IPFIX and NetFlow v9 over TCP/SCTP, `v9-tcp-skip-past-end` = the one crash a 5-min `flow_export` fuzz run found in
+  the v9 TCP framer, fixed) never
   panic. The cargo-fuzz target `flow_export` takes TCP/SCTP packets (items with length bit 15 set) and
   nfcapd files (input starting with the magic) as well as datagrams.
 * `replay_udp.py`, `send_stream.py` (TCP/SCTP sender), `compare_perl.py`.
