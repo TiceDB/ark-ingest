@@ -2,6 +2,7 @@
 //!   ARK_TEST_ES=http://localhost:19200        (files/stats/sequence/fields; never the user's ES)
 //!   ARK_TEST_CH=http://localhost:18123        ClickHouse >= 26.3
 //!   ARK_TEST_KAFKA=localhost:19092            Kafka (needs `--features kafka`)
+//!   ARK_TEST_PG=postgres://u:p@127.0.0.1/db   Postgres cluster db (with ARK_TEST_CH for the sessions)
 //! Each test uses its own prefix/topic and creates the minimal ES template / ClickHouse table itself.
 
 use std::process::Command;
@@ -166,6 +167,83 @@ fn es_schema88_interface_offsets() {
         }
         es_cleanup(&es, &prefix);
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Arkime 7 Postgres cluster db + ClickHouse sessions: no Elasticsearch at all, one files doc per
+/// pcapng section, every session references a files doc of its section.
+#[test]
+fn postgres_cluster_db() {
+    let (Some(pg), Some(ch)) = (env("ARK_TEST_PG"), env("ARK_TEST_CH")) else {
+        eprintln!("skipped: ARK_TEST_PG / ARK_TEST_CH not set");
+        return;
+    };
+    use ark_ingest::pgdb::{ConnInfo, PgConn};
+    let prefix = unique("pg");
+    let q = |sql: &str| {
+        let (s, b) = http("POST", &format!("{ch}/"), Some(sql));
+        assert_eq!(s, 200, "{sql}: {b}");
+        b
+    };
+    q("CREATE DATABASE IF NOT EXISTS arkime");
+    q(&format!(
+        "CREATE TABLE arkime.{prefix}_sessions3 (fields JSON(max_dynamic_paths = 4096, `_id` String, lastPacket Nullable(Int64)), \
+         `_id` String DEFAULT fields.`_id`, lastPacket DateTime64(3, 'UTC') DEFAULT fromUnixTimestamp64Milli(ifNull(fields.lastPacket, 0))) \
+         ENGINE = MergeTree ORDER BY lastPacket"
+    ));
+    let dir = tmpdir("pg");
+    let ng = dir.join("sections.pcapng");
+    let st = Command::new("python3")
+        .args([
+            concat!(env!("CARGO_MANIFEST_DIR"), "/e2e/mkpcapng-sections.py"),
+            ng.to_str().unwrap(),
+            &format!("{PCAPS}/http-301-get.pcap"),
+            "--",
+            &format!("{PCAPS}/dns-udp.pcap"),
+        ])
+        .status()
+        .unwrap();
+    assert!(st.success());
+    let cfg = dir.join(format!("{prefix}.ini"));
+    let ch_url = ch.replacen("http://", "clickhouse://", 1);
+    std::fs::write(
+        &cfg,
+        format!("[default]\ndbUrl={pg}\ndbPrefix={prefix}_pg\nsessionsDbUrl={ch_url}\nprefix={prefix}\npcapDir={}\narkimeVersion=7\n", dir.display()),
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_ark-ingest"))
+        .args(["-c", cfg.to_str().unwrap(), "-n", "sinktest", "-r", ng.to_str().unwrap(), "-r", &format!("{PCAPS}/dns-udp.pcap")])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+    let mut c = PgConn::connect(&ConnInfo::parse(&pg).unwrap()).unwrap();
+    let t = format!("{prefix}_pg_");
+    let rows = c.exec(&format!("SELECT doc::text, version FROM {t}files ORDER BY f_num"), &[]).unwrap();
+    let docs: Vec<serde_json::Value> = rows.iter().map(|r| serde_json::from_str(r[0].as_deref().unwrap()).unwrap()).collect();
+    // two sections + the classic pcap, all closed (version 2)
+    assert_eq!(docs.len(), 3, "{docs:?}");
+    assert!(rows.iter().all(|r| r[1].as_deref() == Some("2")));
+    assert_eq!(docs[0]["name"], docs[1]["name"]);
+    assert_eq!(docs[0]["interfaceOffsets"].to_string(), "[28]");
+    assert!(docs[1]["interfaceOffsets"][0].as_u64().unwrap() > 28);
+    assert!(docs[2].get("interfaceOffsets").is_none());
+    let seq = c.exec(&format!("SELECT (doc->>'seq')::int FROM {t}sequence WHERE id = 'fn-sinktest'"), &[]).unwrap();
+    assert_eq!(seq[0][0].as_deref(), Some("103"));
+    let nfields = c.exec(&format!("SELECT count(*) FROM {t}fields"), &[]).unwrap();
+    assert!(nfields[0][0].as_deref().unwrap().parse::<u32>().unwrap() > 500);
+    let stats = c.exec(&format!("SELECT \"nodeName\" FROM {t}stats"), &[]).unwrap();
+    assert_eq!(stats[0][0].as_deref(), Some("sinktest"));
+    // every session's fileId is one of the files docs
+    let nums: Vec<u64> = docs.iter().map(|d| d["num"].as_u64().unwrap()).collect();
+    let ids = q(&format!("SELECT DISTINCT arrayJoin(CAST(fields.fileId, 'Array(Int64)')) FROM arkime.{prefix}_sessions3 FORMAT TSV"));
+    let ids: Vec<u64> = ids.split_whitespace().map(|x| x.parse().unwrap()).collect();
+    assert_eq!(ids.len(), 3, "{ids:?}");
+    assert!(ids.iter().all(|i| nums.contains(i)), "{ids:?} {nums:?}");
+    for n in ["files", "stats", "dstats", "fields", "sequence", "tagger"] {
+        c.simple(&format!("DROP TABLE {t}{n}")).unwrap();
+    }
+    q(&format!("DROP TABLE arkime.{prefix}_sessions3"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

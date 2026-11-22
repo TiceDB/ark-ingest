@@ -204,6 +204,9 @@ const RC_NAMES: [&str; 11] = [
     "frag",
 ];
 
+/// A files doc close update: (bytes, packets, last packet time).
+type SectionClose = (u64, u64, Option<(i64, i64)>);
+
 /// ES and dry-run modes. Returns the process exit code.
 fn run_output(cfg: Config, files: &[String], mode: Mode, stats_json: Option<&str>, mem_rep: bool) -> i32 {
     let t0 = std::time::Instant::now();
@@ -340,7 +343,7 @@ fn run_output(cfg: Config, files: &[String], mode: Mode, stats_json: Option<&str
                 }
                 if let Some(c) = &es {
                     // per section: dev7's per-slot bytes (read chunks), packets and last packet time
-                    let per: Vec<(u64, u64, Option<(i64, i64)>)> = if sections.len() > 1 {
+                    let per: Vec<SectionClose> = if sections.len() > 1 {
                         let b = ark_ingest::reader::section_bytes(&sections, r.bytes);
                         r.sections.iter().zip(b).map(|(&(n, t), b)| (b, n, t)).collect()
                     } else {

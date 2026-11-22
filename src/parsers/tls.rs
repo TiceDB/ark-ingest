@@ -680,10 +680,14 @@ impl Parser for Tls {
             let b = &self.pb.buf[which];
             if b[0] != 0x16 {
                 // dev7: alerts before ChangeCipherSpec are in the clear
-                if b[0] == 0x15 && b.len() >= 7 && b[3] == 0 && b[4] == 2 && f().alert != FieldId::NONE {
-                    if let Some(n) = alert_name(b[6]) {
-                        s.add_str(f().alert, n);
-                    }
+                if b[0] == 0x15
+                    && b.len() >= 7
+                    && b[3] == 0
+                    && b[4] == 2
+                    && f().alert != FieldId::NONE
+                    && let Some(n) = alert_name(b[6])
+                {
+                    s.add_str(f().alert, n);
                 }
                 return self.side_done(which);
             }
