@@ -1413,9 +1413,9 @@ impl<'a> Run<'a> {
         match self.ctx.coord.complete(&self.lease.stream, &body) {
             Ok(v) => {
                 merged = self.part_idx.is_some() && v["partitions_pending"].as_i64() == Some(0);
-                // partitioned batch merged: the summed sessions counters of the in-place files docs
-                // (the coordinator writes them itself to an Elasticsearch cluster db)
-                if merged && self.es.pg.is_some() {
+                // partitioned batch merged: the summed sessions counters of the in-place files docs,
+                // unless the coordinator wrote them (an Elasticsearch cluster db, or its clusterDbUrl)
+                if merged && self.es.pg.is_some() && v["files_docs_written"] != json!(true) {
                     for d in v["files_docs"].as_array().into_iter().flatten() {
                         if let (Some(n), Some(a), Some(b)) = (d["num"].as_u64(), d["started"].as_i64(), d["present"].as_i64())
                             && let Err(e) = self.es.set_files_doc_sessions(n as u32, a, b)

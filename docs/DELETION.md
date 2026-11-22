@@ -19,7 +19,8 @@ there) → `sessions` (`_delete_by_query` `term node`, `slices=auto`, `conflicts
 optional `requests_per_second`; shared: `<prefix>sessions3-*`; grouped: only the interface's groups'
 indices + the shared indices for pre-migration data; re-run until `_count` = 0, up to
 `jobs.deleteVerifyAttempts`; optional `only_expunge_deletes` forcemerge) → `aux` (files docs,
-`sequence fn-<node>`, `stats/<node>`, `dstats` of the node) → `pcaps` (optional) → `ledger` (rows +
+`sequence fn-<node>`, `stats/<node>`, `dstats` of the node; the rows of an Arkime 7 Postgres cluster db
+when `elasticsearch.clusterDbUrl` is set) → `pcaps` (optional) → `ledger` (rows +
 tombstone). node = interface (`if-<id>`), so every Arkime per-node doc is per interface.
 
 ## Benchmark (scaled to this machine)

@@ -67,6 +67,22 @@ elasticsearch:
   usernameKey: username
   passwordKey: password
 
+# Arkime 7 cluster db in Postgres (dev7 db.pg.c): files, stats, dstats, fields and the fn-<node>
+# sequence go to Postgres tables "<elasticsearch.prefix><name>" instead of Elasticsearch; the sessions
+# stay in Elasticsearch (sessionsDbUrl). Needs an Arkime 7 viewer with the same dbUrl. Empty = ES.
+clusterDb:
+  # -- Postgres DSN (worker `dbUrl`, coordinator `elasticsearch.clusterDbUrl` for delete jobs), e.g.
+  # postgres://arkime:pw@pg.db.svc.cluster.local:5432/arkime?sslmode=verify-full&sslrootcert=/etc/pg-ca/ca.crt
+  # (workers: TLS per libpq sslmode; a remote host without sslmode is verify-full against the system
+  # store). Stored in a chart-managed Secret. Ignored when existingSecret is set.
+  url: ""
+  # -- Use an existing Secret holding the DSN instead of `url`.
+  existingSecret: ""
+  existingSecretKey: clusterDbUrl
+  # -- Sessions db url (worker `sessionsDbUrl`); empty = elasticsearch.url. A clickhouse:// url puts
+  # the sessions in ClickHouse (no drafts, re-parse or re-enrich then).
+  sessionsDbUrl: ""
+
 postgres:
   # -- External Postgres DSN, e.g. postgres://arkingest:pw@pg.db.svc.cluster.local:5432/arkingest.
   # Stored in a chart-managed Secret. Ignored when existingSecret is set or cnpg.enabled is true.

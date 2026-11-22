@@ -268,7 +268,7 @@ def diff_multisets(a, b, n=2):
 class Env:
     """A coordinator (own Postgres schema, own ES prefix) plus workers."""
 
-    def __init__(self, name, prefix, ttl=4, maxwait=None, init_es=True, extra_cfg='', coord_extra=None, base_ini=None, pg=False):
+    def __init__(self, name, prefix, ttl=4, maxwait=None, init_es=True, extra_cfg='', coord_extra=None, base_ini=None, pg=False, pg_coord=True):
         self.name, self.prefix, self.pg = name, prefix, pg
         self.dir = f'{WORK}/{name}'
         shutil.rmtree(self.dir, ignore_errors=True)
@@ -292,7 +292,7 @@ class Env:
             'leases': {'ttlSeconds': ttl},
             'scanner': {'enabled': False},
             'maxWait': dict({'checkIntervalSeconds': 1}, **mw),
-            'elasticsearch': {'url': ES, 'prefix': prefix + '_'},
+            'elasticsearch': dict({'url': ES, 'prefix': prefix + '_'}, **({'clusterDbUrl': PG_CLUSTER} if pg and pg_coord else {})),
             'jobs': {'pollSeconds': 1},
         }
         cfg.update(coord_extra or {})
@@ -1032,11 +1032,11 @@ def test_wise():
                 e.cleanup()
 
 
-def part_run(name, prefix, k, streams_files, kill=False, extra_cfg='timeoutMode=exact\nmaxStreams=16000000\n', workers=2, pg=False):
+def part_run(name, prefix, k, streams_files, kill=False, extra_cfg='timeoutMode=exact\nmaxStreams=16000000\n', workers=2, pg=False, pg_coord=True):
     """One env, every interface with `partitions: k`; optional kill -9 of a partition worker."""
     ifaces = [i for i, _ in streams_files]
     pol = {i: {'policies': {'partitions': k}} for i in ifaces}
-    env = Env(name, prefix, ttl=3, extra_cfg=extra_cfg, coord_extra={'interfaces': pol}, pg=pg)
+    env = Env(name, prefix, ttl=3, extra_cfg=extra_cfg, coord_extra={'interfaces': pol}, pg=pg, pg_coord=pg_coord)
     for iface, files in streams_files:
         for i, p in enumerate(files):
             env.submit(iface, p, final=i == len(files) - 1)
@@ -1327,27 +1327,31 @@ def test_pg_split():
 
 
 def test_pg_part():
-    """Postgres cluster db, hash-partitioned streams (K=2 with kill -9) == K=1: sessions by _id and
-    _source, files docs (per section) with the summed session counters written by the worker."""
+    """Postgres cluster db, hash-partitioned streams: K=2 (with kill -9; the coordinator writes the
+    summed session counters through elasticsearch.clusterDbUrl) and K=2 without it (the worker
+    completing the last partition writes them) == K=1: sessions by _id and _source, files docs (per
+    section) with the summed session counters."""
     _, _, nfiles, cfiles, _ = pg_inputs()
     streams = [('qn', nfiles), ('qc', cfiles)]
     env1, want, files1, _, _ = part_run('pgpart1', 'wkpgpart1', 1, streams, pg=True)
     env1.cleanup()
-    env, got, files, kills, _ = part_run('pgpart2', 'wkpgpart2', 2, streams, kill=True, pg=True)
-    try:
-        diff = [i for i in want if i in got and want[i] != got[i]]
-        ok = check('pgpart/K2/kill', set(want) == set(got) and not diff and not ledger_ok(env, allowed=('done',)) and env.deadletters() == 0,
-                   f'docs K1={len(want)} K2={len(got)} missing={len(set(want) - set(got))} extra={len(set(got) - set(want))} '
-                   f'differing={len(diff)} kills={kills}')
-        f1, f2 = norm_files(files1), norm_files(files)
-        a, b = diff_multisets(f1, f2)
-        ok &= check('pgpart/K2/files', a == 0 and b == 0 and len(f1) == len(nfiles) * NG_SECTIONS + len(cfiles),
-                    f'{len(f2)} files docs (K1 {len(f1)}) only-K1={a} only-K2={b}')
-        bad = pg_consistency(env, 'wkpgpart2', NG_SECTIONS)
-        ok &= check('pgpart/consistency', not bad, f'problems={bad[:5]}')
-        return ok
-    finally:
-        env.cleanup()
+    ok = True
+    for tag, kill, coord in (('kill', True, True), ('workerwrites', False, False)):
+        env, got, files, kills, _ = part_run(f'pgpart2{tag}', f'wkpgpart2{tag}', 2, streams, kill=kill, pg=True, pg_coord=coord)
+        try:
+            diff = [i for i in want if i in got and want[i] != got[i]]
+            ok &= check(f'pgpart/K2/{tag}', set(want) == set(got) and not diff and not ledger_ok(env, allowed=('done',)) and env.deadletters() == 0,
+                        f'docs K1={len(want)} K2={len(got)} missing={len(set(want) - set(got))} extra={len(set(got) - set(want))} '
+                        f'differing={len(diff)} kills={kills}')
+            f1, f2 = norm_files(files1), norm_files(files)
+            a, b = diff_multisets(f1, f2)
+            ok &= check(f'pgpart/K2/{tag}/files', a == 0 and b == 0 and len(f1) == len(nfiles) * NG_SECTIONS + len(cfiles),
+                        f'{len(f2)} files docs (K1 {len(f1)}) only-K1={a} only-K2={b}')
+            bad = pg_consistency(env, f'wkpgpart2{tag}', NG_SECTIONS)
+            ok &= check(f'pgpart/K2/{tag}/consistency', not bad, f'problems={bad[:5]}')
+        finally:
+            env.cleanup()
+    return ok
 
 
 def test_pg_chaos(kills=20):
