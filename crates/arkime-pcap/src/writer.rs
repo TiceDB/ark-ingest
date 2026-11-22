@@ -123,6 +123,9 @@ pub struct WriterState {
     pub encryption: Option<EncryptionInfo>,
     /// simpleShortHeader base second.
     pub short_base: Option<u32>,
+    /// gzip: CRC-32 of the uncompressed bytes before `block` (the gzip trailer's running CRC; the
+    /// uncompressed length is `stats.packets_size`).
+    pub gzip_crc: u32,
 }
 
 struct Sink<W: Write> {
@@ -163,15 +166,32 @@ unsafe extern "C" fn zfree(_: z::voidpf, p: z::voidpf) {
 }
 
 /// zlib deflate stream (boxed: zlib keeps a back pointer to it).
+///
+/// A new file is one gzip stream (zlib writes header and trailer). A resumed file continues that
+/// stream at a `Z_FULL_FLUSH` block boundary with a raw deflater of the same parameters: a full
+/// flush byte-aligns the output, clears the hash table and restarts the window at position 0, so the
+/// deflate bytes that follow depend only on the data fed after it (identical to a fresh deflater).
+/// The raw deflater keeps the gzip CRC-32 itself and [`Gz::finish`] appends the trailer.
 struct Gz {
     strm: Box<z::z_stream>,
     out: Vec<u8>,
+    /// Raw deflate (resumed): the running CRC-32 of the uncompressed data.
+    raw_crc: Option<u32>,
 }
 // The stream is exclusively owned; raw pointers only point into it/its buffers.
 unsafe impl Send for Gz {}
 
 impl Gz {
     fn new(level: i32) -> io::Result<Gz> {
+        Gz::init(level, 16 + 15, None)
+    }
+
+    /// Continue a gzip stream after a full flush (`crc` = CRC-32 of the data so far).
+    fn resume(level: i32, crc: u32) -> io::Result<Gz> {
+        Gz::init(level, -15, Some(crc))
+    }
+
+    fn init(level: i32, window_bits: c_int, raw_crc: Option<u32>) -> io::Result<Gz> {
         let mut strm = Box::new(z::z_stream {
             next_in: std::ptr::null_mut(),
             avail_in: 0,
@@ -194,7 +214,7 @@ impl Gz {
                 &mut *strm,
                 level,
                 z::Z_DEFLATED,
-                16 + 15,
+                window_bits,
                 9,
                 z::Z_DEFAULT_STRATEGY,
                 z::zlibVersion(),
@@ -204,10 +224,32 @@ impl Gz {
         if rc != z::Z_OK {
             return Err(io::Error::other(format!("deflateInit2 failed {rc}")));
         }
-        Ok(Gz { strm, out: vec![0; 256 * 1024] })
+        Ok(Gz { strm, out: vec![0; 256 * 1024], raw_crc })
+    }
+
+    /// CRC-32 of the uncompressed data fed so far.
+    fn crc(&self) -> u32 {
+        self.raw_crc.unwrap_or(self.strm.adler as u32)
+    }
+
+    /// Z_FINISH, plus the gzip trailer (CRC-32, ISIZE) for a resumed raw stream.
+    fn finish<W: Write>(&mut self, sink: &mut Sink<W>, total_in: u64) -> io::Result<()> {
+        self.feed(sink, &[], z::Z_FINISH)?;
+        if let Some(crc) = self.raw_crc {
+            let mut t = [0u8; 8];
+            t[0..4].copy_from_slice(&crc.to_le_bytes());
+            t[4..8].copy_from_slice(&(total_in as u32).to_le_bytes());
+            sink.put(&t)?;
+        }
+        Ok(())
     }
 
     fn feed<W: Write>(&mut self, sink: &mut Sink<W>, data: &[u8], flush: c_int) -> io::Result<()> {
+        if let Some(crc) = &mut self.raw_crc
+            && !data.is_empty()
+        {
+            *crc = unsafe { z::crc32(*crc as z::uLong, data.as_ptr(), data.len() as z::uInt) } as u32;
+        }
         let s = &mut *self.strm;
         s.next_in = data.as_ptr() as *mut u8;
         s.avail_in = data.len() as z::uInt;
@@ -294,6 +336,8 @@ pub struct PcapWriter<W: Write> {
     /// Keep the uncompressed bytes of the open block (`set_resumable`).
     resumable: bool,
     block_buf: Vec<u8>,
+    /// gzip: CRC-32 of the uncompressed bytes before the open block.
+    block_crc: u32,
 }
 
 impl<W: Write> PcapWriter<W> {
@@ -351,6 +395,7 @@ impl<W: Write> PcapWriter<W> {
             short_base,
             resumable: false,
             block_buf: Vec::new(),
+            block_crc: 0,
         };
 
         let mut hdr = [0u8; 20];
@@ -398,12 +443,11 @@ impl<W: Write> PcapWriter<W> {
         &mut self.sink.out
     }
 
-    /// Can this writer be snapshotted? gzip streams are not resumable (zlib state).
+    /// Can this writer be snapshotted? Compressed files need `set_resumable` (open block kept).
     pub fn resumable(&self) -> bool {
         match self.comp {
             Comp::None => true,
-            Comp::Zstd(_) => self.resumable,
-            Comp::Gzip(_) => false,
+            Comp::Zstd(_) | Comp::Gzip(_) => self.resumable,
         }
     }
 
@@ -411,7 +455,7 @@ impl<W: Write> PcapWriter<W> {
     /// `durable` that `W` already received are rewritten by the resumed writer.
     pub fn snapshot(&mut self) -> io::Result<WriterState> {
         if !self.resumable() {
-            return Err(io::Error::other("writer state is not resumable (gzip, or not set_resumable)"));
+            return Err(io::Error::other("writer state is not resumable (not set_resumable)"));
         }
         self.sink.out.flush()?;
         let durable = if matches!(self.comp, Comp::None) { self.sink.pos } else { self.block_start };
@@ -421,6 +465,7 @@ impl<W: Write> PcapWriter<W> {
             stats: self.stats,
             encryption: self.meta.encryption.clone(),
             short_base: self.short_base,
+            gzip_crc: self.block_crc,
         })
     }
 
@@ -432,7 +477,7 @@ impl<W: Write> PcapWriter<W> {
         let mut uncompressed_bits = 0;
         let comp = match opts.compression {
             Compression::None => Comp::None,
-            Compression::Gzip { .. } => return Err(io::Error::other("gzip output can't be resumed")),
+            Compression::Gzip { level } => Comp::Gzip(Gz::resume(level, st.gzip_crc)?),
             Compression::Zstd { level } => Comp::Zstd(Zs::new(level)?),
         };
         if !matches!(comp, Comp::None) {
@@ -451,8 +496,9 @@ impl<W: Write> PcapWriter<W> {
         };
         let meta = FileMeta {
             compression: match opts.compression {
+                Compression::None => None,
+                Compression::Gzip { .. } => Some("gzip"),
                 Compression::Zstd { .. } => Some("zstd"),
-                _ => None,
             },
             uncompressed_bits: (uncompressed_bits != 0).then_some(uncompressed_bits),
             encryption: st.encryption.clone(),
@@ -470,6 +516,7 @@ impl<W: Write> PcapWriter<W> {
             short_base: st.short_base,
             resumable: true,
             block_buf: Vec::new(),
+            block_crc: st.gzip_crc,
         };
         if !matches!(w.comp, Comp::None) {
             // replay the open block with the same write calls (record header, record data)
@@ -503,7 +550,8 @@ impl<W: Write> PcapWriter<W> {
     fn feed_block(&mut self, data: &[u8]) -> io::Result<()> {
         match &mut self.comp {
             Comp::Zstd(zs) => zs.feed(&mut self.sink, data, ZSTD_EndDirective::ZSTD_e_continue)?,
-            _ => return Err(io::Error::other("not a resumable compression")),
+            Comp::Gzip(g) => g.feed(&mut self.sink, data, z::Z_NO_FLUSH)?,
+            Comp::None => return Err(io::Error::other("not a compressed writer")),
         }
         self.pos_in_block += data.len() as u32;
         self.block_buf.extend_from_slice(data);
@@ -531,6 +579,9 @@ impl<W: Write> PcapWriter<W> {
             Comp::Gzip(g) => {
                 g.feed(&mut self.sink, data, z::Z_NO_FLUSH)?;
                 self.pos_in_block += data.len() as u32;
+                if self.resumable {
+                    self.block_buf.extend_from_slice(data);
+                }
             }
             Comp::Zstd(zs) => {
                 zs.feed(&mut self.sink, data, ZSTD_EndDirective::ZSTD_e_continue)?;
@@ -547,7 +598,10 @@ impl<W: Write> PcapWriter<W> {
     fn make_new_block(&mut self) -> io::Result<()> {
         match &mut self.comp {
             Comp::None => {}
-            Comp::Gzip(g) => g.feed(&mut self.sink, &[], z::Z_FULL_FLUSH)?,
+            Comp::Gzip(g) => {
+                g.feed(&mut self.sink, &[], z::Z_FULL_FLUSH)?;
+                self.block_crc = g.crc();
+            }
             Comp::Zstd(zs) => zs.feed(&mut self.sink, &[], ZSTD_EndDirective::ZSTD_e_end)?,
         }
         // All compressed output so far has been handed to the sink.
@@ -606,7 +660,7 @@ impl<W: Write> PcapWriter<W> {
     pub fn finish(mut self) -> io::Result<(W, FileStats)> {
         match &mut self.comp {
             Comp::None => {}
-            Comp::Gzip(g) => g.feed(&mut self.sink, &[], z::Z_FINISH)?,
+            Comp::Gzip(g) => g.finish(&mut self.sink, self.stats.packets_size)?,
             Comp::Zstd(zs) => zs.feed(&mut self.sink, &[], ZSTD_EndDirective::ZSTD_e_end)?,
         }
         self.sink.out.flush()?;
