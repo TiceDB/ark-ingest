@@ -77,8 +77,9 @@ The ES layout written follows the cluster's `molochDbVersion` (checked at startu
 - `>= 88` (dev7 db.pl, currently 90): an uncompressed pcapng input that is one section with every
   Interface Description Block before the first packet stays in place in `pcapWriteMethod=auto` (the
   Arkime 7 viewer reads it) and its files doc gets `interfaceOffsets`, the file offsets of those IDBs
-  (dev7 writer-inplace.c). Other pcapng inputs (several sections, an IDB after a packet, compressed) are
-  rewritten as before. Classic pcap files have no `interfaceOffsets`.
+  (dev7 writer-inplace.c); several sections or an IDB after a packet stay in place too (below,
+  "Multi-section pcapng"), compressed pcapng is rewritten as before. Classic pcap files have no
+  `interfaceOffsets`.
 - `86`/`87` (Arkime 6, the default target): unchanged byte-for-byte.
 - `schemaVersion=N` caps the layout (e.g. `schemaVersion=86` against an upgraded cluster).
 

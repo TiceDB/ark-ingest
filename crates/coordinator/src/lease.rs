@@ -932,10 +932,11 @@ async fn complete_partition(
     let pg_cluster = parts.iter().any(|p| p.cluster_db.as_deref() == Some("postgres"));
     let pg_url = st.cfg.elasticsearch.cluster_db_url.as_deref().filter(|u| u.starts_with("postgres"));
     let written = !pg_cluster || pg_url.is_some();
-    if pg_cluster && let Some(url) = pg_url {
-        if let Err(e) = crate::jobs::pg_cluster_files_sessions(url, &st.cfg.elasticsearch.prefix, &node, &docs).await {
-            tracing::warn!(stream, "files doc session counters (Postgres cluster db): {e:#}");
-        }
+    if pg_cluster
+        && let Some(url) = pg_url
+        && let Err(e) = crate::jobs::pg_cluster_files_sessions(url, &st.cfg.elasticsearch.prefix, &node, &docs).await
+    {
+        tracing::warn!(stream, "files doc session counters (Postgres cluster db): {e:#}");
     }
     for fd in docs.iter().filter(|_| !pg_cluster) {
         let (Some(num), Some(a), Some(b)) = (fd["num"].as_i64(), fd["started"].as_i64(), fd["present"].as_i64()) else { continue };
