@@ -12,6 +12,10 @@ datagrams, plus a JSON ground truth of the flows they describe.
                           sent before its template on source id 2)
     OUTDIR/ipfix.pcap     exporter 192.0.2.3 -> :4739 (templates, options template w/ systemInitTime,
                           sysUpTime-relative times, varlen + enterprise fields, RFC 5103 biflow)
+    OUTDIR/ipfix-tcp.pcap 192.0.2.7 -> :4739 the IPFIX messages over TCP (segmentation, reordering,
+                          retransmission; a second connection whose data set has no template)
+    OUTDIR/ipfix-sctp.pcap 192.0.2.8 -> :4739 the IPFIX messages over SCTP (streams, bundling,
+                          fragmentation, retransmission)
     OUTDIR/sflow.pcap     agent 192.0.2.4 -> :6343 (flow samples w/ raw Ethernet headers, expanded
                           samples, sampled-IPv4/Ethernet records, extended switch/router/gateway/user/url/mpls/nat/
                           VNI records, an unknown enterprise record, counter + host-sflow counter
@@ -54,13 +58,24 @@ class Pcap:
         self.f.write(struct.pack('<IIII', ts_ms // 1000, (ts_ms % 1000) * 1000, len(data), len(data)))
         self.f.write(data)
 
-    def udp(self, ts_ms, src, dst, sport, dport, payload, ident=[0]):
+    def udp(self, ts_ms, src, dst, sport, dport, payload):
+        self.ip(ts_ms, src, dst, 17, struct.pack('!HHHH', sport, dport, 8 + len(payload), 0) + payload)
+
+    def ip(self, ts_ms, src, dst, proto, l4, ident=[0]):
         ident[0] += 1
-        udp = struct.pack('!HHHH', sport, dport, 8 + len(payload), 0) + payload
-        iph = struct.pack('!BBHHHBBH4s4s', 0x45, 0, 20 + len(udp), ident[0] & 0xffff, 0, 64, 17, 0, ip4(src), ip4(dst))
+        iph = struct.pack('!BBHHHBBH4s4s', 0x45, 0, 20 + len(l4), ident[0] & 0xffff, 0, 64, proto, 0, ip4(src), ip4(dst))
         iph = iph[:10] + struct.pack('!H', csum(iph)) + iph[12:]
         eth = bytes.fromhex('00d02bd17600') + bytes.fromhex('001122334401') + b'\x08\x00'
-        self.frame(ts_ms, eth + iph + udp)
+        self.frame(ts_ms, eth + iph + l4)
+
+    def tcp(self, ts_ms, src, dst, sport, dport, seq, flags, data=b''):
+        self.ip(ts_ms, src, dst, 6, struct.pack('!HHIIBBHHH', sport, dport, seq, 1, 0x50, flags, 65535, 0, 0) + data)
+
+    def sctp(self, ts_ms, src, dst, sport, dport, chunks):
+        body = b''
+        for c in chunks:
+            body += c + b'\0' * ((4 - len(c) % 4) % 4)
+        self.ip(ts_ms, src, dst, 132, struct.pack('!HHII', sport, dport, 1, 0) + body)
 
     def close(self):
         self.f.close()
@@ -255,7 +270,7 @@ def ipfix(flows, path):
     otset = fset(3, struct.pack('!HHH', 303, 2, 1) + struct.pack('!HHHH', 149, 4, 160, 8), pad4=False)
     odata = fset(303, struct.pack('!IQ', 1, sys_init), pad4=False)
     e = T0 * 1000 + 400
-    pc.udp(e, '192.0.2.3', COLLECTOR, 50003, 4739, msg(e, [tset, otset, odata]))
+    msgs = [(e, msg(e, [tset, otset, odata]))]
     # biflow records (already bidirectional) for the first pair, sysUpTime-relative for the scan flow
     for i in range(0, len(flows), 20):
         chunk = [(j, f) for j, f in enumerate(flows[i:i + 20], start=i)]
@@ -272,8 +287,80 @@ def ipfix(flows, path):
             s = flows[6]   # the scan flow: sysUpTime-relative times
             sets.append(fset(304, struct.pack('!4s4sHHBIIII', ip4(s['src']), ip4(s['dst']), s['sport'], s['dport'], 6,
                                               s['bytes'], s['packets'], s['first'] - sys_init, s['last'] - sys_init), pad4=False))
-        pc.udp(export_ms, '192.0.2.3', COLLECTOR, 50003, 4739, msg(export_ms, sets))
+        msgs.append((export_ms, msg(export_ms, sets)))
+    for ts, m in msgs:
+        pc.udp(ts, '192.0.2.3', COLLECTOR, 50003, 4739, m)
     pc.close()
+    # a data set for template 300 without its template (sent on a new TCP connection: must not be
+    # decoded with the previous connection's template)
+    orphan = msg(e, [fset(300, b'\0' * 52 + b'\0\0', pad4=False)])
+    return msgs, orphan
+
+
+def ipfix_tcp(msgs, orphan, path, src='192.0.2.7', sport=50007):
+    """The IPFIX messages over one TCP connection (RFC 7011 §10.4): segments that cut messages
+    anywhere, one pair delivered out of order, one retransmission; then a second connection on the same
+    4-tuple carrying only a data set whose template belonged to the first connection."""
+    pc = Pcap(path)
+    stream = b''.join(m for _, m in msgs)
+    isn = 1000
+    t = msgs[0][0]
+    pc.tcp(t, src, COLLECTOR, sport, 4739, isn, 0x02)
+    sizes = [700, 1300, 200, 1460, 37, 999]
+    segs, o, k = [], 0, 0
+    while o < len(stream):
+        n = sizes[k % len(sizes)]
+        segs.append((o, stream[o:o + n]))
+        o += n
+        k += 1
+    segs[3], segs[4] = segs[4], segs[3]
+    segs.insert(8, segs[6])
+    for i, (o, d) in enumerate(segs):
+        pc.tcp(msgs[min(i * len(msgs) // len(segs), len(msgs) - 1)][0], src, COLLECTOR, sport, 4739, isn + 1 + o, 0x18, d)
+    t = msgs[-1][0] + 10
+    pc.tcp(t, src, COLLECTOR, sport, 4739, isn + 1 + len(stream), 0x11)
+    pc.tcp(t + 10, src, COLLECTOR, sport, 4739, 50000, 0x02)
+    pc.tcp(t + 11, src, COLLECTOR, sport, 4739, 50001, 0x18, orphan)
+    pc.tcp(t + 12, src, COLLECTOR, sport, 4739, 50001 + len(orphan), 0x11)
+    pc.close()
+    return {'tcp_sessions': 2, 'no_template': 1, 'stream_resyncs': 0, 'stream_skipped_bytes': 0,
+            'stream_messages': len(msgs) + 1}
+
+
+def ipfix_sctp(msgs, path, src='192.0.2.8', sport=50008):
+    """The IPFIX messages over one SCTP association: templates on stream 0, data on streams 1-3,
+    bundled DATA chunks, one message fragmented over three chunks, one retransmitted chunk, SHUTDOWN."""
+    pc = Pcap(path)
+    tsn = 7
+
+    def data(flags, sid, d):
+        nonlocal tsn
+        c = struct.pack('!BBHIHHI', 0, flags, 16 + len(d), tsn, sid, 0, 0) + d
+        tsn += 1
+        return c
+
+    t = msgs[0][0]
+    pc.sctp(t, src, COLLECTOR, sport, 4739, [struct.pack('!BBHIIHHI', 1, 0, 20, 1, 65536, 4, 4, tsn)])
+    pc.sctp(t, src, COLLECTOR, sport, 4739, [data(3, 0, msgs[0][1])])
+    i = 1
+    while i < len(msgs):
+        ts, m = msgs[i]
+        if i == 2:   # fragmented: B, middle (next packet), E
+            a, b = len(m) // 3, 2 * len(m) // 3
+            c1, c2, c3 = data(2, 1, m[:a]), data(0, 1, m[a:b]), data(1, 1, m[b:])
+            pc.sctp(ts, src, COLLECTOR, sport, 4739, [c1])
+            pc.sctp(ts, src, COLLECTOR, sport, 4739, [c2, c3])
+            pc.sctp(ts, src, COLLECTOR, sport, 4739, [c2])   # retransmission of the middle piece
+            i += 1
+        elif i + 1 < len(msgs):   # two messages bundled in one packet
+            pc.sctp(ts, src, COLLECTOR, sport, 4739, [data(3, 1 + i % 3, m), data(3, 1 + (i + 1) % 3, msgs[i + 1][1])])
+            i += 2
+        else:
+            pc.sctp(ts, src, COLLECTOR, sport, 4739, [data(3, 1 + i % 3, m)])
+            i += 1
+    pc.sctp(msgs[-1][0] + 10, src, COLLECTOR, sport, 4739, [struct.pack('!BBHI', 7, 0, 8, tsn - 1)])
+    pc.close()
+    return {'sctp_associations': 1, 'stream_messages': len(msgs), 'no_template': 0}
 
 
 # ---------------------------------------------------------------------------- sFlow v5
@@ -410,10 +497,12 @@ def main():
     netflow5(flows, f'{a.outdir}/netflow1.pcap', ver=1, exporter='192.0.2.5', sport=50005)
     netflow5(flows, f'{a.outdir}/netflow7.pcap', ver=7, exporter='192.0.2.6', sport=50006)
     orphan = netflow9(flows, f'{a.outdir}/netflow9.pcap')
-    ipfix(flows, f'{a.outdir}/ipfix.pcap')
+    msgs, ipfix_orphan = ipfix(flows, f'{a.outdir}/ipfix.pcap')
+    tcpstats = ipfix_tcp(msgs, ipfix_orphan, f'{a.outdir}/ipfix-tcp.pcap')
+    sctpstats = ipfix_sctp(msgs, f'{a.outdir}/ipfix-sctp.pcap')
     sfstats = sflow(flows, f'{a.outdir}/sflow.pcap')
     with open(f'{a.outdir}/truth.json', 'w') as f:
-        json.dump({'flows': flows, 'netflow9_orphans': orphan, 'stats': {'sflow': sfstats}}, f, indent=0)
+        json.dump({'flows': flows, 'netflow9_orphans': orphan, 'stats': {'sflow': sfstats, 'ipfix-tcp': tcpstats, 'ipfix-sctp': sctpstats}}, f, indent=0)
     print(f'{len(flows)} unidirectional flows -> {a.outdir}')
 
 
