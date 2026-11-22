@@ -372,6 +372,8 @@ const KNOWN_KEYS: &[&str] = &[
     "sessionsDbUrl",
     "sessionsDbPrefix",
     "dbUrl",
+    "dbPrefix",
+    "arkimeVersion",
     "kafkaBootstrapServers",
     "kafkaTopic",
     "kafkaSSL",
@@ -401,6 +403,7 @@ const KNOWN_KEYS: &[&str] = &[
 pub struct Config {
     pub raw: RawConfig,
     pub node_name: String,
+    /// Cluster db prefix (`dbPrefix`, else `prefix`): files, stats, dstats, fields, sequence.
     pub prefix: String,
     /// Name of the sessions indices without the time suffix: `<prefix>sessions3-` (`indexMode=shared`)
     /// or `<prefix>g<NNN>_sessions3-` (`indexMode=grouped`, group from `indexGroup` / `--index-group`).
@@ -460,6 +463,8 @@ pub struct Config {
     pub extra_tags: Vec<String>,
     /// `--op FieldExpr=value` (config.extraOps), run on every new session
     pub extra_ops: Vec<String>,
+    /// `arkimeVersion=7`: the Arkime 7 (dev7) compatibility profile, parsers produce the dev7 fields.
+    pub arkime7: bool,
 }
 
 fn normalize_prefix(mut p: String) -> String {
@@ -469,13 +474,52 @@ fn normalize_prefix(mut p: String) -> String {
     p
 }
 
-/// Prefix of the sessions indices / ClickHouse sessions table (Arkime 7 config.c: `sessionsDbPrefix`,
-/// else `prefix`).
+/// Prefix of the cluster db (files, stats, dstats, fields, sequence; Arkime 7 config.c: `dbPrefix`,
+/// else `prefix`, default `arkime_`), ending in `_` unless empty.
+pub fn cluster_prefix(raw: &RawConfig) -> Result<String, String> {
+    let (key, p) = match raw.str("dbPrefix", None) {
+        Some(p) => ("dbPrefix", p),
+        None => ("prefix", raw.str("prefix", Some("arkime_")).unwrap_or_default()),
+    };
+    if p.len() > 50 {
+        return Err(format!("{key} can be at most 50 characters long"));
+    }
+    Ok(normalize_prefix(p))
+}
+
+/// Prefix of the sessions indices / ClickHouse sessions table (Arkime 7 config.c): `sessionsDbPrefix`,
+/// else `prefix` when the sessions have their own `sessionsDbUrl`, else the cluster prefix (`dbPrefix`,
+/// then `prefix`).
 pub fn sessions_prefix(raw: &RawConfig) -> String {
     match raw.str("sessionsDbPrefix", None) {
         Some(p) => normalize_prefix(p),
-        None => normalize_prefix(raw.str("prefix", Some("arkime_")).unwrap_or_default()),
+        None if raw.str("sessionsDbUrl", None).is_some_and(|u| !u.trim().is_empty()) => {
+            normalize_prefix(raw.str("prefix", Some("arkime_")).unwrap_or_default())
+        }
+        None => cluster_prefix(raw).unwrap_or_else(|_| normalize_prefix(raw.str("prefix", Some("arkime_")).unwrap_or_default())),
     }
+}
+
+/// The cluster db url (Arkime 7 db.c arkime_db_url): `dbUrl`, else `elasticsearch`, else localhost:9200.
+pub fn db_url(raw: &RawConfig) -> String {
+    raw.str("dbUrl", None)
+        .filter(|u| !u.trim().is_empty())
+        .or_else(|| raw.str("elasticsearch", None).filter(|u| !u.trim().is_empty()))
+        .unwrap_or_else(|| "http://localhost:9200".into())
+}
+
+/// `elasticsearch://` / `opensearch://` (and the `s` variants) as http(s) urls (config.c arkime_config_es_url).
+pub fn es_http_url(url: &str) -> String {
+    url.split(',')
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(|u| match u.split_once("://") {
+            Some((s, rest)) if s.eq_ignore_ascii_case("elasticsearch") || s.eq_ignore_ascii_case("opensearch") => format!("http://{rest}"),
+            Some((s, rest)) if s.eq_ignore_ascii_case("elasticsearchs") || s.eq_ignore_ascii_case("opensearchs") => format!("https://{rest}"),
+            _ => u.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// `indexMode`/`indexGroup` → sessions index name without suffix (PLAN §4.11). Grouped names keep the
@@ -570,12 +614,11 @@ impl Config {
             o => return Err(format!("Unknown rotateIndex '{o}'")),
         };
 
-        let mut prefix = raw.str("prefix", Some("arkime_")).unwrap_or_default();
-        if prefix.len() > 50 {
-            return Err("prefix can be at most 50 characters long".into());
-        }
-        if !prefix.is_empty() && !prefix.ends_with('_') {
-            prefix.push('_');
+        let prefix = cluster_prefix(&raw)?;
+        if let Some(p) = raw.str("sessionsDbPrefix", None)
+            && p.len() > 50
+        {
+            return Err("sessionsDbPrefix can be at most 50 characters long".into());
         }
 
         let sessions_index = sessions_index_name(
@@ -710,6 +753,11 @@ impl Config {
             disable_parsers: raw.str_list("disableParsers", Some("arp.so")).unwrap_or_default(),
             extra_tags: Vec::new(),
             extra_ops: Vec::new(),
+            arkime7: match raw.str("arkimeVersion", Some("6")).unwrap_or_default().trim() {
+                "6" => false,
+                "7" => true,
+                o => return Err(format!("arkimeVersion must be 6 or 7, not '{o}'")),
+            },
             raw,
         };
         Ok(cfg)

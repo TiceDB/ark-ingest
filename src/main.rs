@@ -224,7 +224,7 @@ fn run_output(cfg: Config, files: &[String], mode: Mode, stats_json: Option<&str
     let es: Option<Arc<EsClient>> = if mode == Mode::Es {
         let c = EsClient::new(&cfg, opt.clone()).unwrap_or_else(|e| die(e));
         let ver = c.check_db().unwrap_or_else(|e| die(e));
-        eprintln!("INFO - {} database version {ver}, sessions output {}", c.opt.url, c.doc_output());
+        eprintln!("INFO - {} database version {ver}, sessions output {}", if c.pg.is_some() { ark_ingest::pgdb::redact_url(&c.opt.cluster_url) } else { c.opt.url.clone() }, c.doc_output());
         c.seed_sequence().unwrap_or_else(|e| die(e));
         let existing = c.load_fields().unwrap_or_else(|e| die(e));
         field::set_preloaded(existing);
@@ -280,7 +280,10 @@ fn run_output(cfg: Config, files: &[String], mode: Mode, stats_json: Option<&str
     let mut es_sink = es.as_ref().map(|c| EsDocSink { es: c.clone(), docs: 0 });
     let mut dry_sink = DryrunSink::default();
     let mut file_errors = 0u64;
-    for (idx, f) in files.iter().enumerate() {
+    // file index of the next input (a multi-section pcapng uses one per section, Arkime 7)
+    let mut next_idx = 0usize;
+    for f in files.iter() {
+        let idx = next_idx;
         let abs = std::fs::canonicalize(f).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| f.clone());
         let size = std::fs::metadata(&abs).map(|m| m.len()).unwrap_or(0);
         let prov = if by_path {
@@ -288,18 +291,31 @@ fn run_output(cfg: Config, files: &[String], mode: Mode, stats_json: Option<&str
         } else {
             esout::quick_fingerprint(&abs).unwrap_or_else(|_| esout::path_fingerprint(&abs, size))
         };
-        engine.add_provenance(prov);
-        let (info, offs) = writer::sniff_input_arkime7(&abs, es.as_ref().is_some_and(|c| c.arkime7_files()));
+        let (info, sections) = writer::sniff_input_sections(&abs, es.as_ref().is_some_and(|c| c.arkime7_files()));
+        // dev7: every pcapng section is its own files doc (slot) of the same file, read in place
+        let nslots = sections.len().max(1);
+        next_idx += nslots;
         {
             let mut t = table.lock().unwrap();
-            if t.files.len() <= idx {
-                t.files.resize(idx + 1, InputFile::default());
+            if t.files.len() < idx + nslots {
+                t.files.resize(idx + nslots, InputFile::default());
             }
-            t.files[idx].name = abs.clone();
-            t.files[idx].size = size;
-            t.files[idx].interface_offsets = offs;
+            for k in 0..nslots {
+                engine.add_provenance(prov);
+                t.files[idx + k].name = abs.clone();
+                t.files[idx + k].size = size;
+                t.files[idx + k].interface_offsets = sections.get(k).map(|s| s.offsets.clone());
+            }
         }
-        storage.set_input(idx as u32, info);
+        for k in 0..nslots {
+            storage.set_input((idx + k) as u32, info);
+            if k > 0 {
+                engine.set_input_name((idx + k) as u32, &abs);
+            }
+        }
+        if sections.len() > 1 {
+            engine.section_starts = sections.iter().map(|s| s.start).collect();
+        }
         let res = match &mut es_sink {
             Some(s) => engine.file(&abs, idx as u32, s),
             None => engine.file(&abs, idx as u32, &mut dry_sink),
@@ -312,15 +328,26 @@ fn run_output(cfg: Config, files: &[String], mode: Mode, stats_json: Option<&str
                     Some(s) => engine.sync(s),
                     None => engine.sync(&mut dry_sink),
                 }
-                if let Err(e) = storage.finish_input(idx as u32) {
-                    eprintln!("ERROR - {e}");
-                    file_errors += 1;
-                }
-                if let Some(c) = &es {
-                    let fi = table.lock().unwrap().files[idx].clone();
-                    if let Err(e) = c.update_file(&fi, r.bytes, r.records, r.last_ts) {
+                for k in 0..nslots {
+                    if let Err(e) = storage.finish_input((idx + k) as u32) {
                         eprintln!("ERROR - {e}");
                         file_errors += 1;
+                    }
+                }
+                if let Some(c) = &es {
+                    // per section: dev7's per-slot bytes (read chunks), packets and last packet time
+                    let per: Vec<(u64, u64, Option<(i64, i64)>)> = if sections.len() > 1 {
+                        let b = ark_ingest::reader::section_bytes(&sections, r.bytes);
+                        r.sections.iter().zip(b).map(|(&(n, t), b)| (b, n, t)).collect()
+                    } else {
+                        vec![(r.bytes, r.records, r.last_ts)]
+                    };
+                    for (k, (bytes, recs, last)) in per.into_iter().enumerate() {
+                        let fi = table.lock().unwrap().files[idx + k].clone();
+                        if let Err(e) = c.update_file(&fi, bytes, recs, last) {
+                            eprintln!("ERROR - {e}");
+                            file_errors += 1;
+                        }
                     }
                 }
             }

@@ -35,6 +35,10 @@ pyo3 = { version = "0.30", optional = true, default-features = false, features =
 # Kafka output (src/sink/kafka.rs): librdkafka built from source and linked statically.
 rdkafka = { version = "0.38", optional = true, default-features = false, features = ["ssl", "zstd", "libz"] }
 pcre2 = "0.2"
+# Postgres cluster db (dbUrl=postgres://, src/pgdb.rs): wire messages and SCRAM only, no async runtime.
+postgres-protocol = "0.6"
+bytes = "1"
+fallible-iterator = "0.2"
 
 [build-dependencies]
 pyo3-build-config = { version = "0.30", optional = true }

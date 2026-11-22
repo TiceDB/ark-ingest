@@ -145,6 +145,8 @@ pub struct FileResult {
     pub records: u64,
     pub bytes: u64,
     pub last_ts: Option<(i64, i64)>,
+    /// Per pcapng section when `section_starts` was set: (records, last record time).
+    pub sections: Vec<(u64, Option<(i64, i64)>)>,
 }
 
 /// Totals over the whole stream.
@@ -213,6 +215,9 @@ pub struct Engine {
     pub tick: Option<Box<dyn FnMut(&Engine)>>,
     /// Read records with caplen > 0xffff (cut to 0xffff) instead of skipping them (rewrite storage).
     pub keep_oversize: bool,
+    /// Arkime 7 per-section files docs: start offsets of the next input's pcapng sections
+    /// (reader::NgSection::start); a record at or past start k gets file index `file_idx + k`.
+    pub section_starts: Vec<u64>,
     synced: usize,
     /// Memory snapshot after init and at end of input (before the final flush).
     pub mem_start: MemSnap,
@@ -365,6 +370,7 @@ impl Engine {
             totals: StreamTotals::default(),
             tick: None,
             keep_oversize: false,
+            section_starts: Vec::new(),
             synced: 0,
             mem_start: MemSnap::take(0),
             mem_eof: MemSnap::default(),
@@ -702,12 +708,21 @@ impl Engine {
         r.read_truncated_packets = self.cfg.read_truncated_packets;
         r.keep_oversize = self.keep_oversize;
         let mut res = FileResult::default();
+        let starts = std::mem::take(&mut self.section_starts);
+        res.sections = vec![(0, None); starts.len()];
         while let Some(rec) = r.next_record() {
             res.records += 1;
             res.last_ts = Some((rec.ts_sec, rec.ts_usec));
             self.totals.packets_read += 1;
             self.totals.bytes_read += rec.data.len() as u64;
-            let mut p = Packet::new(rec.data, rec.ts_sec, rec.ts_usec, rec.pos, file_idx, rec.dlt);
+            let mut idx = file_idx;
+            if !starts.is_empty() {
+                let k = starts.partition_point(|&s| s <= rec.pos).saturating_sub(1);
+                idx = file_idx + k as u32;
+                res.sections[k].0 += 1;
+                res.sections[k].1 = Some((rec.ts_sec, rec.ts_usec));
+            }
+            let mut p = Packet::new(rec.data, rec.ts_sec, rec.ts_usec, rec.pos, idx, rec.dlt);
             p.orig_len = rec.orig_len;
             p.oversize = rec.oversize;
             self.packet(p, sink);
