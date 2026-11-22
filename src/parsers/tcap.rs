@@ -110,6 +110,10 @@ fn sccp_parser(s: &mut Session, _uw: &'static str, d: &[u8], which: usize) -> Pa
         return ParserRc::Unregister;
     }
     s.add_protocol("sccp");
+    // dev7: Unidirectional, Begin, End, Continue, Abort
+    if crate::config::arkime7() && matches!(tcap[0], 0x61 | 0x62 | 0x64 | 0x65 | 0x67) {
+        s.add_protocol("tcap");
+    }
     if let Some(ctx) = app_context(tcap, 64)
         && let Some((f, uw)) = sub_rc("tcap", ctx.as_bytes())
     {

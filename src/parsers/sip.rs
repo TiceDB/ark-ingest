@@ -268,8 +268,27 @@ impl Parser for SipTcp {
     }
 }
 
+/// The classifier's SIP/2.0 check: anywhere in the first 200 bytes, or (Arkime 7) on the
+/// request/status line after any leading CRLF keepalives.
+fn has_sip20(d: &[u8]) -> bool {
+    let w = &d[..d.len().min(200)];
+    if !crate::config::arkime7() {
+        return memstr(w, b"SIP/2.0").is_some();
+    }
+    let mut st = 0;
+    while st + 2 <= w.len() && w[st] == b'\r' && w[st + 1] == b'\n' {
+        st += 2;
+    }
+    let w = &w[st..];
+    match (memstr(w, b"SIP/2.0"), memstr(w, b"\r\n")) {
+        (None, _) => false,
+        (Some(a), Some(c)) => c >= a,
+        (Some(_), None) => true,
+    }
+}
+
 fn classify_udp(s: &mut Session, d: &[u8], _w: usize, _uw: &'static str) {
-    if s.has_protocol("sip") || d.len() < 12 || memstr(&d[..d.len().min(200)], b"SIP/2.0").is_none() {
+    if s.has_protocol("sip") || d.len() < 12 || !has_sip20(d) {
         return;
     }
     s.add_protocol("sip");
@@ -277,7 +296,7 @@ fn classify_udp(s: &mut Session, d: &[u8], _w: usize, _uw: &'static str) {
 }
 
 fn classify_tcp(s: &mut Session, d: &[u8], _w: usize, _uw: &'static str) {
-    if s.has_protocol("sip") || d.len() < 12 || memstr(&d[..d.len().min(200)], b"SIP/2.0").is_none() {
+    if s.has_protocol("sip") || d.len() < 12 || !has_sip20(d) {
         return;
     }
     s.add_protocol("sip");
@@ -301,10 +320,17 @@ pub fn init(c: &mut ParserInit) {
     let user = d(c, "termfield", "sip.user", "User", "SIP user from URI or auth", FieldType::StrGHash);
     let _ = FIELDS.set(F { method, status_code, call_id, from, to, user_agent, via, contact, user });
 
-    for m in [&b"SIP/2.0"[..], b"INVITE sip:", b"REGISTER sip:", b"OPTIONS sip:", b"NOTIFY sip:", b"\r\n"] {
+    // dev7: any request line, the classify functions verify SIP/2.0
+    let v7: &[&[u8]] = &[
+        b"SIP/2.0", b"INVITE ", b"ACK ", b"BYE ", b"CANCEL ", b"OPTIONS ", b"REGISTER ", b"PRACK ", b"SUBSCRIBE ", b"NOTIFY ", b"PUBLISH ", b"INFO ",
+        b"REFER ", b"MESSAGE ", b"UPDATE ", b"\r\n",
+    ];
+    let v6: &[&[u8]] = &[b"SIP/2.0", b"INVITE sip:", b"REGISTER sip:", b"OPTIONS sip:", b"NOTIFY sip:", b"\r\n"];
+    let list = if c.cfg.arkime7 { v7 } else { v6 };
+    for m in list {
         c.udp("sip", "", 0, m, classify_udp);
     }
-    for m in [&b"SIP/2.0"[..], b"INVITE sip:", b"REGISTER sip:", b"OPTIONS sip:", b"NOTIFY sip:", b"\r\n"] {
+    for m in list {
         c.tcp("sip", "", 0, m, classify_tcp);
     }
 }

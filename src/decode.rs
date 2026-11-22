@@ -478,6 +478,9 @@ impl Decoder {
                     return Rc::Corrupt;
                 }
                 let nt = p.at(off) as u16;
+                if crate::config::arkime7() {
+                    p.m.tunnel2 |= crate::packet::TUNNEL2_AH;
+                }
                 self.run_ip_cb(p, off + hlen as usize, len - hlen, nt)
             }
             132 => {
@@ -982,6 +985,9 @@ impl Decoder {
             return Rc::UnknownEther;
         }
         p.m.vlan = p.be16(off) & 0xfff;
+        if crate::config::arkime7() {
+            p.m.tunnel2 |= crate::packet::TUNNEL2_ERSPAN;
+        }
         self.run_ethernet_cb(p, off + 8, len - 8, ETHERTYPE_ETHER)
     }
 
@@ -1000,6 +1006,9 @@ impl Decoder {
         }
         if pos > len {
             return Rc::Corrupt;
+        }
+        if crate::config::arkime7() {
+            p.m.tunnel2 |= crate::packet::TUNNEL2_ERSPAN;
         }
         self.run_ethernet_cb(p, off + pos as usize, len - pos, ETHERTYPE_ETHER)
     }
@@ -1263,7 +1272,8 @@ impl Decoder {
     }
 
     fn dhcp_enqueue(&mut self, p: &mut Packet, off: usize, len: i32) -> Rc {
-        if len < 256 || (p.at(off) != 1 && p.at(off) != 2) || p.bytes(off + 236, 4) != [0x63, 0x82, 0x53, 0x63] {
+        // dev7 accepts a 244 byte minimum (fixed part + cookie + 4 option bytes)
+        if len < (if crate::config::arkime7() { 244 } else { 256 }) || (p.at(off) != 1 && p.at(off) != 2) || p.bytes(off + 236, 4) != [0x63, 0x82, 0x53, 0x63] {
             return Rc::UnknownIp;
         }
         if p.at(off + 1) != 1 || p.at(off + 2) != 6 {
