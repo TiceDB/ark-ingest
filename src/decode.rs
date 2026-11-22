@@ -145,6 +145,8 @@ pub struct Decoder {
     frag_lru: BTreeMap<u64, [u8; 10]>,
     frag_seq: u64,
     pub stats: DecodeStats,
+    /// `enablePacketDedup` (src/dedup.rs).
+    pub dedup: Option<crate::dedup::Dedup>,
 }
 
 impl Decoder {
@@ -174,7 +176,8 @@ impl Decoder {
             geneve: e("geneve"),
             gtp: e("gtp"),
         };
-        Decoder { cfg, en, frags: HashMap::new(), frag_lru: BTreeMap::new(), frag_seq: 0, stats: DecodeStats::default() }
+        let dedup = crate::dedup::Dedup::from_config(&cfg);
+        Decoder { cfg, en, frags: HashMap::new(), frag_lru: BTreeMap::new(), frag_seq: 0, stats: DecodeStats::default(), dedup }
     }
 
     /// `arkime_packet_batch`: decode one packet; packets ready for session processing are pushed to `out`.
@@ -520,6 +523,14 @@ impl Decoder {
         Rc::UnknownIp
     }
 
+    /// `config.enablePacketDedup && arkime_dedup_should_drop(packet, headerLen)`.
+    fn is_dup(&mut self, p: &Packet, ip_off: usize, header_len: usize) -> bool {
+        match &mut self.dedup {
+            Some(d) => d.should_drop(&p.buf, ip_off, header_len, p.ts_sec, p.m.vlan, p.m.vni),
+            None => false,
+        }
+    }
+
     fn ip4(&mut self, p: &mut Packet, off: usize, mut len: i32) -> Rc {
         p.m.tunnel_depth += 1;
         if p.m.tunnel_depth > MAX_TUNNEL_DEPTH {
@@ -582,6 +593,9 @@ impl Decoder {
                 if th_off < 5 || ip_hdr_len + 4 * th_off > len {
                     return Rc::Corrupt;
                 }
+                if self.is_dup(p, off, ip_hdr_len as usize + 20) {
+                    return Rc::DuplicateDropped;
+                }
                 p.m.mprotocol = MProto::Tcp;
             }
             17 => {
@@ -601,6 +615,11 @@ impl Decoder {
                         return rc;
                     }
                     p.m = saved;
+                }
+                // Up to 12 bytes of UDP payload are part of the dedup key.
+                let extra = 12.min(ulen.min(len - ip_hdr_len) - 8);
+                if self.is_dup(p, off, (ip_hdr_len + 8 + extra) as usize) {
+                    return Rc::DuplicateDropped;
                 }
                 p.m.mprotocol = MProto::Udp;
             }
@@ -692,6 +711,9 @@ impl Decoder {
                     if th_off < 5 || ip_hdr_len + 4 * th_off > len {
                         return Rc::Corrupt;
                     }
+                    if self.is_dup(p, off, ip_hdr_len as usize + 20) {
+                        return Rc::DuplicateDropped;
+                    }
                     p.m.mprotocol = MProto::Tcp;
                     break;
                 }
@@ -713,6 +735,10 @@ impl Decoder {
                             return rc;
                         }
                         p.m = saved;
+                    }
+                    let extra = 12.min(ulen.min(len - ip_hdr_len) - 8);
+                    if self.is_dup(p, off, (ip_hdr_len + 8 + extra) as usize) {
+                        return Rc::DuplicateDropped;
                     }
                     p.m.mprotocol = MProto::Udp;
                     break;
