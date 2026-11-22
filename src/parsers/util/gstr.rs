@@ -1,5 +1,5 @@
 //! More glib / libc emulations (complementing `glib.rs`): streaming `g_base64_decode_step`,
-//! `g_unichar_to_utf8`, `g_hostname_to_unicode` (punycode, for the ASCII names Arkime hands it),
+//! `g_unichar_to_utf8`, `g_hostname_to_unicode` (punycode; dev7 raw UTF-8 names via glib 2.88 tables), `g_utf8_strdown`,
 //! `g_ascii_strdown`, a `g_convert(.., "utf-8", charset)` stand-in and glibc `inet_ntop(AF_INET6)`.
 
 /// glib `mime_base64_rank`: 0xff for characters that are skipped, '=' ranks 0.
@@ -346,6 +346,134 @@ pub fn inet_ntop6(a: &[u8; 16]) -> String {
     out
 }
 
+fn in_ranges(t: &[(u32, u32)], c: u32) -> bool {
+    t.binary_search_by(|&(lo, hi)| {
+        if hi < c {
+            std::cmp::Ordering::Less
+        } else if lo > c {
+            std::cmp::Ordering::Greater
+        } else {
+            std::cmp::Ordering::Equal
+        }
+    })
+    .is_ok()
+}
+
+/// dev7 dns.c `dns_label_utf8_visible`: valid UTF-8 (no NUL) made only of characters whose glib
+/// `g_unichar_type` is not control, format (but ZWNJ/ZWJ), unassigned, private use, surrogate,
+/// line or paragraph separator (glib 2.88 tables, `glib_unicode.rs`).
+pub fn utf8_label_visible(label: &[u8]) -> bool {
+    match std::str::from_utf8(label) {
+        Ok(s) => !label.contains(&0) && s.chars().all(|c| !in_ranges(super::glib_unicode::INVISIBLE, c as u32)),
+        Err(_) => false,
+    }
+}
+
+/// `g_utf8_strdown(s, len)` (C locale) for valid UTF-8; stops at a NUL like glib. Input that is not
+/// valid UTF-8 (glib reads it loosely) is returned unchanged.
+pub fn utf8_strdown(s: &[u8]) -> Vec<u8> {
+    let s = crate::field::c_strndup(s);
+    let Ok(st) = std::str::from_utf8(&s) else { return s };
+    let lower = super::glib_unicode::LOWER;
+    let mut out = String::with_capacity(st.len());
+    let mut it = st.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '\u{3a3}' {
+            let alpha_next = it.peek().is_some_and(|&n| in_ranges(super::glib_unicode::ALPHA, n as u32));
+            out.push(if alpha_next { '\u{3c3}' } else { '\u{3c2}' });
+        } else if let Ok(i) = lower.binary_search_by_key(&(c as u32), |&(k, _)| k) {
+            out.push_str(lower[i].1);
+        } else {
+            out.push(c);
+        }
+    }
+    out.into_bytes()
+}
+
+/// glib ghostutils.c `idna_is_dot`: '.', U+3002, U+FF0E, U+FF61 (byte length of the dot).
+fn idna_dot(s: &[u8]) -> Option<usize> {
+    match s {
+        [b'.', ..] => Some(1),
+        [0xe3, 0x80, 0x82, ..] | [0xef, 0xbc, 0x8e, ..] | [0xef, 0xbd, 0xa1, ..] => Some(3),
+        _ => None,
+    }
+}
+
+/// glib ghostutils.c `idna_is_junk` (RFC 3454 B.1: removed by nameprep).
+fn idna_junk(c: char) -> bool {
+    matches!(c as u32, 0xad | 0x1806 | 0x200b | 0x2060 | 0xfeff | 0x34f | 0x180b..=0x180d | 0x200c | 0x200d | 0xfe00..=0xfe0f)
+}
+
+/// Whether glib's `g_hostname_to_unicode` succeeds on a name that has raw (valid) UTF-8: labels are
+/// split at the IDNA dots, `xn--` labels must punycode decode, the others go through `nameprep`
+/// (junk removed, lowercased, NFKC) and fail on a prohibited character (`NAMEPREP_BAD`: the
+/// characters whose lowercased NFKC form has one, from glib 2.88).
+pub fn hostname_unicode_ok(host: &[u8]) -> bool {
+    let host = crate::field::c_strndup(host);
+    if host.len() > 1020 {
+        return false;
+    }
+    let mut p = 0usize;
+    loop {
+        let mut end = p;
+        while end < host.len() && idna_dot(&host[end..]).is_none() {
+            end += utf8_skip(host[end]);
+        }
+        let end = end.min(host.len());
+        let label = &host[p..end];
+        if host.len() - p >= 4 && host[p..p + 4].eq_ignore_ascii_case(b"xn--") {
+            let mut out = Vec::new();
+            if !punycode_decode(&label[4..], &mut out) {
+                return false;
+            }
+        } else if !label.is_ascii() {
+            let Ok(ls) = std::str::from_utf8(label) else { return false };
+            let cleaned: String = ls.chars().filter(|&c| !idna_junk(c)).collect();
+            let lowered = utf8_strdown(cleaned.as_bytes());
+            if !lowered.is_ascii() {
+                let lowered = String::from_utf8_lossy(&lowered);
+                if lowered.chars().any(|c| in_ranges(super::glib_unicode::NAMEPREP_BAD, c as u32)) {
+                    return false;
+                }
+            }
+        }
+        p = end;
+        if p < host.len() {
+            p += idna_dot(&host[p..]).unwrap_or(1);
+        }
+        if p >= host.len() {
+            return true;
+        }
+    }
+}
+
+/// `g_utf8_skip`: the byte length of the UTF-8 sequence starting with `b`.
+fn utf8_skip(b: u8) -> usize {
+    match b {
+        0xc0..=0xdf => 2,
+        0xe0..=0xef => 3,
+        0xf0..=0xf7 => 4,
+        0xf8..=0xfb => 5,
+        0xfc..=0xfd => 6,
+        _ => 1,
+    }
+}
+
+/// dev7 dns.c `dns_hostname`: `g_hostname_to_unicode` of a `dns_name` result (None when it isn't a
+/// valid hostname). A name with raw UTF-8 is returned as sent, only lowercased; decoded punycode is
+/// lowercased too.
+pub fn dns_hostname7(name: &[u8]) -> Option<Vec<u8>> {
+    let name = crate::field::c_strndup(name);
+    if name.is_ascii() {
+        let host = hostname_to_unicode(&name)?;
+        return Some(if host.is_ascii() { host } else { utf8_strdown(&host) });
+    }
+    if !hostname_unicode_ok(&name) {
+        return None;
+    }
+    Some(utf8_strdown(&name))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -374,5 +502,22 @@ mod tests {
     fn cp1252() {
         assert_eq!(convert_to_utf8(b"\x80", "CP1252").unwrap(), "€".as_bytes());
         assert!(convert_to_utf8(b"\x81", "CP1252").is_none());
+    }
+
+    #[test]
+    fn dns7_names() {
+        assert!(utf8_label_visible("bücher".as_bytes()));
+        assert!(utf8_label_visible("\u{1F468}\u{200d}\u{1F4BB}".as_bytes()));
+        assert!(!utf8_label_visible("a\u{200b}b".as_bytes()));
+        assert!(!utf8_label_visible("\u{e000}".as_bytes()));
+        assert!(!utf8_label_visible(b"\xff\xfe"));
+        assert_eq!(utf8_strdown("ΟΔΟΣ ΣΑ".as_bytes()), "οδος σα".as_bytes());
+        assert_eq!(utf8_strdown("İ\u{212a}".as_bytes()), "i\u{307}k".as_bytes());
+        assert_eq!(dns_hostname7("BÜCHER.de".as_bytes()).unwrap(), "bücher.de".as_bytes());
+        assert_eq!(dns_hostname7(b"XN--BCHER-KVA.de").unwrap(), "bücher.de".as_bytes());
+        assert!(dns_hostname7("a\u{a0}b.de".as_bytes()).is_none());
+        assert!(dns_hostname7("a\u{a8}b.de".as_bytes()).is_none());
+        assert!(dns_hostname7("xn--ab_c.ü".as_bytes()).is_none());
+        assert!(dns_hostname7("例え\u{3002}テスト".as_bytes()).is_some());
     }
 }

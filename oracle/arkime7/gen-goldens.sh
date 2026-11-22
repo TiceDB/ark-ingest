@@ -11,7 +11,8 @@ mkdir -p "${1:-$HERE/../arkime7-goldens}"
 OUT=$(cd "${1:-$HERE/../arkime7-goldens}" && pwd)
 CONF=$(mktemp)
 sed "s|/home/ubuntu/arkime-dev7/|$ARKIME7/|g" "$HERE/compare.ini" >"$CONF"
-# the corpus plus the Arkime 7 only cases (oracle/arkime7/pcap: ip6/overlapping fragments, mkfrags.py)
+# the corpus plus the Arkime 7 only cases (oracle/arkime7/pcap: ip6/overlapping fragments, mkfrags.py;
+# raw UTF-8 DNS/mDNS/LLMNR names, mkdnsutf8.py)
 for f in "$ARKIME"/tests/pcap/*.pcap "$HERE"/pcap/*.pcap; do
   b=$(basename "$f" .pcap)
   (cd "$ARKIME/tests" && "$ARKIME7/capture/capture" --tests -c "$CONF" -n test -r "$f" 2>"$OUT/$b.raw" >/dev/null)
