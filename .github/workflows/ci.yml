@@ -19,7 +19,7 @@ env:
   RUST_TOOLCHAIN: "1.93.1"
   # Upstream Arkime commit the oracle goldens were generated from.
   ARKIME_PIN: da152a668
-  # Test data (tests/pcap, GeoLite/OUI/RIR files) and configs refer to the upstream checkout by this path.
+  # Test data (tests/pcap; GeoLite/OUI/RIR files via scripts/fetch-test-data.sh) and configs refer to the upstream checkout by this path.
   ARKIME: /home/ubuntu/arkime
 
 jobs:
@@ -79,6 +79,7 @@ jobs:
           git -C "$RUNNER_TEMP/arkime" sparse-checkout set tests
           git -C "$RUNNER_TEMP/arkime" checkout -q "$ARKIME_PIN"
           sudo mkdir -p "$(dirname "$ARKIME")" && sudo ln -sfn "$RUNNER_TEMP/arkime" "$ARKIME"
+          scripts/fetch-test-data.sh
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
@@ -134,6 +135,7 @@ jobs:
         run: |
           ARKIME="$RUNNER_TEMP/arkime" scripts/build-oracle.sh --deps
           sudo mkdir -p "$(dirname "$ARKIME")" && sudo ln -sfn "$RUNNER_TEMP/arkime" "$ARKIME"
+          scripts/fetch-test-data.sh
       - name: goldens are reproducible (upstream capture vs oracle/goldens)
         run: |
           oracle/gen-goldens.sh "$RUNNER_TEMP/goldens"
