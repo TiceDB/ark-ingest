@@ -56,12 +56,15 @@ struct Mode {
     dek: Option<DekEncoding>,
     cipher: DataCipher,
     short: bool,
+    /// Interrupt the writer at several points (snapshot, truncate, resume).
+    resume: bool,
 }
 
 fn modes() -> Vec<Mode> {
     let gcm = Some(DekEncoding::Aes256Gcm);
     let cbc = Some(DekEncoding::Aes192Cbc);
-    let m = |name, c, dek, cipher, short| Mode { name, c, dek, cipher, short };
+    let m = |name, c, dek, cipher, short| Mode { name, c, dek, cipher, short, resume: false };
+    let r = |name, c, dek, cipher, short| Mode { name, c, dek, cipher, short, resume: true };
     let (aes, xor) = (DataCipher::Aes256Ctr, DataCipher::Xor2048);
     vec![
         m("none", Compression::None, None, aes, false),
@@ -78,27 +81,108 @@ fn modes() -> Vec<Mode> {
         m("short-zstd", Compression::ZSTD, None, aes, true),
         m("short-xor-gzip", Compression::GZIP, cbc, xor, true),
         m("short-aes-none", Compression::None, gcm, aes, true),
+        // files continued from mid-file checkpoints
+        r("gzip-resumed", Compression::GZIP, None, aes, false),
+        r("aes-gzip-resumed", Compression::Gzip { level: 6 }, gcm, aes, false),
+        r("short-xor-gzip-resumed", Compression::GZIP, cbc, xor, true),
+        r("zstd-resumed", Compression::ZSTD, None, aes, false),
     ]
 }
 
 fn write_file(c: Compression, enc: Option<DekEncoding>, pkts: &[(u32, u32, Vec<u8>, u32)]) -> (Vec<u8>, FileMeta, FileStats, Vec<PacketWrite>) {
-    write_file_m(Mode { name: "", c, dek: enc, cipher: DataCipher::Aes256Ctr, short: false }, pkts)
+    write_file_m(Mode { name: "", c, dek: enc, cipher: DataCipher::Aes256Ctr, short: false, resume: false }, pkts)
 }
 
 fn write_file_m(md: Mode, pkts: &[(u32, u32, Vec<u8>, u32)]) -> (Vec<u8>, FileMeta, FileStats, Vec<PacketWrite>) {
-    let mut o = WriterOptions::new(1, 65535);
-    o.compression = md.c;
-    if md.short {
-        o.short_header = Some(pkts[0].0);
-    }
-    if let Some(dek_encoding) = md.dek {
-        o.encryption = Some(Encryption { kek: Kek { id: KEK_ID.into(), passphrase: KEK.into() }, dek_encoding, cipher: md.cipher, material: None });
+    let o = mode_options(md, pkts, None);
+    if md.resume {
+        // checkpoint after packet 0 (open block: header block closed), then every 37 packets
+        let at: Vec<usize> = (0..pkts.len()).filter(|i| i % 37 == 0).collect();
+        return write_resumed(o, pkts, &at);
     }
     let mut w = PcapWriter::new(Vec::new(), o).unwrap();
     let writes: Vec<_> = pkts.iter().map(|p| w.write_packet(p.0, p.1, &p.2, p.3).unwrap()).collect();
     let meta = w.meta().clone();
     let (buf, stats) = w.finish().unwrap();
     (buf, meta, stats, writes)
+}
+
+/// Write `pkts`, and before each packet index in `at` snapshot the writer, throw it away (crash),
+/// truncate the output to the durable length (bytes after it: garbage) and resume.
+fn write_resumed(o: WriterOptions, pkts: &[(u32, u32, Vec<u8>, u32)], at: &[usize]) -> (Vec<u8>, FileMeta, FileStats, Vec<PacketWrite>) {
+    let mut w = PcapWriter::new(Vec::new(), o.clone()).unwrap();
+    w.set_resumable(true);
+    let mut writes = Vec::new();
+    for (i, p) in pkts.iter().enumerate() {
+        if at.contains(&i) {
+            let st = w.snapshot().unwrap();
+            let mut buf = std::mem::take(w.get_mut());
+            drop(w);
+            assert!(buf.len() as u64 >= st.durable);
+            buf.truncate(st.durable as usize);
+            w = PcapWriter::resume(buf, o.clone(), &st).unwrap();
+        }
+        writes.push(w.write_packet(p.0, p.1, &p.2, p.3).unwrap());
+    }
+    let meta = w.meta().clone();
+    let (buf, stats) = w.finish().unwrap();
+    (buf, meta, stats, writes)
+}
+
+fn mode_options(md: Mode, pkts: &[(u32, u32, Vec<u8>, u32)], material: Option<KeyMaterial>) -> WriterOptions {
+    let mut o = WriterOptions::new(1, 65535);
+    o.compression = md.c;
+    if md.short {
+        o.short_header = Some(pkts[0].0);
+    }
+    if let Some(dek_encoding) = md.dek {
+        o.encryption = Some(Encryption { kek: Kek { id: KEK_ID.into(), passphrase: KEK.into() }, dek_encoding, cipher: md.cipher, material });
+    }
+    o
+}
+
+/// A writer continued from snapshots (taken anywhere between packets, any number of times) writes
+/// the same bytes as an uninterrupted one: every compression, gzip levels, encryption, short header.
+#[test]
+fn resume_byte_identical() {
+    let pkts = corpus(160, 0xabcd_ef01);
+    let fixed = KeyMaterial { dek: [7; 32], iv: [3; 12], dek_salt: [5; 16], dek_iv: [9; 12], xor_dek: (0..=255).collect() };
+    let gcm = Some(DekEncoding::Aes256Gcm);
+    let (aes, xor) = (DataCipher::Aes256Ctr, DataCipher::Xor2048);
+    let m = |c, dek, cipher, short| Mode { name: "", c, dek, cipher, short, resume: false };
+    let mut cases = vec![];
+    for level in [1, 3, 4, 6, 9] {
+        cases.push(m(Compression::Gzip { level }, None, aes, false));
+    }
+    cases.extend([
+        m(Compression::GZIP, gcm, aes, false),
+        m(Compression::GZIP, gcm, xor, true),
+        m(Compression::ZSTD, None, aes, false),
+        m(Compression::ZSTD, gcm, aes, true),
+        m(Compression::None, gcm, xor, false),
+    ]);
+    for md in cases {
+        for block_size in [8191, 64000] {
+            let mut o = mode_options(md, &pkts, md.dek.map(|_| fixed.clone()));
+            o.block_size = block_size;
+            let mut w = PcapWriter::new(Vec::new(), o.clone()).unwrap();
+            let want_writes: Vec<_> = pkts.iter().map(|p| w.write_packet(p.0, p.1, &p.2, p.3).unwrap()).collect();
+            let (want, want_stats) = w.finish().unwrap();
+            // crashes before every 4th packet (two phases), and a few sparse ones (several per block)
+            // (encrypted: sparse only, every resume unwraps the DEK with PBKDF2)
+            let mut ats = vec![vec![0, 1, 2, 50, 51, 117, 159]];
+            if md.dek.is_none() {
+                ats.push((0..pkts.len()).step_by(4).collect());
+                ats.push((3..pkts.len()).step_by(4).collect());
+            }
+            for at in ats {
+                let (got, _, stats, writes) = write_resumed(o.clone(), &pkts, &at);
+                assert_eq!(stats, want_stats, "{:?} bs {block_size}", md.c);
+                assert_eq!(writes, want_writes, "{:?} bs {block_size}", md.c);
+                assert!(got == want, "{:?} bs {block_size}: resumed file differs ({} vs {} bytes)", md.c, got.len(), want.len());
+            }
+        }
+    }
 }
 
 fn parse_pcap(b: &[u8]) -> Vec<Vec<u8>> {
@@ -267,7 +351,7 @@ fn files_doc_fields() {
 
     // xor-2048 (writer-simple order: encoding, dek, kekId, dek*, packetPosEncoding, uncompressedBits,
     // compression, indexFilename) with localPcapIndex; no `iv`.
-    let md = Mode { name: "x", c: Compression::GZIP, dek: Some(DekEncoding::Aes256Gcm), cipher: DataCipher::Xor2048, short: false };
+    let md = Mode { name: "x", c: Compression::GZIP, dek: Some(DekEncoding::Aes256Gcm), cipher: DataCipher::Xor2048, short: false, resume: false };
     let (_, meta, _, _) = write_file_m(md, &pkts);
     let p2 = FileDocParams { packet_pos_encoding: Some("localIndex"), index_filename: Some("/data/n1-42.index"), ..p.clone() };
     let d = files_doc(&p2, &meta);
