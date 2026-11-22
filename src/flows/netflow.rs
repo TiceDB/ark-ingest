@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use super::{v4, FlowKind, FlowOptions, FlowRecord, FlowStats};
+use super::{FlowKind, FlowOptions, FlowRecord, FlowStats, v4};
 
 /// RFC 5103 reverse information elements enterprise number.
 const PEN_REVERSE: u32 = 29305;
@@ -290,6 +290,7 @@ impl NetflowDecoder {
         let mut o = 0;
         let mut ok = true;
         while b.len() - o >= min {
+            let start = o;
             let mut vals: Vec<(&TField, &[u8])> = Vec::with_capacity(t.fields.len());
             let mut bad = false;
             for f in &t.fields {
@@ -318,6 +319,12 @@ impl NetflowDecoder {
                 o += l;
             }
             if bad {
+                ok = false;
+                break;
+            }
+            if o == start {
+                // A template whose fields are all zero length (or variable length, all empty) describes
+                // records of no size: decoding them would never advance. Treat the rest as malformed.
                 ok = false;
                 break;
             }
