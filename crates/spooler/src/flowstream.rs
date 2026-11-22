@@ -9,8 +9,9 @@
 //!
 //! Template lifetime is the transport session, and exporters send templates only once on TCP/SCTP.
 //! So that every spooled file can be ingested on its own, the templates and options templates seen so
-//! far on a connection are replayed (as one extra IPFIX message per observation domain) at the start
-//! of every file after the first.
+//! far on a connection, plus the last options data set of each options template (sampling interval,
+//! systemInitTimeMilliseconds, ...), are replayed (as one extra IPFIX message per observation domain)
+//! at the start of every file after the first.
 
 use std::collections::BTreeMap;
 use std::io::{self, Read};
@@ -35,6 +36,8 @@ fn be16(b: &[u8], o: usize) -> u16 {
 #[derive(Default)]
 pub struct TplCache {
     recs: BTreeMap<(u32, u16, u16), Vec<u8>>,
+    /// Last options data set per (domain, options template id): sampling, systemInitTime, ...
+    opt_data: BTreeMap<(u32, u16), Vec<u8>>,
 }
 
 impl TplCache {
@@ -51,6 +54,9 @@ impl TplCache {
             if slen < 4 || o + slen > len {
                 return;
             }
+            if sid >= 256 && self.recs.contains_key(&(dom, 3, sid)) {
+                self.opt_data.insert((dom, sid), m[o..o + slen].to_vec());
+            }
             if sid == 2 || sid == 3 {
                 let set = &m[o + 4..o + slen];
                 let hl = if sid == 2 { 4 } else { 6 };
@@ -61,8 +67,12 @@ impl TplCache {
                         // withdrawal: one template, or all of this set type (tid == set id)
                         if tid == sid {
                             self.recs.retain(|k, _| !(k.0 == dom && k.1 == sid));
+                            if sid == 3 {
+                                self.opt_data.retain(|k, _| k.0 != dom);
+                            }
                         } else {
                             self.recs.remove(&(dom, sid, tid));
+                            self.opt_data.remove(&(dom, tid));
                         }
                         r += 4;
                         continue;
@@ -115,6 +125,11 @@ impl TplCache {
                     m.extend_from_slice(r);
                 }
             }
+            for (_, set) in self.opt_data.range((d, 0)..=(d, u16::MAX)) {
+                if m.len() + set.len() <= 65535 {
+                    m.extend_from_slice(set);
+                }
+            }
             let l = m.len() as u16;
             m[2..4].copy_from_slice(&l.to_be_bytes());
             if m.len() > 16 {
@@ -141,7 +156,6 @@ struct Conn {
     tsn: u32,
     ssn: BTreeMap<u16, u16>,
     tpl: TplCache,
-    files_seen: bool,
     pkt: Vec<u8>,
     rec: Vec<u8>,
 }
@@ -158,7 +172,6 @@ impl Conn {
             tsn: isn,
             ssn: BTreeMap::new(),
             tpl: TplCache::default(),
-            files_seen: false,
             pkt: Vec::new(),
             rec: Vec::new(),
         }
@@ -256,12 +269,9 @@ impl Conn {
             self.sp.finish()?;
             self.sp.hold = true;
             let r = (|| {
-                if self.files_seen {
-                    for t in self.tpl.replay((now_us() / 1_000_000) as u32) {
-                        self.put(0, &t)?;
-                    }
+                for t in self.tpl.replay((now_us() / 1_000_000) as u32) {
+                    self.put(0, &t)?;
                 }
-                self.files_seen = true;
                 self.put(sid, m)
             })();
             self.sp.hold = false;
