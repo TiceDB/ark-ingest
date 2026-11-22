@@ -1027,6 +1027,12 @@ impl PgCluster {
         self.write(name, id, |c| c.exec(&sql, &[Some(id), Some(json)])).map(|_| ())
     }
 
+    /// Insert a doc unless one with that id exists (a replayed lease keeps the existing files doc).
+    pub fn insert_new(&self, name: &str, id: &str, json: &str) -> Result<(), String> {
+        let sql = format!("INSERT INTO {} (id, doc) VALUES ($1, $2::jsonb) ON CONFLICT (id) DO NOTHING", self.table(name));
+        self.write(name, id, |c| c.exec(&sql, &[Some(id), Some(json)])).map(|_| ())
+    }
+
     /// PG_OP_UPDATE: shallow merge of `json` (an object) into the doc.
     pub fn update(&self, name: &str, id: &str, json: &str) -> Result<(), String> {
         let sql = format!("UPDATE {} SET doc = doc || $2::jsonb, version = version + 1 WHERE id = $1", self.table(name));

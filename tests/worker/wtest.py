@@ -6,6 +6,11 @@ coordinator and `ark-ingest worker` processes.
 
 Every test uses its own Postgres schema (wk_<name>) and its own ES prefix (initialised with db.pl,
 deleted by exact index name afterwards unless --keep). Data and logs: /var/tmp/ark-wtest/.
+
+The pg* tests (pgsplit, pgpart, pgchaos) run the Arkime 7 layout: the cluster db (files, stats, dstats,
+fields, sequence) in Postgres (PG_CLUSTER_URL, tables <prefix>_*, dropped afterwards), the sessions in ES
+initialised with the dev7 db.pl (ARKIME7_DIR, schema 90), inputs partly multi-section pcapng kept in place
+with one files doc per section.
 """
 import argparse, glob, hashlib, json, os, random, shutil, signal, socket, subprocess, sys, time
 import requests
@@ -16,6 +21,8 @@ COORD = os.environ.get('ARK_COORDINATOR', f'{REPO}/crates/coordinator/target/rel
 ES = os.environ.get('ES_URL', 'http://localhost:9200')
 PG = os.environ.get('PG_URL', 'postgres://arkingest:arkingest@localhost/arkingest')
 ARKIME = os.environ.get('ARKIME_DIR', '/home/ubuntu/arkime')
+ARKIME7 = os.environ.get('ARKIME7_DIR', '/home/ubuntu/arkime-dev7')
+PG_CLUSTER = os.environ.get('PG_CLUSTER_URL', PG)
 WORK = os.environ.get('WTEST_DIR', '/var/tmp/ark-wtest')
 DATA = f'{WORK}/data'
 MK = f'{REPO}/tests/worker/mkdata.py'
@@ -41,11 +48,11 @@ def sh(*cmd, **kw):
 
 # ----------------------------------------------------------------------------------- ES
 
-def es_prefix_init(prefix):
+def es_prefix_init(prefix, arkime=None):
     """db.pl init for <prefix>_ (wipes that prefix only)."""
     es_prefix_delete(prefix)
     for attempt in range(4):
-        r = subprocess.run(f'cd {ARKIME}/db && echo INIT | perl db.pl --prefix {prefix} {ES} init', shell=True,
+        r = subprocess.run(f'cd {arkime or ARKIME}/db && echo INIT | perl db.pl --prefix {prefix} {ES} init', shell=True,
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         if r.returncode == 0:
             return
@@ -111,6 +118,113 @@ def es_files(prefix):
     return {(h['_source']['node'], h['_source']['num']): h['_source'] for h in r.get('hits', {}).get('hits', [])}
 
 
+# ------------------------------------------------------------------- Postgres cluster db
+
+def pg_q(sql):
+    return subprocess.run(['psql', PG_CLUSTER, '-qAt', '-c', sql], check=True, stdout=subprocess.PIPE, text=True).stdout
+
+
+def pg_cluster_drop(prefix):
+    assert prefix.isalnum()
+    for t in pg_q(f"SELECT tablename FROM pg_tables WHERE schemaname = current_schema() AND left(tablename, {len(prefix) + 1}) = '{prefix}_'").split():
+        pg_q(f'DROP TABLE IF EXISTS "{t}"')
+
+
+def pg_files(prefix):
+    """(node, num) -> files doc; a pcapng section's name gets '#<first IDB offset>' (section identity)."""
+    out = {}
+    for line in pg_q(f'SELECT doc::text FROM {prefix}_files').splitlines():
+        d = json.loads(line)
+        out[(d['node'], d['num'])] = d
+    return out
+
+
+def section_named(files):
+    out = {}
+    for k, d in files.items():
+        d = dict(d)
+        if d.get('interfaceOffsets'):
+            d['name'] = f"{d['name']}#{d['interfaceOffsets'][0]}"
+        out[k] = d
+    return out
+
+
+def pg_sequences(prefix):
+    return {l.split('|')[0]: int(l.split('|')[1]) for l in pg_q(f"SELECT id, doc->>'seq' FROM {prefix}_sequence").splitlines()}
+
+
+def norm_files(files):
+    """Files docs without the numbers and wall-clock times: sorted canonical JSON."""
+    out = []
+    for d in files.values():
+        d = dict(d)
+        for k in ('num', 'startTimestamp', 'finishTimestamp'):
+            d.pop(k, None)
+        out.append(json.dumps(d, sort_keys=True))
+    return sorted(out)
+
+
+def pg_consistency(env, prefix, sections):
+    """The Postgres files docs and sequence against the ledger, the input files and the sessions:
+    every leased file has its files docs (one per pcapng section, `sections` of them), closed, with the
+    ledger's number on the first; per-file packets add up; numbers are unique and below the node's
+    sequence; every session's fileId has a files doc and its first packet position is a packet block
+    inside that doc's section. Returns a list of problems."""
+    import struct
+    bad = []
+    files = pg_files(prefix)
+    seqs = pg_sequences(prefix)
+    by_name = {}
+    for (node, num), d in files.items():
+        by_name.setdefault((node, d['name']), []).append(d)
+        if 'finishTimestamp' not in d:
+            bad.append(f'{node}-{num} not closed')
+        if num > seqs.get(f'fn-{node}', 0):
+            bad.append(f'{node}-{num} above sequence {seqs.get(f"fn-{node}")}')
+    for f in env.files():
+        if f['status'] != 'done':
+            continue
+        docs = [d for (n, name), ds in by_name.items() if name == f['path'] for d in ds]
+        want = sections if f['path'].endswith('.pcapng') else 1
+        if len(docs) != want:
+            bad.append(f"{f['path']}: {len(docs)} files docs, want {want}")
+            continue
+        docs.sort(key=lambda d: (d.get('interfaceOffsets') or [0])[0])
+        if docs[0]['num'] != f.get('arkime_file_num'):
+            bad.append(f"{f['path']}: ledger num {f.get('arkime_file_num')} != first files doc {docs[0]['num']}")
+        if sum(d.get('packets', 0) for d in docs) != f.get('packets'):
+            bad.append(f"{f['path']}: files docs packets {sum(d.get('packets', 0) for d in docs)} != ledger {f.get('packets')}")
+        if want > 1 and any(not d.get('interfaceOffsets') for d in docs):
+            bad.append(f"{f['path']}: section without interfaceOffsets")
+    nums = {}
+    for (node, num), d in files.items():
+        nums.setdefault(node, []).append(num)
+    blocks = {}
+    for s in es_docs(prefix).values():
+        node = s['node']
+        fids = s.get('fileId', [])
+        for n in fids:
+            if (node, n) not in files:
+                bad.append(f'session file {node}-{n} has no files doc')
+        if not fids or (node, fids[0]) not in files:
+            continue
+        d = files[(node, fids[0])]
+        pos = next((p for p in s.get('packetPos', []) if p >= 0), None)
+        if pos is None or not d['name'].endswith('.pcapng'):
+            continue
+        sib = sorted(o['interfaceOffsets'][0] for o in files.values() if o['name'] == d['name'] and o['node'] == node)
+        lo = d['interfaceOffsets'][0]
+        hi = min([o for o in sib if o > lo], default=1 << 62)
+        if not (lo < pos < hi):
+            bad.append(f"{s.get('rootId') or ''} pos {pos} outside its section [{lo}, {hi}) of {d['name']}")
+        if d['name'] not in blocks:
+            blocks[d['name']] = open(d['name'], 'rb').read()
+        b = blocks[d['name']]
+        if struct.unpack('<I', b[pos:pos + 4])[0] != 6:
+            bad.append(f"pos {pos} of {d['name']} is not a packet block")
+    return bad
+
+
 def norm_full(docs, files):
     """_id -> canonical _source: @timestamp blanked, fileId numbers replaced by file basenames."""
     out = {}
@@ -154,8 +268,8 @@ def diff_multisets(a, b, n=2):
 class Env:
     """A coordinator (own Postgres schema, own ES prefix) plus workers."""
 
-    def __init__(self, name, prefix, ttl=4, maxwait=None, init_es=True, extra_cfg='', coord_extra=None, base_ini=None):
-        self.name, self.prefix = name, prefix
+    def __init__(self, name, prefix, ttl=4, maxwait=None, init_es=True, extra_cfg='', coord_extra=None, base_ini=None, pg=False):
+        self.name, self.prefix, self.pg = name, prefix, pg
         self.dir = f'{WORK}/{name}'
         shutil.rmtree(self.dir, ignore_errors=True)
         for d in ('ckpt', 'spill', 'logs', 'dead', 'in'):
@@ -164,7 +278,11 @@ class Env:
         subprocess.run(['psql', PG, '-qc', f'DROP SCHEMA IF EXISTS "{self.schema}" CASCADE'], check=True,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if init_es:
-            es_prefix_init(prefix)
+            es_prefix_init(prefix, ARKIME7 if pg else None)
+        if pg:
+            pg_cluster_drop(prefix)
+            # Arkime 7: cluster db in Postgres, sessions in ES
+            extra_cfg = f'dbUrl={PG_CLUSTER}\nsessionsDbUrl={ES}\n' + extra_cfg
         self.port = free_port()
         self.url = f'http://127.0.0.1:{self.port}'
         mw = maxwait or {'defaultSeconds': 3600, 'minSeconds': 900}
@@ -272,6 +390,8 @@ class Env:
         self.stop()
         if not KEEP:
             es_prefix_delete(self.prefix)
+            if self.pg:
+                pg_cluster_drop(self.prefix)
             subprocess.run(['psql', PG, '-qc', f'DROP SCHEMA IF EXISTS "{self.schema}" CASCADE'],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
@@ -912,11 +1032,11 @@ def test_wise():
                 e.cleanup()
 
 
-def part_run(name, prefix, k, streams_files, kill=False, extra_cfg='timeoutMode=exact\nmaxStreams=16000000\n', workers=2):
+def part_run(name, prefix, k, streams_files, kill=False, extra_cfg='timeoutMode=exact\nmaxStreams=16000000\n', workers=2, pg=False):
     """One env, every interface with `partitions: k`; optional kill -9 of a partition worker."""
     ifaces = [i for i, _ in streams_files]
     pol = {i: {'policies': {'partitions': k}} for i in ifaces}
-    env = Env(name, prefix, ttl=3, extra_cfg=extra_cfg, coord_extra={'interfaces': pol})
+    env = Env(name, prefix, ttl=3, extra_cfg=extra_cfg, coord_extra={'interfaces': pol}, pg=pg)
     for iface, files in streams_files:
         for i, p in enumerate(files):
             env.submit(iface, p, final=i == len(files) - 1)
@@ -937,8 +1057,8 @@ def part_run(name, prefix, k, streams_files, kill=False, extra_cfg='timeoutMode=
             time.sleep(rnd.uniform(0, 1.0))
             env.start_worker(victim, *opts, streams=2)
     env.wait_idle(ifaces, timeout=1200)
-    docs = norm_full(es_docs(prefix), es_files(prefix))
-    files = es_files(prefix)
+    files = section_named(pg_files(prefix)) if pg else es_files(prefix)
+    docs = norm_full(es_docs(prefix), files)
     parts = sum(1 for l in open(f'{env.dir}/logs/w0.log') if ' partition ' in l and 'INFO - lease' in l)
     return env, docs, files, kills, parts
 
@@ -1160,9 +1280,140 @@ def record_at(data, fdoc, pos):
     return b[off:off + 16 + caplen]
 
 
+# ------------------------------------------------------------- Arkime 7: Postgres cluster db
+
+NG_SECTIONS = 3
+
+
+def pg_inputs():
+    """Classic pcap parts and multi-section pcapng parts (NG_SECTIONS sections each)."""
+    mash, mixed = inputs()
+    d = f'{DATA}/pg'
+    if not os.path.exists(f'{d}/n02.pcapng'):
+        os.makedirs(d, exist_ok=True)
+        sh(sys.executable, MK, 'ngsplit', mixed, f'{d}/n', '3', str(NG_SECTIONS))
+        sh(sys.executable, MK, 'split', mash, f'{d}/c', '2')
+        sh(sys.executable, MK, 'ngsplit', mash, f'{d}/g', '2', str(NG_SECTIONS))
+    return (mash, mixed, sorted(glob.glob(f'{d}/n*.pcapng')), sorted(glob.glob(f'{d}/c*.pcap')),
+            sorted(glob.glob(f'{d}/g*.pcapng')))
+
+
+def test_pg_split():
+    """Postgres cluster db: split invariance with multi-section pcapng in place (== the unsplit classic
+    pcap by session content), one files doc per section, Postgres files docs / sequence consistent."""
+    mash, mixed, nfiles, cfiles, gfiles = pg_inputs()
+    env = Env('pgsplit', 'wkpgsplit', pg=True)
+    try:
+        ok = True
+        wants = {}
+        for src, tag, parts in ((mixed, 'mixed', nfiles), (mash, 'mash', gfiles), (mash, 'mashc', cfiles)):
+            if src not in wants:  # the same whole file again would be a duplicate
+                run_single(env, f'{tag}-whole', [src])
+                wants[src] = norm_content(es_docs('wkpgsplit', f'if-{tag}-whole'))
+            want = wants[src]
+            run_single(env, f'{tag}-split', parts, worker_opts=('--max-files', '1'))
+            got = norm_content(es_docs('wkpgsplit', f'if-{tag}-split'))
+            a, b = diff_multisets(want, got)
+            ok &= check(f'pgsplit/{tag}', a == 0 and b == 0 and len(want) > 0, f'{len(want)} sessions, only-whole={a} only-split={b}')
+        bad = pg_consistency(env, 'wkpgsplit', NG_SECTIONS)
+        nfd = len(pg_files('wkpgsplit'))
+        ok &= check('pgsplit/files', not bad and nfd == 2 + len(cfiles) + NG_SECTIONS * (len(nfiles) + len(gfiles)),
+                    f'{nfd} files docs, problems={bad[:5]}')
+        led = ledger_ok(env)
+        ok &= check('pgsplit/ledger', not led and env.deadletters() == 0, f'bad={led} dead={env.deadletters()}')
+        return ok
+    finally:
+        env.cleanup()
+
+
+def test_pg_part():
+    """Postgres cluster db, hash-partitioned streams (K=2 with kill -9) == K=1: sessions by _id and
+    _source, files docs (per section) with the summed session counters written by the worker."""
+    _, _, nfiles, cfiles, _ = pg_inputs()
+    streams = [('qn', nfiles), ('qc', cfiles)]
+    env1, want, files1, _, _ = part_run('pgpart1', 'wkpgpart1', 1, streams, pg=True)
+    env1.cleanup()
+    env, got, files, kills, _ = part_run('pgpart2', 'wkpgpart2', 2, streams, kill=True, pg=True)
+    try:
+        diff = [i for i in want if i in got and want[i] != got[i]]
+        ok = check('pgpart/K2/kill', set(want) == set(got) and not diff and not ledger_ok(env, allowed=('done',)) and env.deadletters() == 0,
+                   f'docs K1={len(want)} K2={len(got)} missing={len(set(want) - set(got))} extra={len(set(got) - set(want))} '
+                   f'differing={len(diff)} kills={kills}')
+        f1, f2 = norm_files(files1), norm_files(files)
+        a, b = diff_multisets(f1, f2)
+        ok &= check('pgpart/K2/files', a == 0 and b == 0 and len(f1) == len(nfiles) * NG_SECTIONS + len(cfiles),
+                    f'{len(f2)} files docs (K1 {len(f1)}) only-K1={a} only-K2={b}')
+        bad = pg_consistency(env, 'wkpgpart2', NG_SECTIONS)
+        ok &= check('pgpart/consistency', not bad, f'problems={bad[:5]}')
+        return ok
+    finally:
+        env.cleanup()
+
+
+def test_pg_chaos(kills=20):
+    """Postgres cluster db: kill -9 the worker at random points; sessions (fileId/packetPos resolved
+    through the Postgres files docs, per section) and files docs == a clean run; consistent."""
+    _, _, _, cfiles, gfiles = pg_inputs()
+    d = f'{DATA}/pg'
+    if not os.path.exists(f'{d}/b03.pcapng'):
+        big = data('mixed60.pcap', 'slice', '/home/ubuntu/bench-data/mixed.pcap', f'{DATA}/mixed60.pcap', '60')
+        sh(sys.executable, MK, 'ngsplit', big, f'{d}/b', '4', str(NG_SECTIONS))
+    bfiles = sorted(glob.glob(f'{d}/b*.pcapng'))
+    streams = [('xb', bfiles), ('xc', cfiles), ('xg', gfiles)]
+    ifaces = [s for s, _ in streams]
+    clean = Env('pgclean', 'wkpgclean', pg=True)
+    env = Env('pgchaos', 'wkpgchaos', ttl=3, pg=True)
+    try:
+        for e in (clean, env):
+            for iface, files in streams:
+                for i, p in enumerate(files):
+                    e.submit(iface, p, final=i == len(files) - 1)
+        clean.start_worker('clean', '--max-files', '1', streams=2)
+        clean.wait_idle(ifaces)
+        cfiles_docs = section_named(pg_files('wkpgclean'))
+        want = norm_full(es_docs('wkpgclean'), cfiles_docs)
+        rnd = random.Random(7)
+        n = 0
+        opts = ('--max-files', '1', '-o', 'checkpointEvery=0.3')
+        while not env.idle(ifaces):
+            env.start_worker('chaos', *opts, streams=2)
+            if n >= kills:
+                break
+            t0 = time.time()
+            limit = rnd.uniform(0.3, 3.0)
+            while time.time() - t0 < limit and env.workers['chaos'].poll() is None:
+                time.sleep(0.02)
+            env.kill('chaos')
+            n += 1
+            time.sleep(rnd.uniform(0, 1.0))
+        env.wait_idle(ifaces, timeout=900)
+        xfiles = section_named(pg_files('wkpgchaos'))
+        got = norm_full(es_docs('wkpgchaos'), xfiles)
+        diff = [i for i in want if i in got and want[i] != got[i]]
+        for i in diff[:2]:
+            a, b = json.loads(want[i]), json.loads(got[i])
+            for k in set(a) | set(b):
+                if a.get(k) != b.get(k):
+                    log(f'  {i} {k}: want={str(a.get(k))[:200]} got={str(b.get(k))[:200]}')
+        ok = check('pgchaos/state', set(want) == set(got) and not diff,
+                   f'kills={n} docs want={len(want)} got={len(got)} missing={len(set(want) - set(got))} '
+                   f'extra={len(set(got) - set(want))} differing={len(diff)}')
+        a, b = diff_multisets(norm_files(cfiles_docs), norm_files(xfiles))
+        ok &= check('pgchaos/files', a == 0 and b == 0, f'{len(xfiles)} files docs (clean {len(cfiles_docs)}) only-clean={a} only-chaos={b}')
+        bad = pg_consistency(env, 'wkpgchaos', NG_SECTIONS) + pg_consistency(clean, 'wkpgclean', NG_SECTIONS)
+        ok &= check('pgchaos/consistency', not bad, f'problems={bad[:5]}')
+        led = ledger_ok(env, allowed=('done',))
+        ok &= check('pgchaos/ledger', not led and env.deadletters() == 0, f'bad={led} dead={env.deadletters()}')
+        return ok
+    finally:
+        env.cleanup()
+        clean.cleanup()
+
+
 TESTS = {'partition': test_partition, 'rewritechaos': test_rewrite_chaos, 'split': test_split, 'chaos': test_chaos, 'dups': test_dups, 'overlap': test_overlap,
          'finalize': test_finalize, 'multi': test_multi, 'late': test_late, 'drafts': test_drafts,
-         'sigterm': test_sigterm, 'grouped': test_grouped, 'budget': test_budget, 'wise': test_wise}
+         'sigterm': test_sigterm, 'grouped': test_grouped, 'budget': test_budget, 'wise': test_wise,
+         'pgsplit': test_pg_split, 'pgpart': test_pg_part, 'pgchaos': test_pg_chaos}
 
 
 def main():

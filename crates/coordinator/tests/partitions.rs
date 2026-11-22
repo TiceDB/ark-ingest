@@ -37,6 +37,7 @@ fn creq(generation: i64, part: i32, files: Vec<FileResult>, state: &str, ck: &st
         deadletters: vec![],
         wise_retry: vec![],
         partition: Some(part),
+        cluster_db: None,
     }
 }
 

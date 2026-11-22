@@ -25,6 +25,7 @@ use crate::esout::FilesTable;
 use crate::esout::{self, EsClient, EsOptions, InputFile, LiveCounters, StatsThread};
 use crate::json::js0n_str;
 use crate::packet::Packet;
+use crate::reader;
 use crate::writer::{self, Storage};
 
 /// Worker-wide context shared by all lease threads.
@@ -380,12 +381,7 @@ fn create_files_doc(
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
     let first_ms = (ts_sec as u64).wrapping_mul(1000).wrapping_add(ts_usec as u64 / 1000);
     b.extend_from_slice(format!(", \"startTimestamp\":{now}, \"firstTimestamp\":{first_ms}}}").as_bytes());
-    let key = format!("/{}files/_create/{}-{num}?refresh=true", es.opt.prefix, enc(&es.opt.node));
-    let r = es.csink().request_raw("PUT", &key, &b).map_err(|e| format!("create file {name}: {e}"))?;
-    if !(200..300).contains(&r.status) && r.status != 409 {
-        return Err(format!("couldn't create files doc for {name}: HTTP {} {}", r.status, r.body));
-    }
-    Ok(())
+    es.create_files_doc_new(num, &b).map_err(|e| format!("{name}: {e}"))
 }
 
 fn enc(s: &str) -> String {
@@ -473,8 +469,8 @@ impl<'a> Run<'a> {
         let (_, cfg) = stream_config(ctx, lease, false)?;
         let pol = Pol::new(&cfg, &lease.policies)?;
         let es = Arc::new(EsClient::new(&cfg, EsOptions::from_config(&cfg))?);
-        if es.pg.is_some() {
-            return Err("the worker needs an Elasticsearch cluster db, not a Postgres dbUrl".into());
+        if es.docs.is_some() && (pol.drafts.is_some() || lease.kind == "reparse") {
+            return Err("drafts and re-parse leases need Elasticsearch sessions (sessionsDbUrl is not Elasticsearch)".into());
         }
         es.check_db()?;
         es.seed_sequence()?;
@@ -881,32 +877,19 @@ impl<'a> Run<'a> {
             return Ok(());
         }
         let node = self.es.opt.node.clone();
-        let ids: Vec<String> = nums.iter().map(|n| format!("{node}-{n}")).collect();
-        let r = self
-            .es
-            .csink()
-            .request_json("POST", &format!("/{}files/_mget", self.es.opt.prefix), Some(&json!({"ids": ids})))
-            .map_err(|e| format!("files _mget: {e}"))?;
-        if !(200..300).contains(&r.status) {
-            return Err(format!("files _mget: HTTP {} {}", r.status, r.body));
-        }
-        for d in r.body["docs"].as_array().into_iter().flatten() {
-            let src = &d["_source"];
-            if d["found"] != json!(true) || !src["finishTimestamp"].is_null() || src["node"] != json!(node) {
+        for n in nums {
+            let id = format!("{node}-{n}");
+            let Some(src) = self.es.get_files_doc(&id)? else { continue };
+            if !src["finishTimestamp"].is_null() || src["node"] != json!(node) {
                 continue;
             }
-            let (Some(id), Some(name)) = (d["_id"].as_str(), src["name"].as_str()) else { continue };
+            let Some(name) = src["name"].as_str() else { continue };
             match std::fs::remove_file(name) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(format!("removing partial output {name}: {e}")),
             }
-            let dr = self.es.csink().request_raw("DELETE", &format!("/{}files/_doc/{}?refresh=true", self.es.opt.prefix, enc(id)), b"");
-            match dr {
-                Ok(x) if (200..300).contains(&x.status) || x.status == 404 => {}
-                Ok(x) => return Err(format!("deleting files doc {id}: HTTP {}", x.status)),
-                Err(e) => return Err(format!("deleting files doc {id}: {e}")),
-            }
+            self.es.delete_files_doc(&id)?;
             self.ctx.metrics.event("arkworker_partial_outputs_removed_total", "");
             eprintln!("INFO - {}: removed partial rewritten output {name} ({id}) of an earlier attempt", self.lease.stream);
         }
@@ -941,6 +924,24 @@ impl<'a> Run<'a> {
         }
         let n = self.es.next_file_num().map_err(Stop::Error)?;
         match self.ctx.coord.file_num(&self.lease.stream, self.lease.generation, self.part_idx, f.file_id, None, n as i64) {
+            Ok(v) => Ok(v as u32),
+            Err(CoordError::Stale(_)) => {
+                self.fenced.store(true, Relaxed);
+                Err(Stop::Fenced)
+            }
+            Err(e) => Err(Stop::Error(e.to_string())),
+        }
+    }
+
+    /// The Arkime file number of pcapng section `k` (> 0) of a leased file: a keyed number (`sec<k>`)
+    /// recorded with the coordinator before use, shared by the partitions.
+    fn section_num(&self, f: &LeaseFile, k: usize) -> Result<u32, Stop> {
+        let key = format!("sec{k}");
+        if let Some(n) = f.nums.get(&key) {
+            return Ok(*n as u32);
+        }
+        let n = self.es.next_file_num().map_err(Stop::Error)?;
+        match self.ctx.coord.file_num(&self.lease.stream, self.lease.generation, self.part_idx, f.file_id, Some(&key), n as i64) {
             Ok(v) => Ok(v as u32),
             Err(CoordError::Stale(_)) => {
                 self.fenced.store(true, Relaxed);
@@ -998,54 +999,77 @@ impl<'a> Run<'a> {
         });
         let prog: HashMap<i64, FileProg> = self.st.progress.iter().map(|p| (p.file_id, p.clone())).collect();
         let mut inputs = vec![];
+        let mut sections: HashMap<u32, Vec<reader::NgSection>> = HashMap::new();
         let storage = self.storage.clone().unwrap();
         for f in g {
-            let (idx, skip) = match (resume, prog.get(&f.file_id)) {
+            // Arkime 7: a multi-section pcapng in place is one files doc (engine file index) per section
+            let (idx, skip, secs) = match (resume, prog.get(&f.file_id)) {
                 (true, Some(p)) => {
-                    let (info, _) = writer::sniff_input_arkime7(&f.path, self.es.arkime7_files());
+                    let (info, secs) = writer::sniff_input_sections(&f.path, self.es.arkime7_files());
                     self.alloc.lock().unwrap().insert(p.idx, (f.file_id, f.nums.clone()));
-                    storage.set_input(p.idx, info);
-                    (p.idx, p.records)
+                    let rewritten = storage.set_input(p.idx, info);
+                    let secs = if rewritten || secs.len() < 2 { vec![] } else { secs };
+                    for k in 1..secs.len() {
+                        storage.set_input(p.idx + k as u32, info);
+                    }
+                    (p.idx, p.records, secs)
                 }
                 _ => {
                     let size = std::fs::metadata(&f.path).map(|m| m.len()).unwrap_or(f.size as u64);
                     let prov = esout::quick_fingerprint(&f.path).map_err(|e| Stop::Error(format!("{}: {e}", f.path)))?;
                     let e = self.engine.as_mut().unwrap();
                     let idx = e.provenance.read().unwrap().len() as u32;
-                    e.add_provenance(prov);
                     self.alloc.lock().unwrap().insert(idx, (f.file_id, f.nums.clone()));
-                    let (info, offs) = writer::sniff_input_arkime7(&f.path, self.es.arkime7_files());
+                    let (info, secs) = writer::sniff_input_sections(&f.path, self.es.arkime7_files());
                     let rewritten = storage.set_input(idx, info);
-                    // rewritten inputs: every output gets a keyed number (the allocator), no files doc
-                    let num = if rewritten { 0 } else { self.file_num(f)? };
-                    {
-                        let mut t = self.files.lock().unwrap();
-                        if t.files.len() <= idx as usize {
-                            t.files.resize(idx as usize + 1, InputFile::default());
+                    let secs = if rewritten { vec![] } else { secs };
+                    let nslots = secs.len().max(1);
+                    for k in 0..nslots {
+                        e.add_provenance(prov);
+                        if k > 0 {
+                            storage.set_input(idx + k as u32, info);
                         }
-                        t.files[idx as usize] = InputFile { name: f.path.clone(), size, num, interface_offsets: offs.clone(), ..Default::default() };
                     }
-                    if !rewritten && !self.fenced.load(Relaxed) {
-                        // in place: the files doc names the input; created before any session refers to it
-                        let first = f.first_ts.unwrap_or(0);
-                        create_files_doc(
-                            &self.es,
-                            num,
-                            &f.path,
-                            size,
-                            first.div_euclid(1_000_000_000),
-                            first.rem_euclid(1_000_000_000) / 1000,
-                            offs.as_deref(),
-                        )
-                        .map_err(Stop::Error)?;
+                    let firsts = if nslots > 1 { reader::pcapng_section_first_ts(&f.path, &secs) } else { vec![] };
+                    for k in 0..nslots {
+                        // rewritten inputs: every output gets a keyed number (the allocator), no files doc
+                        let num = if rewritten {
+                            0
+                        } else if k == 0 {
+                            self.file_num(f)?
+                        } else {
+                            self.section_num(f, k)?
+                        };
+                        let offs = secs.get(k).map(|s| s.offsets.clone());
+                        {
+                            let mut t = self.files.lock().unwrap();
+                            let i = idx as usize + k;
+                            if t.files.len() <= i {
+                                t.files.resize(i + 1, InputFile::default());
+                            }
+                            t.files[i] = InputFile { name: f.path.clone(), size, num, interface_offsets: offs.clone(), ..Default::default() };
+                        }
+                        if !rewritten && !self.fenced.load(Relaxed) {
+                            // in place: the files doc names the input; created before any session refers to it
+                            let first = f.first_ts.unwrap_or(0);
+                            let (sec, usec) = match firsts.get(k).copied().flatten() {
+                                Some(t) if k > 0 => t,
+                                _ => (first.div_euclid(1_000_000_000), first.rem_euclid(1_000_000_000) / 1000),
+                            };
+                            create_files_doc(&self.es, num, &f.path, size, sec, usec, offs.as_deref()).map_err(Stop::Error)?;
+                        }
                     }
-                    (idx, 0)
+                    (idx, 0, if nslots > 1 { secs } else { vec![] })
                 }
             };
             let e = self.engine.as_ref().unwrap();
-            e.set_input_name(idx, &f.path);
-            let inp = Input::open(&f.path, f.file_id, idx, skip, e.cfg.read_truncated_packets, e.keep_oversize)
+            for k in 0..secs.len().max(1) {
+                e.set_input_name(idx + k as u32, &f.path);
+            }
+            let starts = secs.iter().map(|s| s.start).collect();
+            let inp = Input::open(&f.path, f.file_id, idx, skip, e.cfg.read_truncated_packets, e.keep_oversize, starts)
                 .map_err(|e| Stop::Error(format!("{}: {e}", f.path)))?;
+            sections.insert(idx, secs);
             inputs.push(inp);
         }
         // drop stale progress entries of this group; they are rewritten on the next checkpoint
@@ -1059,7 +1083,7 @@ impl<'a> Run<'a> {
         let mut n = 0u64;
         let tick_every = 256;
         while let Some((k, rec)) = merge.next() {
-            let idx = merge.inputs[k].idx;
+            let idx = merge.inputs[k].file_idx(rec.pos);
             let ts_ns = rec.ts_sec * 1_000_000_000 + rec.ts_usec * 1000;
             if ts_ns > self.st.max_ts_ns {
                 self.st.max_ts_ns = ts_ns;
@@ -1144,14 +1168,30 @@ impl<'a> Run<'a> {
             };
             let wf = self.files.lock().unwrap().files.get(inp.idx as usize).cloned().unwrap_or_default();
             let inplace = wf.num != 0 && wf.num != u32::MAX;
-            // partitions: partition 0 closes the shared in-place files doc; the coordinator sums
-            // the sessions counters of all partitions into it
-            if inplace
-                && self.part.is_none_or(|p| p.0 == 0)
-                && !self.fenced.load(Relaxed)
-                && let Err(e) = self.es.update_file(&wf, std::fs::metadata(&inp.path).map(|m| m.len()).unwrap_or(0), inp.records, inp.last_ts)
-            {
-                eprintln!("ERROR - {e}");
+            let secs = sections.get(&inp.idx).cloned().unwrap_or_default();
+            // the in-place files docs: one, or one per pcapng section (dev7 per-slot close updates)
+            let fsize = std::fs::metadata(&inp.path).map(|m| m.len()).unwrap_or(0);
+            let slots: Vec<(InputFile, u64, u64, Option<(i64, i64)>)> = if secs.len() > 1 {
+                let t = self.files.lock().unwrap();
+                reader::section_bytes(&secs, fsize)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(k, b)| {
+                        let (n, last) = inp.sections.get(k).copied().unwrap_or_default();
+                        (t.files.get(inp.idx as usize + k).cloned().unwrap_or_default(), b, n, last)
+                    })
+                    .collect()
+            } else {
+                vec![(wf.clone(), fsize, inp.records, inp.last_ts)]
+            };
+            // partitions: partition 0 closes the shared in-place files docs; the sessions counters of
+            // all partitions are summed when the batch is merged
+            if inplace && self.part.is_none_or(|p| p.0 == 0) && !self.fenced.load(Relaxed) {
+                for (sf, bytes, n, last) in &slots {
+                    if let Err(e) = self.es.update_file(sf, *bytes, *n, *last) {
+                        eprintln!("ERROR - {e}");
+                    }
+                }
             }
             let rewritten: Vec<Value> = outputs
                 .iter()
@@ -1174,7 +1214,9 @@ impl<'a> Run<'a> {
                 res["error"] = x.clone().into();
             }
             if inplace && self.part.is_some_and(|p| p.1 > 1) {
-                res["files_doc"] = json!({"num": wf.num, "started": wf.sessions_started, "present": wf.sessions_present});
+                let docs: Vec<Value> =
+                    slots.iter().map(|(sf, ..)| json!({"num": sf.num, "started": sf.sessions_started, "present": sf.sessions_present})).collect();
+                res["files_doc"] = if docs.len() == 1 { docs[0].clone() } else { docs.into() };
             }
             if let Some(t) = last_ts {
                 res["last_ts"] = t.into();
@@ -1365,11 +1407,23 @@ impl<'a> Run<'a> {
             "checkpoint_ref": ck_ref, "watermark": self.watermark(), "state": state, "deadletters": deadletters,
             "wise_retry": std::mem::take(&mut self.sink.wise_failed),
             "partition": self.part_idx,
+            "cluster_db": if self.es.pg.is_some() { "postgres" } else { "elasticsearch" },
         });
         let merged;
         match self.ctx.coord.complete(&self.lease.stream, &body) {
             Ok(v) => {
                 merged = self.part_idx.is_some() && v["partitions_pending"].as_i64() == Some(0);
+                // partitioned batch merged: the summed sessions counters of the in-place files docs
+                // (the coordinator writes them itself to an Elasticsearch cluster db)
+                if merged && self.es.pg.is_some() {
+                    for d in v["files_docs"].as_array().into_iter().flatten() {
+                        if let (Some(n), Some(a), Some(b)) = (d["num"].as_u64(), d["started"].as_i64(), d["present"].as_i64())
+                            && let Err(e) = self.es.set_files_doc_sessions(n as u32, a, b)
+                        {
+                            eprintln!("WARNING - files doc {n} session counters: {e}");
+                        }
+                    }
+                }
                 eprintln!(
                     "INFO - {}: batch complete ({} files, state {state}, {} docs emitted): {v}",
                     self.lease.stream,
