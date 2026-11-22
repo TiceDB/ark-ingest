@@ -1,0 +1,64 @@
+14:04:23 populating 3000 nodes
+14:06:51 populated {'stats': 3001, 'dstats': 2820, 'files': 72000, 'sessions3-*': 30000, 'dstatsraw': 1062960}
+OK vgux_dstats max_result_window=100000 (+ template vgux_dstats_scale)
+OK Parliament prefix vgux_parl_: vgux_parl_stats = vgux_stats filtered by {"terms":{"nodeName":["fleet"]}} (1 docs)
+14:06:57 PASS dstats Total deltaPackets 60s/24h: viewer 347481639751 == ES sum over 345712 per-interface docs 347481639751 (1385 fleet docs, 50 ms)
+14:06:57 PASS dstats Average deltaPackets 60s/24h: viewer 347481639751 == ES sum over 345712 per-interface docs 347481639751 (1385 fleet docs, 30 ms)
+14:06:57 PASS dstats fleet deltaPackets 60s/24h: viewer 347481639751 == ES sum over 345712 per-interface docs 347481639751 (1385 fleet docs, 33 ms)
+14:06:57 PASS dstats Total deltaBytes 60s/24h: viewer 191014192861885 == ES sum over 345712 per-interface docs 191014192861885 (1385 fleet docs, 30 ms)
+14:06:57 PASS dstats Average deltaBytes 60s/24h: viewer 191014192861885 == ES sum over 345712 per-interface docs 191014192861885 (1385 fleet docs, 28 ms)
+14:06:57 PASS dstats fleet deltaBytes 60s/24h: viewer 191014192861885 == ES sum over 345712 per-interface docs 191014192861885 (1385 fleet docs, 32 ms)
+14:06:57 PASS fleet docs 60s = per-interface sum: 347481639751 == 347481639751
+14:06:57 PASS dstats Total deltaPackets 600s/240h: viewer 719793885614 == ES sum over 717248 per-interface docs 719793885614 (1435 fleet docs, 29 ms)
+14:06:57 PASS dstats Average deltaPackets 600s/240h: viewer 719793885614 == ES sum over 717248 per-interface docs 719793885614 (1435 fleet docs, 28 ms)
+14:06:57 PASS dstats fleet deltaPackets 600s/240h: viewer 719793885614 == ES sum over 717248 per-interface docs 719793885614 (1435 fleet docs, 32 ms)
+14:06:57 PASS dstats Total deltaBytes 600s/240h: viewer 395684830686162 == ES sum over 717248 per-interface docs 395684830686162 (1435 fleet docs, 26 ms)
+14:06:57 PASS dstats Average deltaBytes 600s/240h: viewer 395684830686162 == ES sum over 717248 per-interface docs 395684830686162 (1435 fleet docs, 24 ms)
+14:06:57 PASS dstats fleet deltaBytes 600s/240h: viewer 395684830686162 == ES sum over 717248 per-interface docs 395684830686162 (1435 fleet docs, 40 ms)
+14:06:57 PASS fleet docs 600s = per-interface sum: 719793885614 == 719793885614
+14:06:58 PASS retention column: 1000 of 3001 rows have retention (files terms agg size 1000: at most 1000 nodes, first ['if-ux0001'] last ['if-ux2995']), 235 ms
+14:06:58 PASS Capture Graphs fleet row: filter fleet$ -> ['fleet']
+14:06:58 PASS main viewer /api/parliament (stock cap): 1000 of 3001 stats docs
+14:06:58 PASS Parliament viewer /api/parliament: nodes=['fleet'] recordsTotal=1 esNodes=1 deltaPacketsPerSec=990017 (13 ms)
+  vgux_vg0_: 749 nodes
+  vgux_vg1_: 749 nodes
+  vgux_vg2_: 752 nodes
+  vgux_vg3_: 751 nodes
+OK 3001 nodes in 4 groups of <= 1000, Parliament parliament group "ark-ingest nodes" (http://127.0.0.1:813{N}), env files in /var/tmp/ark-ux/vguxgroups
+  vgux_vg0_: 749 nodes
+  vgux_vg1_: 749 nodes
+  vgux_vg2_: 752 nodes
+  vgux_vg3_: 751 nodes
+OK 3001 nodes in 4 groups of <= 1000, Parliament parliament group "ark-ingest nodes" (http://127.0.0.1:813{N}), env files in /var/tmp/ark-ux/vguxgroups
+14:07:07 PASS vg0 /api/parliament complete: 749 rows == recordsTotal 749 <= 1000 (37 ms)
+14:07:07 PASS vg0 retention column: 749 of 749 interface rows have retention > 0 (missing []), 125 ms
+14:07:07 PASS vg1 /api/parliament complete: 749 rows == recordsTotal 749 <= 1000 (36 ms)
+14:07:07 PASS vg1 retention column: 749 of 749 interface rows have retention > 0 (missing []), 133 ms
+14:07:07 PASS vg2 /api/parliament complete: 752 rows == recordsTotal 752 <= 1000 (37 ms)
+14:07:07 PASS vg2 retention column: 751 of 751 interface rows have retention > 0 (missing []), 124 ms
+14:07:07 PASS vg3 /api/parliament complete: 751 rows == recordsTotal 751 <= 1000 (35 ms)
+14:07:08 PASS vg3 retention column: 751 of 751 interface rows have retention > 0 (missing []), 124 ms
+14:07:08 PASS groups partition all stats docs: 3001 distinct nodes over 4 group viewers == 3001 stats docs, 0 in more than one group
+14:07:18 PASS Parliament clusters: 4 clusters ['ark-ingest nodes 0', 'ark-ingest nodes 1', 'ark-ingest nodes 2', 'ark-ingest nodes 3']
+14:07:18 PASS Parliament current nodes (arkimeNodes): sum arkimeNodes 151 == 151 stats docs updated in the last 1800 s (per cluster [24, 46, 46, 35])
+14:07:18 PASS Parliament outOfDate issues: 2850 outOfDate issues == 2850 older stats docs; current + outOfDate = 3001 of 3001 nodes
+14:07:18 PASS Parliament deltaBPS: sum over clusters 1619379421588 == sum over all 3001 stats docs 1619379421588
+14:07:18   vg0 /api/parliament                            37 ms
+14:07:18   vg0 /api/stats length 5000                    125 ms
+14:07:18   vg1 /api/parliament                            36 ms
+14:07:18   vg1 /api/stats length 5000                    133 ms
+14:07:18   vg2 /api/parliament                            37 ms
+14:07:18   vg2 /api/stats length 5000                    124 ms
+14:07:18   vg3 /api/parliament                            35 ms
+14:07:18   vg3 /api/stats length 5000                    124 ms
+14:07:18   parliament /api/parliament/stats              492 ms
+14:07:18   parliament /api/issues                         49 ms
+14:07:19 PASS main viewer sessions: recordsFiltered=30000 (39 ms), spiview node values=3000 (36 ms)
+14:07:44 PASS ark-ingest writers: 41700 packets read by 12 processes; fleet dstats sums {1: 41700, 60: 41700} over {1: 19, 60: 1} docs; locked files=0
+14:07:47 ark-ux-viewer-8125 log: 0 error lines
+14:07:47 ark-ux-viewer-8126 log: 0 error lines
+14:07:47 ark-ux-viewer-8130 log: 0 error lines
+14:07:47 ark-ux-viewer-8131 log: 0 error lines
+14:07:47 ark-ux-viewer-8132 log: 0 error lines
+14:07:48 ark-ux-viewer-8133 log: 0 error lines
+EXIT 0

@@ -31,7 +31,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 ARKIME = os.environ.get('ARKIME_DIR', '/home/ubuntu/arkime')
 BIN = os.environ.get('ARK_INGEST', f'{REPO}/target/release/ark-ingest')
 VIEWER_IMAGE = os.environ.get('VIEWER_IMAGE', 'arkime-viewer:latest')
-PARLIAMENT_IMAGE = os.environ.get('PARLIAMENT_IMAGE', 'arkime-parliament:latest')
+NODE = os.environ.get('NODE', '/home/ubuntu/node22/bin/node')
 AUTH = HTTPDigestAuth('admin', 'admin')
 
 
@@ -353,24 +353,27 @@ def measure_scale(url, purl, nodes, now):
 
 
 def start_parliament(es, prefix, port, d):
-    """stock Parliament (users + its config doc <prefix>parliament/parliament in the same ES)"""
+    """stock Parliament from the Arkime checkout (ARKIME_DIR, NODE): the 6.0 image rewrites the whole issues
+    file on every setIssue (fixed in Arkime 6.9.0, #4325) and stalls for minutes with 3000 outOfDate issues.
+    Users + its config doc <prefix>parliament/parliament live in the same ES."""
     os.makedirs(d, exist_ok=True)
     with open(f'{d}/parliament.ini', 'w') as f:
         f.write(f'[parliament]\nusersElasticsearch={es}\nusersPrefix={prefix}_\nauthMode=digest\npasswordSecret=uxtest\n'
-                f'port={port}\nparliamentHost=127.0.0.1\n')
-    name = f'ark-ux-parliament-{port}'
-    subprocess.run(['sudo', 'docker', 'rm', '-f', name], capture_output=True)
-    subprocess.run(['sudo', 'docker', 'run', '-d', '--name', name, '--network', 'host', '-v', f'{d}/parliament.ini:/opt/arkime/etc/parliament.ini:ro',
-                    PARLIAMENT_IMAGE, '/opt/arkime/bin/docker.sh', 'parliament'], check=True, capture_output=True)
+                f'port={port}\nparliamentHost=127.0.0.1\nfile={d}/parliament.json\n')
+    if os.path.exists(f'{d}/parliament.issues.json'):
+        os.remove(f'{d}/parliament.issues.json')
+    proc = subprocess.Popen([NODE, 'parliament.js', '-c', f'{d}/parliament.ini'], cwd=f'{ARKIME}/parliament',
+                            stdout=open(f'{d}/parliament.log', 'w'), stderr=subprocess.STDOUT)
     url = f'http://127.0.0.1:{port}'
     for _ in range(120):
         try:
             if requests.get(f'{url}/parliament/api/parliament', auth=AUTH, timeout=2).ok:
-                return name, url
+                return proc, url
         except requests.RequestException:
             pass
         time.sleep(1)
-    raise RuntimeError('parliament did not start: ' + subprocess.run(['sudo', 'docker', 'logs', name], capture_output=True, text=True).stdout[-2000:])
+    proc.kill()
+    raise RuntimeError('parliament did not start: ' + open(f'{d}/parliament.log').read()[-2000:])
 
 
 def measure_groups(es, prefix, gviewers, parl_url, nodes, outofdate):
@@ -499,12 +502,15 @@ def main():
             outofdate = 1800  # synthetic "current" nodes are < 2 min old, the others >= 1 h
             requests.post(f'{a.es}/{a.prefix}_parliament/_update/parliament?refresh=true',
                           json={'doc': {'settings': {'general': {'outOfDate': outofdate, 'esQueryTimeout': 60}}}}).raise_for_status()
-            pname2, parl = start_parliament(a.es, a.prefix, a.port + 25, f'/var/tmp/ark-ux/{a.prefix}parliament')
-            names.append(pname2)
-            gres = measure_groups(a.es, a.prefix, gviewers, parl, nodes, outofdate)
+            pproc, parl = start_parliament(a.es, a.prefix, a.port + 25, f'/var/tmp/ark-ux/{a.prefix}parliament')
+            try:
+                gres = measure_groups(a.es, a.prefix, gviewers, parl, nodes, outofdate)
+            finally:
+                pproc.send_signal(2)
+                pproc.wait(30)
             # the main viewer still searches every node
-            j, t = timed(url, '/api/sessions', {'date': 24, 'length': 50})
-            j2, t2 = timed(url, '/api/spiview', {'date': 24, 'spi': 'node:5000'})
+            t, j, _ = timed(url, '/api/sessions', {'date': 48, 'length': 50})
+            t2, j2, _ = timed(url, '/api/spiview', {'date': 48, 'spi': 'node:5000'})
             nv = len(j2.get('spi', {}).get('node', {}).get('buckets', []))
             sok = j.get('recordsFiltered') == 10 * len(nodes) and nv == len(nodes)
             log(f'{"PASS" if sok else "FAIL"} main viewer sessions: recordsFiltered={j.get("recordsFiltered")} ({t * 1000:.0f} ms), '
