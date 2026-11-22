@@ -1,0 +1,4 @@
+{"sessions3": [
+  {"header":{"index":{"_index":"tests_sessions3-12m05"}},
+  "body":{"packetRange":{"gte":1335958313152,"lte":1335958317529},"firstPacket":1335958313152,"lastPacket":1335958317529,"length":4377,"ipProtocol":1,"ethertype":2048,"@timestamp":1795320207281,"source":{"ip":"192.168.177.160","port":0,"bytes":196,"packets":2,"mac-cnt":1,"mac":["00:21:28:05:29:ba"]},"destination":{"ip":"10.64.11.49","port":0,"bytes":0,"packets":0,"mac-cnt":1,"mac":["00:00:5e:00:01:b1"]},"srcRIR":"ARIN","network":{"packets":2,"bytes":196,"community_id":"1:u15ZSE/zwPPH+PdNHE0LOby1NF0="},"client":{"bytes":128},"server":{"bytes":0},"totDataBytes":128,"segmentCnt":1,"node":"test","packetPos":[24,138],"packetLen":[114,114],"fileId":[],"dstOuiCnt":1,"dstOui":["ICANN, IANA Department"],"icmp":{"code":[0],"type":[8]},"protocolCnt":1,"protocol":["icmp"],"srcOuiCnt":1,"srcOui":["Oracle Corporation"],"srcTTLCnt":1,"srcTTL":[255]}}
+]}
