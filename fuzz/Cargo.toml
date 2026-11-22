@@ -1,0 +1,96 @@
+[package]
+name = "ark-ingest-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+ark-ingest = { path = "..", default-features = false }
+
+# Not part of the main workspace (needs nightly + libFuzzer).
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "pcap_file"
+path = "fuzz_targets/pcap_file.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "link"
+path = "fuzz_targets/link.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tcp_any"
+path = "fuzz_targets/tcp_any.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dns"
+path = "fuzz_targets/dns.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "http"
+path = "fuzz_targets/http.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tls"
+path = "fuzz_targets/tls.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "smb"
+path = "fuzz_targets/smb.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "smtp"
+path = "fuzz_targets/smtp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "asn1"
+path = "fuzz_targets/asn1.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "flow_export"
+path = "fuzz_targets/flow_export.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wise_reply"
+path = "fuzz_targets/wise_reply.rs"
+test = false
+doc = false
+bench = false
