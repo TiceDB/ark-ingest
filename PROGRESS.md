@@ -33,7 +33,8 @@ cargo test --release            # all pass (213 lib tests + integration tests; t
   coordinator, spooler; remaining allows are justified in place), `cargo test` (workspace + spooler; coordinator
   with Postgres 18 + ES 8.15 services), `cargo deny` (`deny.toml`; one advisory ignored with reason:
   unsafe-libyaml unmaintained), oracle job (build upstream capture, goldens reproducible, `all-oracles.sh`),
-  fuzz smoke (60 s per target). Validated with actionlint 1.7.7; not yet run on GitHub (repo not pushed).
+  fuzz smoke (60 s per target). Validated with actionlint 1.7.7; every job passes under nektos/act
+  (`dev/act.sh <job>`, results and the workflow fixes it found: docs/CI.md); not yet run on GitHub.
 - Fuzzing: `fuzz/` (cargo-fuzz, nightly) with 11 targets over `src/fuzzkit.rs`: pcap_file, link (decoder per
   linktype), tcp_any (TCP/UDP/SCTP reassembly + classifier dispatch), dns, http, tls, smb, smtp, asn1
   (snmp/krb5/ldap/tcap), flow_export (NetFlow v9/IPFIX/sFlow), wise_reply. Seeds from Arkime tests/pcap
@@ -299,5 +300,6 @@ Viewer at thousands of nodes (stock viewer, no code change)
 - `/api/dstats` Total/Average fails (`max_result_window`), Parliament lists only 1000 nodes, the retention
   column is 0 (aggregates unlocked files only, 1000 nodes); use `hide=old` and Grafana (docs/DEPLOY.md §4).
 Project infrastructure
-- `.github/workflows/ci.yml` has only been run step by step locally (actionlint-validated), not on GitHub
-  (repo not pushed).
+- `.github/workflows/ci.yml` has been run job by job with nektos/act 0.2.97 (all six jobs pass, docs/CI.md),
+  not on GitHub (repo not pushed); act ran on aarch64 with a cold cache (rust-cache and upload-artifact cannot
+  reach act's servers from the isolated daemon), so x86_64 runner timing and caching are unverified.
