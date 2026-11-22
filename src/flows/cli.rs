@@ -7,7 +7,7 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use super::{Collector, nfcapd, udp_of};
+use super::{Collector, nfcapd, transport_of, udp_of};
 use crate::config::Config;
 use crate::db::Doc;
 use crate::decode::Decoder;
@@ -141,7 +141,13 @@ pub fn run(cfg: Config, files: &[String], mode: OutMode, stats_json: Option<&str
                         col.datagram(src, payload, p.ts_sec * 1000 + p.ts_usec / 1000, &mut sink);
                     }
                     Some(_) => other_port += 1,
-                    None => not_udp += 1,
+                    None => match transport_of(&p) {
+                        Some((src, dst, proto, dp, l4)) if col.wants_port(dp) => {
+                            col.transport(src, dst, proto, l4, p.ts_sec * 1000 + p.ts_usec / 1000, &mut sink)
+                        }
+                        Some(_) => other_port += 1,
+                        None => not_udp += 1,
+                    },
                 }
             }
             if packets & 0xfff == 0 {
@@ -224,7 +230,11 @@ pub fn run(cfg: Config, files: &[String], mode: OutMode, stats_json: Option<&str
             "options_records": st.options_records, "templates": st.templates,
             "records_no_template": st.records_no_template, "orphan_bytes_dropped": st.orphan_bytes_dropped,
             "sflow_samples": st.sflow_samples, "sflow_counter_samples": st.sflow_counter_samples,
-            "sflow_undecodable": st.sflow_undecodable, "merged": st.merged, "dedup_dropped": st.dedup_dropped,
+            "sflow_undecodable": st.sflow_undecodable,
+            "sflow_unknown_records": st.sflow_unknown_records, "sflow_unknown_samples": st.sflow_unknown_samples,
+            "tcp_sessions": st.tcp_sessions, "sctp_associations": st.sctp_associations,
+            "stream_messages": st.stream_messages, "stream_resyncs": st.stream_resyncs,
+            "stream_skipped_bytes": st.stream_skipped_bytes, "merged": st.merged, "dedup_dropped": st.dedup_dropped,
             "docs_built": st.docs, "doc_bytes": st.doc_bytes, "docs_ok": ok, "docs_dup": dup,
             "docs_dead_lettered": dead, "file_errors": file_errors, "exit_code": rc,
             "elapsed_s": t0.elapsed().as_secs_f64(),
