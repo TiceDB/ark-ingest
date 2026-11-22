@@ -1,6 +1,6 @@
 //! DTLS over UDP (parsers/dtls.c): protocol, JA4 ("d" prefix) from the ClientHello, certificates.
 //! Handshake fragments are reassembled per direction. Arkime's "dtls_process_server_hello" named
-//! function has no provider, so server hellos are ignored like upstream.
+//! function (closed ja4plus plugin) is `ja4plus::ja4s`: JA4S of the ServerHello when `ja4plus=true`.
 
 use std::sync::OnceLock;
 
@@ -154,6 +154,7 @@ fn client_hello(s: &mut Session, data: &[u8]) {
 fn handshake(s: &mut Session, typ: u8, data: &[u8]) {
     match typ {
         1 => client_hello(s, data),
+        2 => super::ja4plus::ja4s(s, data, true),
         11 => certs::process_server_certificate(s, data),
         _ => {}
     }

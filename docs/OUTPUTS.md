@@ -223,3 +223,12 @@ tables generated from the glib 2.88 that dev7 links (`scripts/gen-glib-unicode.c
 `oracle/arkime7/pcap/{dns,mdns,llmnr}-utf8.pcap` (31 names each: raw, uppercase, mixed punycode,
 invalid UTF-8, invisible and prohibited characters, IDNA dots, sigma, dotted I, Kelvin, DNS-SD instance
 names; in queries, answers and CNAME/NS/MX/PTR/SRV/HTTPS rdata) match dev7 100%.
+
+## JA4+ fingerprints (`ja4plus=true`)
+
+Off by default. `ja4plus=true` adds what Arkime's closed `ja4plus` capture plugin adds: `tls.ja4s` (+`tls.ja4s_r`),
+`cert.ja4x` (+`cert.ja4x_r`) on each certificate object, and `ssh.ja4ssh`; the `_r` raw forms need `ja4Raw=true`
+as for `tls.ja4_r`. JA4S/JA4X/JA4SSH are under the FoxIO License 1.1 (non-commercial use incl. internal business use
+that does not monetize them; commercial/hosted use needs a FoxIO OEM licence; see
+https://github.com/FoxIO-LLC/ja4/blob/main/LICENSE). Only enable it if your use is covered. Formats and the
+differences from FoxIO's description: DEVIATIONS.md, "JA4+".

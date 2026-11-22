@@ -667,6 +667,7 @@ register_parsers! {
     imap,
     irc,
     isakmp,
+    ja4plus,
     krb5,
     ldap,
     m3ua,

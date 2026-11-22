@@ -199,11 +199,17 @@ pub(crate) struct Ctx {
     pub pkts: Vec<PktCtx>,
 }
 
-// Raw pointers are only dereferenced by the thread holding the GIL while the owning Rust frame is suspended
-// inside the Python call that registered them.
-unsafe impl Send for Ctx {}
+thread_local! {
+    /// Handles active in the callbacks running on this thread. Per thread: a handle (a guessable integer) is
+    /// only usable by the thread whose suspended Rust frame owns the pointer behind it, so a script cannot
+    /// reach another shard's session/buffer/packet while that shard runs (per-shard, free-threaded).
+    static CTX: std::cell::RefCell<Ctx> = std::cell::RefCell::new(Ctx::default());
+}
 
-pub(crate) static CTX: LazyLock<Mutex<Ctx>> = LazyLock::new(|| Mutex::new(Ctx::default()));
+/// Run `f` on this thread's handle context (never re-entered: `f` does not call Python).
+pub(crate) fn with_ctx<R>(f: impl FnOnce(&mut Ctx) -> R) -> R {
+    CTX.with(|c| f(&mut c.borrow_mut()))
+}
 static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) fn new_handle() -> u64 {
@@ -227,8 +233,18 @@ pub(crate) fn sess_state(s: &mut Session) -> &mut PySess {
     s.ext.as_mut().unwrap().downcast_mut::<PySess>().unwrap()
 }
 
-/// Sessions kept alive by `incref` after their final save was requested.
-/// Held sessions with the interpreter slot they belong to.
+/// Owner of a held session: the interpreter slot (per-shard: its Python objects live there), or in
+/// free-threaded mode the shard thread that held it (released and saved on that same thread).
+fn held_owner() -> usize {
+    if mode() == Mode::FreeThreaded {
+        static NEXT: AtomicUsize = AtomicUsize::new(1 << 32);
+        thread_local! { static ID: usize = NEXT.fetch_add(1, Ordering::Relaxed); }
+        return ID.with(|i| *i);
+    }
+    SLOT.with(|c| c.get())
+}
+
+/// Sessions kept alive by `incref` after their final save was requested, with their owner (`held_owner`).
 static HELD: LazyLock<Mutex<HashMap<u64, (usize, Session)>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 static RELEASED: LazyLock<Mutex<Vec<u64>>> = LazyLock::new(|| Mutex::new(Vec::new()));
 static N_RELEASED: AtomicUsize = AtomicUsize::new(0);
@@ -239,7 +255,7 @@ pub(crate) fn invalid_handle() -> PyErr {
 
 /// Run `f` on the session behind handle `h` (active in a callback or held by `incref`).
 pub(crate) fn with_session<R>(h: u64, f: impl FnOnce(&mut Session) -> R) -> PyResult<R> {
-    let p = CTX.lock().unwrap().sessions.iter().rev().find(|(x, _)| *x == h).map(|x| x.1);
+    let p = with_ctx(|c| c.sessions.iter().rev().find(|(x, _)| *x == h).map(|x| x.1));
     if let Some(p) = p {
         return Ok(f(unsafe { &mut *p }));
     }
@@ -262,17 +278,18 @@ struct SessGuard(u64);
 
 impl SessGuard {
     fn push(h: u64, s: *mut Session) -> SessGuard {
-        CTX.lock().unwrap().sessions.push((h, s));
+        with_ctx(|c| c.sessions.push((h, s)));
         SessGuard(h)
     }
 }
 
 impl Drop for SessGuard {
     fn drop(&mut self) {
-        let mut c = CTX.lock().unwrap();
-        if let Some(i) = c.sessions.iter().rposition(|(x, _)| *x == self.0) {
-            c.sessions.remove(i);
-        }
+        with_ctx(|c| {
+            if let Some(i) = c.sessions.iter().rposition(|(x, _)| *x == self.0) {
+                c.sessions.remove(i);
+            }
+        });
     }
 }
 
@@ -326,7 +343,16 @@ fn memview<'py>(py: Python<'py>, data: &[u8]) -> PyResult<(Bound<'py, PyMemoryVi
     Ok((PyMemoryView::from(b.as_any())?, addr))
 }
 
+///
+/// Free-threaded mode: not released. Another thread may hold the view (module globals are shared) and
+/// CPython's `memoryview.release()` is not safe against a concurrent read or slice on another thread (the
+/// released check and the buffer access are not atomic; the backing copy would be freed under the reader).
+/// Unreleased, the view keeps its private copy alive by reference: a kept view stays readable (old bytes)
+/// instead of raising, and `run_*_cb` still rejects it (its packet region is gone after the callback).
 fn release(mv: &Bound<'_, PyMemoryView>) {
+    if mode() == Mode::FreeThreaded {
+        return;
+    }
     if mv.call_method0("release").is_err() {
         // A view exported from it is still alive; the copy behind it stays valid, nothing to do.
     }
@@ -453,14 +479,13 @@ impl crate::parsers::Parser for PyParser {
                     pb.add(which & 1, data);
                     let pbh = *pbh;
                     let Ok((mv, _)) = memview(py, pb.data(which & 1)) else { return ParserRc::Unregister };
-                    CTX.lock().unwrap().pbs.push((pbh, pb as *mut ParserBuf));
+                    with_ctx(|c| c.pbs.push((pbh, pb as *mut ParserBuf)));
                     let r = call(py, cb, script, "parser_buf", (h, pbh, &mv, which as i64)).map(|r| rc_of(&r));
-                    {
-                        let mut c = CTX.lock().unwrap();
+                    with_ctx(|c| {
                         if let Some(i) = c.pbs.iter().rposition(|(x, _)| *x == pbh) {
                             c.pbs.remove(i);
                         }
-                    }
+                    });
                     release(&mv);
                     r
                 }
@@ -621,7 +646,7 @@ fn hook_hold(s: Session) -> Option<Session> {
     if out == 0 {
         return Some(s);
     }
-    HELD.lock().unwrap().insert(h, (SLOT.with(|c| c.get()), s));
+    HELD.lock().unwrap().insert(h, (held_owner(), s));
     None
 }
 
@@ -630,7 +655,7 @@ fn hook_released(all: bool) -> Vec<Session> {
         return Vec::new();
     }
     // only this thread's sessions (per-shard: their Python objects live in this thread's interpreter)
-    let slot = SLOT.with(|c| c.get());
+    let slot = held_owner();
     let mut held = HELD.lock().unwrap();
     let mut out = Vec::new();
     {
@@ -676,8 +701,7 @@ fn packet_run(dec: &mut Decoder, p: &mut Packet, off: usize, len: i32, is_ip: bo
             (s, (s + len.max(0) as usize).min(p.buf.len()))
         };
         let Ok((mv, addr)) = memview(py, unsafe { &(&(*pktp).buf)[start..end] }) else { return Rc::DoProcess };
-        let (ph, bh, pushed) = {
-            let mut c = CTX.lock().unwrap();
+        let (ph, bh, pushed) = with_ctx(|c| {
             if let Some(pc) = c.pkts.iter_mut().rev().find(|x| x.pkt == pktp) {
                 pc.regions.push((addr, end - start, start));
                 (pc.handle, pc.batch, false)
@@ -686,10 +710,9 @@ fn packet_run(dec: &mut Decoder, p: &mut Packet, off: usize, len: i32, is_ip: bo
                 c.pkts.push(PktCtx { handle: ph, batch: bh, dec: decp, pkt: pktp, regions: vec![(addr, end - start, start)] });
                 (ph, bh, true)
             }
-        };
+        });
         let r = call(py, &obj, script, if is_ip { "ip_cb" } else { "ethernet_cb" }, (bh, ph, &mv, len as i64));
-        {
-            let mut c = CTX.lock().unwrap();
+        with_ctx(|c| {
             if let Some(i) = c.pkts.iter().rposition(|x| x.handle == ph) {
                 if pushed {
                     c.pkts.remove(i);
@@ -697,7 +720,7 @@ fn packet_run(dec: &mut Decoder, p: &mut Packet, off: usize, len: i32, is_ip: bo
                     c.pkts[i].regions.remove(j);
                 }
             }
-        }
+        });
         release(&mv);
         match r {
             Some(v) if v.is_instance_of::<pyo3::types::PyInt>() => match v.extract::<i64>().ok().and_then(Rc::from_i64) {
@@ -740,9 +763,22 @@ fn run_script(py: Python<'_>, path: &str) -> bool {
         if set_file {
             globals.set_item("__file__", path)?;
         }
-        let builtins = py.import("builtins")?;
-        let code = builtins.call_method1("compile", (src, path, "exec"))?;
-        let r = builtins.call_method1("exec", (code, &globals));
+        // C API compile (not builtins.compile/exec): on a free-threaded build the builtins do not immortalize
+        // code constants, and every shard thread touching the same int/float/bytes constant then contends on
+        // its atomic reference count (2x CPU for 2 threads on a byte loop, bench/RESULTS.md §4b)
+        let csrc = std::ffi::CString::new(src).map_err(|_| pyo3::exceptions::PyValueError::new_err("source code string cannot contain null bytes"))?;
+        let cpath = std::ffi::CString::new(path).map_err(|_| pyo3::exceptions::PyValueError::new_err("path contains a null byte"))?;
+        // SAFETY: attached; both strings outlive the calls; returned references are owned (or NULL + error set)
+        let r = unsafe {
+            let code = pyo3::ffi::Py_CompileStringExFlags(csrc.as_ptr(), cpath.as_ptr(), pyo3::ffi::Py_file_input, std::ptr::null_mut(), -1);
+            if code.is_null() {
+                Err(PyErr::fetch(py))
+            } else {
+                let code = Bound::from_owned_ptr(py, code);
+                let r = pyo3::ffi::PyEval_EvalCode(code.as_ptr(), globals.as_ptr(), globals.as_ptr());
+                if r.is_null() { Err(PyErr::fetch(py)) } else { Ok(Bound::from_owned_ptr(py, r)) }
+            }
+        };
         if set_file {
             let _ = globals.del_item("__file__");
         }

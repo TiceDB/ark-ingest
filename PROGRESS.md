@@ -9,7 +9,8 @@ One command re-checks all offline parity (builds the release binary if missing, 
 scripts/all-oracles.sh          # ALL PASS on final-gaps
   corpus       198/198 files   905/905 sessions   54176/54176 values
   rules        198/198 files   880/880 sessions   58561/58561 values
-  python        35/35 files                        4657/4657 values  (also PYOPTS="-o pythonMode=per-shard -o packetThreads=2|4")
+  python        35/35 files                        4657/4657 values  (also PYOPTS="-o pythonMode=per-shard -o packetThreads=2|4";
+                                                                     free-threaded build: docs/DEPLOY.md §2)
   filenameops   12/12 files                         1926/1926 values
   magic        219/219 files                       93006/93006 values (magicMode=libmagic|libmagicnotext|both)
   arkime7      203/203 files   1020/1020 sessions 60720/60720 values (arkimeVersion=7 vs dev7 b4ebe088a goldens)
@@ -87,6 +88,9 @@ cargo test --release            # all pass (213 lib tests + integration tests; t
   dns/smtp/imap/pop3/ftp/irc/nbns/ssdp, smb/dcerpc/krb5/ldap/rdp/tds/mysql/postgresql/oracle, telecom, ICS,
   misc/gtp/bgp/dhcp, ...); helpers in `src/parsers/util/` (asn1, ntlm, bsb, http_parser, hpack, magic, glib);
   named-function registry (`ParserInit::add_named_func`). JA3/JA3S/JA4 byte-identical.
+- JA4+ (Arkime's closed ja4plus plugin): JA4S, JA4X, JA4SSH in `src/parsers/ja4plus.rs`, opt-in `ja4plus=true`
+  (FoxIO License 1.1, see DEVIATIONS.md "JA4+"). Verified by: unit tests against FoxIO's published example
+  fingerprints, `tests/ja4plus.rs` on the corpus tls/dtls/ssh pcaps (on: only the new fields appear; off: unchanged).
 - Every parser's state is spillable (serde), see ARCHITECTURE.md "Spillable parser state".
 - Verified by: corpus parity 905/905 sessions, 54176/54176 values (100%, 0 missing, 0 extra).
 - Large inputs (`oracle/large/diff.py`, oracle/large/RESULTS.md): scan 500k, scan5 2.5M, bulk 48 and mixed
@@ -103,6 +107,16 @@ cargo test --release            # all pass (213 lib tests + integration tests; t
   Arkime position, `arkime_packet.get` reader/writer positions); `cargo test --release
   --test python_host` (python.t assertions + hazard script); `--test ckpt_python` (11 pcaps split in 4 with
   checkpoints, also with spill-force, = unsplit).
+- `pythonMode=free-threaded` verified on CPython 3.14.4t built from source (`--disable-gil`, docs/DEPLOY.md §2,
+  Docker build arg `PYTHON=ft`: its CPython stage built and checked GIL-off, the full image not built here;
+  `target-ft/`): oracle 35/35 files, 4657/4657 values with packetThreads 1, 2, 4;
+  5 runs with 4 threads give identical document sets (`scripts/rawcmp.py --sorted`-style, order differs);
+  `ARK_TEST_PYOPTS="pythonMode=free-threaded packetThreads=1|2|4" cargo test --test python_host` (python.t,
+  pyhazard incl. a cross-thread handle, pyrobust) pass repeatedly. Fixes found by it: handles resolve only on
+  their own thread (thread-local context; also closes a guessable-handle race in per-shard), held sessions
+  released on the holding thread, memoryviews not `release()`d (CPython race), scripts compiled through the
+  C API (builtins `compile()` leaves code constants mortal: 2 threads cost 2x CPU), `python_host` order
+  assumptions. Throughput: bench/RESULTS.md §4b. Heap accounting covers only the RAW domain (DEVIATIONS.md).
 - Overhead (bench/RESULTS.md §4, mixed): +1.6% wall, +8 MB RSS (upstream +1.8%, +14 MB).
 
 ## Phase 5 — Memory budget and spill: done
@@ -285,12 +299,6 @@ Inputs
 - sFlow extended router/gateway/MPLS/NAT data and NetFlow/IPFIX fields beyond the session fields (next hops,
   AS paths, post-NAT addresses) have no Arkime field and are not stored. NetFlow v9 over TCP is not framed
   (not standardised; IPFIX only). Encrypted nfcapd files do not exist (no nfdump version implements it).
-Parsers / fields
-- ja4plus-only named functions (`tls_process_certificate_wInfo`: ja4x/ja4s), `ssh_counting200`,
-  `dtls_process_server_hello` (no open-source provider).
-Python
-- `pythonMode=free-threaded` is implemented but untested: no free-threaded CPython (python3.14t) package in apt
-  on the dev box; a GIL build refuses the mode with an error.
 Viewer at thousands of nodes (stock viewer, no code change)
 - `/api/dstats` Total/Average fails (`max_result_window`), Parliament lists only 1000 nodes, the retention
   column is 0 (aggregates unlocked files only, 1000 nodes); use `hide=old` and Grafana (docs/DEPLOY.md §4).
