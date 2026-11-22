@@ -126,6 +126,20 @@ Convert a Kubernetes memory quantity (e.g. 2Gi, 512Mi, 8G, 1000000) to bytes (in
 {{- end }}
 {{- end -}}
 
+{{/* Postgres CA bundle (postgres.caSecret) mounted at postgres.caMountPath: volumeMount / volume. */}}
+{{- define "ark.pgCaMount" -}}
+{{- if .Values.postgres.caSecret -}}
+- { name: pg-ca, mountPath: {{ .Values.postgres.caMountPath }}, readOnly: true }
+{{- end }}
+{{- end -}}
+{{- define "ark.pgCaVolume" -}}
+{{- if .Values.postgres.caSecret -}}
+- name: pg-ca
+  secret:
+    secretName: {{ .Values.postgres.caSecret }}
+{{- end }}
+{{- end -}}
+
 {{/* Arkime 7 Postgres cluster db enabled (non-empty string = true). */}}
 {{- define "ark.pgCluster" -}}
 {{- if or .Values.clusterDb.url .Values.clusterDb.existingSecret -}}true{{- end -}}

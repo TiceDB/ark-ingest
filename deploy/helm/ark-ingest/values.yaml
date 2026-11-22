@@ -71,10 +71,12 @@ elasticsearch:
 # sequence go to Postgres tables "<elasticsearch.prefix><name>" instead of Elasticsearch; the sessions
 # stay in Elasticsearch (sessionsDbUrl). Needs an Arkime 7 viewer with the same dbUrl. Empty = ES.
 clusterDb:
-  # -- Postgres DSN (worker `dbUrl`, coordinator `elasticsearch.clusterDbUrl` for delete jobs), e.g.
+  # -- Postgres DSN (worker `dbUrl`, coordinator `elasticsearch.clusterDbUrl` for delete jobs and
+  # merged partition counters), e.g.
   # postgres://arkime:pw@pg.db.svc.cluster.local:5432/arkime?sslmode=verify-full&sslrootcert=/etc/pg-ca/ca.crt
-  # (workers: TLS per libpq sslmode; a remote host without sslmode is verify-full against the system
-  # store). Stored in a chart-managed Secret. Ignored when existingSecret is set.
+  # (coordinator and workers: TLS per libpq sslmode, see postgres.caSecret; a remote host without
+  # sslmode is verify-full against the system store). Stored in a chart-managed Secret. Ignored when
+  # existingSecret is set.
   url: ""
   # -- Use an existing Secret holding the DSN instead of `url`.
   existingSecret: ""
@@ -93,6 +95,15 @@ postgres:
   existingSecret: ""
   # -- Key of the DSN in existingSecret.
   existingSecretKey: pgUrl
+  # -- TLS: the DSNs (url, the CNPG uri, clusterDb.url) take libpq `sslmode` (disable, allow,
+  # prefer = default, require, verify-ca, verify-full) and `sslrootcert` (a file, or `system`) for
+  # the coordinator and the workers. CloudNativePG serves TLS with its own CA: set caSecret to
+  # "<fullname>-pg-ca" (key ca.crt) and append
+  # "?sslmode=verify-full&sslrootcert=/etc/pg-ca/ca.crt" to a DSN whose host the certificate names
+  # (<fullname>-pg-rw[.<ns>[.svc]]). Secret mounted read-only at caMountPath in coordinator, workers
+  # and re-enrich jobs (empty = none).
+  caSecret: ""
+  caMountPath: /etc/pg-ca
   # -- Postgres schema for the coordinator tables (created if missing).
   schema: public
   # -- Coordinator connection pool size per replica.

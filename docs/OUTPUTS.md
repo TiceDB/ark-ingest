@@ -144,13 +144,17 @@ The lease worker (`ark-ingest worker`) runs with a Postgres cluster db too: file
 pcapng section, rewritten outputs), the `fn-<node>` sequence, fields and stats go to Postgres, the
 sessions to `sessionsDbUrl` (Elasticsearch or ClickHouse). Replays keep an existing in-place files doc
 (`INSERT ... ON CONFLICT DO NOTHING`), the crash cleanup of partial rewritten outputs reads and deletes
-their Postgres rows, and the merged session counters of a partitioned batch are written by the
-coordinator when its `elasticsearch.clusterDbUrl` names the cluster db, else by the worker that completes
-the last partition.
+their Postgres rows, and the merged session counters of a partitioned batch are recorded in the
+coordinator's database with the batch commit and written by the coordinator when its
+`elasticsearch.clusterDbUrl` names the cluster db (retried by its job runner), else by the worker that
+completes the last partition; until a worker acknowledges them they are handed to later lease requests
+of workers with a Postgres cluster db (`leases.filesCountersResendSeconds`), so a crash right after the
+complete loses nothing.
 Drafts and re-parse leases (and `ark-ingest reenrich`) need Elasticsearch sessions. The coordinator's
 node delete job removes the node's Postgres rows (files docs, `fn-<node>`, stats, dstats) when
-`elasticsearch.clusterDbUrl` names the cluster db (it connects without TLS, like to its own database:
-`ssl*` url parameters are dropped); `crates/coordinator/tests/delete_es.rs`
+`elasticsearch.clusterDbUrl` names the cluster db (TLS like the worker's: libpq `sslmode`/`sslrootcert`,
+remote default `verify-full`; also for its own `database.url`, default `prefer`;
+`crates/coordinator/tests/pg_tls.rs`); `crates/coordinator/tests/delete_es.rs`
 `delete_interface_job_pg_cluster`.
 Tested by `tests/worker/wtest.py --only pgsplit,pgpart,pgchaos` (see PROGRESS.md).
 
