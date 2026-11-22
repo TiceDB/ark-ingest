@@ -244,7 +244,7 @@ pub fn run(cfg: Config, files: &[String], mode: OutMode, stats_json: Option<&str
             "sflow_unknown_records": st.sflow_unknown_records, "sflow_unknown_samples": st.sflow_unknown_samples,
             "tcp_sessions": st.tcp_sessions, "sctp_associations": st.sctp_associations,
             "stream_messages": st.stream_messages, "stream_resyncs": st.stream_resyncs,
-            "stream_skipped_bytes": st.stream_skipped_bytes, "merged": st.merged, "dedup_dropped": st.dedup_dropped,
+            "stream_skipped_bytes": st.stream_skipped_bytes, "stream_unframed": st.stream_unframed, "merged": st.merged, "dedup_dropped": st.dedup_dropped,
             "docs_built": st.docs, "doc_bytes": st.doc_bytes, "docs_ok": ok, "docs_dup": dup,
             "docs_dead_lettered": dead, "file_errors": file_errors, "exit_code": rc,
             "elapsed_s": t0.elapsed().as_secs_f64(),
