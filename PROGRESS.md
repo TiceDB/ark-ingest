@@ -21,7 +21,26 @@ cargo test --release            # all pass (194 lib tests + integration tests)
   `tests/pcap/*.pcap`) -> `oracle/goldens/`. Comparison: `oracle/compare.py` (tests.pl normalisation, sessions
   matched by identity), driven by `scripts/parity.sh` (`--ignore`, `--show`, `--only`).
 - Viewer e2e harness with the stock viewer: `e2e/` (see e2e/README.md).
-- Verified by: `scripts/parity.sh` (corpus line above).
+- Oracle build: `scripts/build-oracle.sh [--deps]` clones Arkime at da152a668 and builds capture only (OS
+  packages, lua/kafka off). Regenerating all 198 goldens with that build and comparing (`oracle/gen-goldens.sh
+  DIR` + `oracle/compare.py oracle/goldens DIR`): 905/905 sessions, 54176/54176 values identical.
+- CI (item 5): `.github/workflows/ci.yml` — fmt check (`rustfmt.toml`), clippy `-D warnings` (workspace,
+  coordinator, spooler; remaining allows are justified in place), `cargo test` (workspace + spooler; coordinator
+  with Postgres 18 + ES 8.15 services), `cargo deny` (`deny.toml`; one advisory ignored with reason:
+  unsafe-libyaml unmaintained), oracle job (build upstream capture, goldens reproducible, `all-oracles.sh`),
+  fuzz smoke (60 s per target). Validated with actionlint 1.7.7; not yet run on GitHub (repo not pushed).
+- Fuzzing: `fuzz/` (cargo-fuzz, nightly) with 11 targets over `src/fuzzkit.rs`: pcap_file, link (decoder per
+  linktype), tcp_any (TCP/UDP/SCTP reassembly + classifier dispatch), dns, http, tls, smb, smtp, asn1
+  (snmp/krb5/ldap/tcap), flow_export (NetFlow v9/IPFIX/sFlow), wise_reply. Seeds from Arkime tests/pcap
+  (`fuzz/seeds.py`). Each target ran 2 min; found and fixed: NetFlow v9/IPFIX zero-size record template ->
+  endless loop; WISE replies with thousands of field definitions -> quadratic memory, then a "too many fields"
+  panic (now capped at Arkime's 1024). Reproducers: `tests/fuzz-regressions/`, `tests/fuzz_regress.rs`.
+- Dev environment (item 6): `dev/up.sh` / `dev/down.sh` — ES 8.15 (2 GB heap), Postgres 18, stock viewer +
+  WISE (node 22, pinned checkout), coordinator, `db.pl init` for prefix `dev`; ports 29200/25432/28005/28081/28090.
+  Brought up once: viewer UI and `/api/sessions` 200, WISE lookup answers, coordinator `/healthz` ok and its
+  tables migrated; then `dev/down.sh -v`.
+- Verified by: `scripts/parity.sh` (corpus line above); local runs of every CI step (fmt, clippy, deny x3,
+  cargo test --release, all-oracles, golden regeneration, fuzz smoke).
 
 ## Phase 1 — Reading and decoding: done
 - Readers (`src/reader.rs`): classic pcap (4 magics, both endians, ns), pcapng (SHB/IDB/EPB/SPB, per-IDB
