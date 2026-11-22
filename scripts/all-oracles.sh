@@ -5,6 +5,7 @@
 #   python      oracle/python/run.sh compare  (oracle/python-goldens)
 #   filenameops oracle/filenameops/run.sh     (oracle/filenameops/goldens)
 #   magic       oracle/magic/run.sh           (oracle/magic/goldens: magicMode=libmagic|libmagicnotext|both)
+#   arkime7     oracle/arkime7/run.sh         (oracle/arkime7-goldens: dev7 capture, arkimeVersion=7; skipped without goldens)
 # WISE parity (oracle/wise) needs ES + the stock WISE server and is not run here.
 # Usage: scripts/all-oracles.sh [suite...]   Exit status 0 only when every suite run is 100% identical.
 cd "$(dirname "$0")/.."
@@ -13,7 +14,7 @@ export BIN
 [ -x "$BIN" ] || cargo build --release -j1 || exit 2
 LOGS=out/all-oracles
 mkdir -p "$LOGS"
-SUITES=${*:-corpus rules python filenameops magic}
+SUITES=${*:-corpus rules python filenameops magic arkime7}
 fail=0
 summary=""
 
@@ -26,6 +27,7 @@ run_suite() {
     python) oracle/python/run.sh compare >"$log" 2>&1 ;;
     filenameops) oracle/filenameops/run.sh compare >"$log" 2>&1 ;;
     magic) oracle/magic/run.sh compare >"$log" 2>&1 ;;
+    arkime7) oracle/arkime7/run.sh >"$log" 2>&1 ;;
     *) echo "unknown suite: $name" >"$log"; return 2 ;;
   esac
 }
@@ -37,6 +39,7 @@ for s in $SUITES; do
   gold=$(grep -E '^golden_sessions' "$LOGS/$s.log" | awk '{print $2}')
   vals=$(grep -E '^field_values' "$LOGS/$s.log" | sed 's/^field_values *//')
   grep -q '^FAILED' "$LOGS/$s.log" && { st=FAIL; fail=1; }
+  grep -q '^SKIPPED' "$LOGS/$s.log" && st=SKIP
   line=$(printf '%-12s %-4s files %-9s sessions %s/%s  values %s' "$s" "$st" "${files:-?}" "${sess:-?}" "${gold:-?}" "${vals:-?}")
   echo "$line"
   summary="$summary$line

@@ -273,6 +273,16 @@ pub fn sniff_input_arkime7(path: &str, arkime7: bool) -> (InputInfo, Option<Vec<
     (info, offs)
 }
 
+/// `sniff_input_arkime7` with dev7's multi-section handling: an uncompressed pcapng at Arkime 7 schema
+/// stays in place with one files doc per section (`reader::pcapng_sections`, returned; empty when the
+/// input is not read in place that way).
+pub fn sniff_input_sections(path: &str, arkime7: bool) -> (InputInfo, Vec<reader::NgSection>) {
+    let mut info = sniff_input(path);
+    let secs = if arkime7 && info.pcapng && !info.compressed { reader::pcapng_sections(path).filter(|s| !s.is_empty()) } else { None };
+    info.pcapng_inplace = secs.is_some();
+    (info, secs.unwrap_or_default())
+}
+
 // ---- disk queue (writer-simple's `simpleQ` + `arkime-simple` thread) -------------------------------
 
 enum Job {

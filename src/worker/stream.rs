@@ -381,7 +381,7 @@ fn create_files_doc(
     let first_ms = (ts_sec as u64).wrapping_mul(1000).wrapping_add(ts_usec as u64 / 1000);
     b.extend_from_slice(format!(", \"startTimestamp\":{now}, \"firstTimestamp\":{first_ms}}}").as_bytes());
     let key = format!("/{}files/_create/{}-{num}?refresh=true", es.opt.prefix, enc(&es.opt.node));
-    let r = es.sink.request_raw("PUT", &key, &b).map_err(|e| format!("create file {name}: {e}"))?;
+    let r = es.csink().request_raw("PUT", &key, &b).map_err(|e| format!("create file {name}: {e}"))?;
     if !(200..300).contains(&r.status) && r.status != 409 {
         return Err(format!("couldn't create files doc for {name}: HTTP {} {}", r.status, r.body));
     }
@@ -473,6 +473,9 @@ impl<'a> Run<'a> {
         let (_, cfg) = stream_config(ctx, lease, false)?;
         let pol = Pol::new(&cfg, &lease.policies)?;
         let es = Arc::new(EsClient::new(&cfg, EsOptions::from_config(&cfg))?);
+        if es.pg.is_some() {
+            return Err("the worker needs an Elasticsearch cluster db, not a Postgres dbUrl".into());
+        }
         es.check_db()?;
         es.seed_sequence()?;
         {
@@ -881,7 +884,7 @@ impl<'a> Run<'a> {
         let ids: Vec<String> = nums.iter().map(|n| format!("{node}-{n}")).collect();
         let r = self
             .es
-            .sink
+            .csink()
             .request_json("POST", &format!("/{}files/_mget", self.es.opt.prefix), Some(&json!({"ids": ids})))
             .map_err(|e| format!("files _mget: {e}"))?;
         if !(200..300).contains(&r.status) {
@@ -898,7 +901,7 @@ impl<'a> Run<'a> {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(format!("removing partial output {name}: {e}")),
             }
-            let dr = self.es.sink.request_raw("DELETE", &format!("/{}files/_doc/{}?refresh=true", self.es.opt.prefix, enc(id)), b"");
+            let dr = self.es.csink().request_raw("DELETE", &format!("/{}files/_doc/{}?refresh=true", self.es.opt.prefix, enc(id)), b"");
             match dr {
                 Ok(x) if (200..300).contains(&x.status) || x.status == 404 => {}
                 Ok(x) => return Err(format!("deleting files doc {id}: HTTP {}", x.status)),

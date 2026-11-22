@@ -22,6 +22,8 @@ use crate::shard::PcapWriter;
 pub const ARKIME_VERSION: &str = "6.9.3-GIT";
 /// Lowest `molochDbVersion` capture accepts (ARKIME_MIN_DB_VERSION).
 pub const MIN_DB_VERSION: u64 = 83;
+/// db.pl version of the Arkime 7 layout written when the sessions db has no schema version.
+pub const CURRENT_DB_VERSION: u64 = 90;
 
 /// Field docs Arkime's fields index holds after `db.pl init` + capture (see scripts/gen-arkime-fields.sh).
 pub(crate) const ARKIME_FIELDS: &str = include_str!("arkime_fields.tsv");
@@ -174,8 +176,15 @@ impl PcapWriter for InplaceWriter {
 /// Settings of the ES output (from the Arkime ini plus ark-ingest keys).
 #[derive(Clone, Debug)]
 pub struct EsOptions {
+    /// Elasticsearch url of the session documents (`sessionsDbUrl`, else the cluster db url when that is
+    /// Elasticsearch, else `elasticsearch`).
     pub url: String,
+    /// Cluster db url (`dbUrl`, else `elasticsearch`): Elasticsearch, or `postgres://` (Arkime 7).
+    pub cluster_url: String,
+    /// Cluster db prefix (`dbPrefix`, else `prefix`).
     pub prefix: String,
+    /// Sessions indices prefix (`sessionsDbPrefix`, ...; config::sessions_prefix).
+    pub sessions_prefix: String,
     pub node: String,
     pub hostname: String,
     pub gap_packet_pos: bool,
@@ -200,9 +209,21 @@ impl EsOptions {
             .filter_map(|s| s.trim().parse::<u64>().ok())
             .filter(|&n| n > 0)
             .collect();
+        let cluster_url = crate::config::db_url(raw);
+        let sessions_url = raw.str("sessionsDbUrl", None).filter(|u| {
+            matches!(crate::sink::url_scheme(u).as_deref(), None | Some("http" | "https" | "elasticsearch" | "opensearch" | "elasticsearchs" | "opensearchs"))
+                && !u.trim().is_empty()
+        });
+        let url = match sessions_url {
+            Some(u) => u,
+            None if is_es_url(&cluster_url) => cluster_url.clone(),
+            None => raw.str("elasticsearch", Some("http://localhost:9200")).unwrap_or_default(),
+        };
         EsOptions {
-            url: raw.str("elasticsearch", Some("http://localhost:9200")).unwrap_or_default(),
+            url: crate::config::es_http_url(&url),
+            cluster_url,
             prefix: cfg.prefix.clone(),
+            sessions_prefix: crate::config::sessions_prefix(raw),
             node: cfg.node_name.clone(),
             hostname,
             gap_packet_pos: cfg.gap_packet_pos,
@@ -214,6 +235,11 @@ impl EsOptions {
             schema_version: raw.str("schemaVersion", None).and_then(|v| v.trim().parse().ok()),
         }
     }
+}
+
+/// The url (list) names an Elasticsearch/OpenSearch cluster (no scheme = http).
+pub fn is_es_url(url: &str) -> bool {
+    matches!(crate::sink::url_scheme(url).as_deref(), None | Some("http" | "https" | "elasticsearch" | "opensearch" | "elasticsearchs" | "opensearchs"))
 }
 
 pub fn system_hostname() -> String {
@@ -236,6 +262,12 @@ pub struct EsClient {
     pub docs: Option<Box<dyn crate::sink::DocOutput>>,
     /// `molochDbVersion` found by `check_db` (decides Arkime 7 files-doc fields such as interfaceOffsets).
     pub db_version: AtomicU64,
+    /// Arkime 7 Postgres cluster db (`dbUrl=postgres://`): files, stats, dstats, fields and sequence go
+    /// there instead of Elasticsearch.
+    pub pg: Option<crate::pgdb::PgCluster>,
+    /// The Elasticsearch cluster db when it isn't the sessions Elasticsearch (`dbUrl` and an
+    /// Elasticsearch `sessionsDbUrl` naming different clusters).
+    pub cluster_sink: Option<EsSink>,
 }
 
 fn status_ok(r: &JsonReply) -> bool {
@@ -245,7 +277,31 @@ fn status_ok(r: &JsonReply) -> bool {
 impl EsClient {
     pub fn new(cfg: &Config, opt: EsOptions) -> Result<EsClient, String> {
         let raw = &cfg.raw;
-        let mut ec = EsConfig::new(&opt.url);
+        let sessions_url = raw.str("sessionsDbUrl", None).filter(|u| !u.trim().is_empty());
+        let pg = match crate::sink::url_scheme(&opt.cluster_url).as_deref() {
+            Some("postgres" | "postgresql") => {
+                if sessions_url.is_none() {
+                    return Err("dbUrl scheme 'postgres' can't hold the sessions db, use Elasticsearch/OpenSearch or ClickHouse or set sessionsDbUrl".into());
+                }
+                Some(crate::pgdb::PgCluster::new(&opt.cluster_url, &opt.prefix, &opt.node)?)
+            }
+            _ if is_es_url(&opt.cluster_url) => None,
+            Some(o) => {
+                return Err(format!(
+                    "dbUrl scheme '{o}' can't hold the cluster db, use Elasticsearch/OpenSearch, postgres:// or a rootPlugins scheme, or set sessionsDbUrl and dbUrl"
+                ));
+            }
+            None => None,
+        };
+        let sink = Self::make_sink(raw, &opt.url)?;
+        let cluster_es = crate::config::es_http_url(&opt.cluster_url);
+        let cluster_sink = if pg.is_none() && cluster_es != opt.url { Some(Self::make_sink(raw, &cluster_es)?) } else { None };
+        let docs = crate::sink::build(raw)?;
+        Ok(EsClient { sink, opt, docs, db_version: AtomicU64::new(0), pg, cluster_sink })
+    }
+
+    fn make_sink(raw: &crate::config::RawConfig, url: &str) -> Result<EsSink, String> {
+        let mut ec = EsConfig::new(url);
         if let Some(k) = raw.str("elasticsearchAPIKey", None) {
             ec.api_key = Some(k);
         } else if let Some(b) = raw.str("elasticsearchBasicAuth", None) {
@@ -271,9 +327,12 @@ impl EsClient {
         ec.request_timeout = Duration::from_secs(raw.int("esRequestTimeout", 120, 5, 3600) as u64);
         ec.dead_letter_dir = raw.str("deadLetterDir", Some("es-deadletter")).unwrap_or_default().into();
         ec.flush_interval = Some(Duration::from_secs(1));
-        let sink = EsSink::new(ec).map_err(|e| e.to_string())?;
-        let docs = crate::sink::build(raw)?;
-        Ok(EsClient { sink, opt, docs, db_version: AtomicU64::new(0) })
+        EsSink::new(ec).map_err(|e| e.to_string())
+    }
+
+    /// The Elasticsearch cluster db (files, stats, ... when they are not in Postgres).
+    pub fn csink(&self) -> &EsSink {
+        self.cluster_sink.as_ref().unwrap_or(&self.sink)
     }
 
     // ---- session documents: ES `_bulk` or the configured alternative output (src/sink)
@@ -319,9 +378,17 @@ impl EsClient {
             Some(d) => {
                 let s = d.finish();
                 let _ = self.sink.finish();
+                if let Some(c) = self.cluster_sink {
+                    let _ = c.finish();
+                }
                 s
             }
-            None => self.sink.finish(),
+            None => {
+                if let Some(c) = self.cluster_sink {
+                    let _ = c.finish();
+                }
+                self.sink.finish()
+            }
         }
     }
 
@@ -330,8 +397,13 @@ impl EsClient {
         self.db_version.load(Ordering::Relaxed) >= 88
     }
 
+    /// A cluster db request (Elasticsearch cluster db).
     fn req(&self, method: &str, path: &str, body: Option<&Value>) -> Result<JsonReply, String> {
-        self.sink.request_json(method, path, body).map_err(|e| format!("{method} {path}: {e}"))
+        self.csink().request_json(method, path, body).map_err(|e| format!("{method} {path}: {e}"))
+    }
+
+    fn craw(&self, method: &str, path: &str, body: &[u8]) -> Result<JsonReply, String> {
+        self.csink().request_raw(method, path, body).map_err(|e| format!("{method} {path}: {e}"))
     }
 
     fn p(&self) -> &str {
@@ -340,8 +412,23 @@ impl EsClient {
 
     /// db.c arkime_db_check: the sessions3 template must exist with molochDbVersion >= 83.
     pub fn check_db(&self) -> Result<u64, String> {
-        let tname = format!("{}sessions3_template", self.p());
-        let r = self.req("GET", &format!("/_template/{tname}?filter_path=**._meta"), None)?;
+        // Arkime 7: a sessions db without a schema version (ClickHouse, Kafka) writes the current layout
+        if self.pg.is_some() && self.docs.is_some() {
+            let ver = CURRENT_DB_VERSION;
+            self.db_version.store(self.opt.schema_version.map_or(ver, |p| p.min(ver)), Ordering::Relaxed);
+            return Ok(ver);
+        }
+        // The sessions template, where the sessions are (the cluster db with a Kafka/ClickHouse output)
+        let (tname, r) = if self.docs.is_none() {
+            let tname = format!("{}sessions3_template", self.opt.sessions_prefix);
+            let path = format!("/_template/{tname}?filter_path=**._meta");
+            let r = self.sink.request_json("GET", &path, None).map_err(|e| format!("GET {path}: {e}"))?;
+            (tname, r)
+        } else {
+            let tname = format!("{}sessions3_template", self.p());
+            let r = self.req("GET", &format!("/_template/{tname}?filter_path=**._meta"), None)?;
+            (tname, r)
+        };
         let hint = "run \"db/db.pl host:port init\" (or upgrade)";
         if !status_ok(&r) {
             return Err(format!(
@@ -368,6 +455,16 @@ impl EsClient {
 
     /// db.c arkime_db_load_fields: existing field docs keyed by db field (fieldECS wins over dbField2).
     pub fn load_fields(&self) -> Result<HashMap<String, ExistingField>, String> {
+        if let Some(pg) = &self.pg {
+            let mut m = HashMap::new();
+            for (id, doc) in pg.each("fields").map_err(|e| format!("{e}, the database might be down or not initialized"))? {
+                let Ok(src) = serde_json::from_str::<Value>(&doc) else { continue };
+                if let Some((db, e)) = existing_from_source(&id, &src) {
+                    m.insert(db, e);
+                }
+            }
+            return Ok(m);
+        }
         let r = self.req("GET", &format!("/{}fields/_search?size=3000", self.p()), None)?;
         let hits = r.body.get("hits").and_then(|h| h.get("hits")).and_then(|h| h.as_array());
         let Some(hits) = hits.filter(|_| status_ok(&r)) else {
@@ -385,11 +482,19 @@ impl EsClient {
 
     /// Register field docs (one synchronous `_bulk`, like capture's exit flush of fieldBSB).
     pub fn register_fields(&self, existing: &HashMap<String, ExistingField>) -> Result<(usize, usize), String> {
-        let (body, added, updated) = fields_bulk(self.p(), existing, &self.opt.disabled_parsers);
+        // A Postgres cluster db (Arkime 7) holds only the fields capture defines: db.pl creates no field docs there
+        let (ops, added, updated) = fields_ops(existing, &self.opt.disabled_parsers, self.pg.is_some());
+        if let Some(pg) = &self.pg {
+            for op in &ops {
+                pg_field_op(pg, op)?;
+            }
+            return Ok((added, updated));
+        }
+        let body = render_field_ops(self.p(), &ops);
         if body.is_empty() {
             return Ok((0, 0));
         }
-        let r = self.sink.request_raw("POST", "/_bulk?filter_path=errors,items.*.error", &body).map_err(|e| format!("fields bulk: {e}"))?;
+        let r = self.csink().request_raw("POST", "/_bulk?filter_path=errors,items.*.error", &body).map_err(|e| format!("fields bulk: {e}"))?;
         if !status_ok(&r) || r.body.get("errors").and_then(|e| e.as_bool()).unwrap_or(false) {
             return Err(format!("fields bulk failed (HTTP {}): {}", r.status, r.body));
         }
@@ -398,12 +503,21 @@ impl EsClient {
 
     /// A field created at runtime (WISE reply field definitions): index its field docs.
     pub fn register_runtime_field(&self, info: &field::FieldInfo) {
-        let mut body = Vec::new();
+        let mut ops = Vec::new();
         let (mut a, mut b) = (std::collections::HashSet::new(), std::collections::HashSet::new());
-        if info_docs(self.p(), info, &mut a, &mut b, &mut body) == 0 {
+        if info_docs(info, &mut a, &mut b, &mut ops) == 0 {
             return;
         }
-        match self.sink.request_raw("POST", "/_bulk?refresh=true&filter_path=errors,items.*.error", &body) {
+        if let Some(pg) = &self.pg {
+            for op in &ops {
+                if let Err(e) = pg_field_op(pg, op) {
+                    println!("ERROR - registering field {}: {e}", info.expression);
+                }
+            }
+            return;
+        }
+        let body = render_field_ops(self.p(), &ops);
+        match self.csink().request_raw("POST", "/_bulk?refresh=true&filter_path=errors,items.*.error", &body) {
             Ok(r) if status_ok(&r) => {}
             Ok(r) => println!("ERROR - registering field {}: HTTP {} {}", info.expression, r.status, r.body),
             Err(e) => println!("ERROR - registering field {}: {e}", info.expression),
@@ -412,6 +526,10 @@ impl EsClient {
 
     /// db.c arkime_db_load_file_num: seed `fn-<node>` with version 100 if missing.
     pub fn seed_sequence(&self) -> Result<(), String> {
+        if self.pg.is_some() {
+            // PgCluster::new seeded fn-<node> at 100
+            return Ok(());
+        }
         let key = format!("/{}sequence/_doc/fn-{}", self.p(), path_enc(&self.opt.node));
         let r = self.req("GET", &key, None)?;
         if r.status == 404 || r.body.get("found").and_then(|f| f.as_bool()) == Some(false) {
@@ -427,6 +545,9 @@ impl EsClient {
 
     /// db.c arkime_db_get_sequence_number_sync: next file number.
     pub fn next_file_num(&self) -> Result<u32, String> {
+        if let Some(pg) = &self.pg {
+            return pg.next_sequence(&format!("fn-{}", self.opt.node));
+        }
         let key = format!("/{}sequence/_doc/fn-{}", self.p(), path_enc(&self.opt.node));
         for _ in 0..100 {
             let r = self.req("POST", &key, Some(&json!({})))?;
@@ -466,8 +587,12 @@ impl EsClient {
         }
         let first_ms = (ts_sec as u64).wrapping_mul(1000).wrapping_add(ts_usec as u64 / 1000);
         b.extend_from_slice(format!(", \"startTimestamp\":{}, \"firstTimestamp\":{}}}", now_ms(), first_ms).as_bytes());
+        if let Some(pg) = &self.pg {
+            pg.put("files", &format!("{}-{num}", self.opt.node), &String::from_utf8_lossy(&b), 0).map_err(|e| format!("create file {name}: {e}"))?;
+            return Ok(num);
+        }
         let key = format!("/{}files/_doc/{}-{num}?refresh=true", self.p(), path_enc(&self.opt.node));
-        let r = self.sink.request_raw("POST", &key, &b).map_err(|e| format!("create file {name}: {e}"))?;
+        let r = self.craw("POST", &key, &b).map_err(|e| format!("create file {name}: {e}"))?;
         if !status_ok(&r) {
             return Err(format!("couldn't create files doc for {name}: HTTP {} {}", r.status, r.body));
         }
@@ -484,8 +609,13 @@ impl EsClient {
             s.push_str(&format!(", \"lastTimestamp\":{}", (sec as u64).wrapping_mul(1000).wrapping_add(usec as u64 / 1000)));
         }
         s.push_str(&format!(", \"sessionsStarted\":{}, \"sessionsPresent\":{}}}}}", f.sessions_started, f.sessions_present));
+        if let Some(pg) = &self.pg {
+            // the partial doc without the ES `{"doc": ...}` wrapper, merged into the row
+            let inner = &s["{\"doc\": ".len()..s.len() - 1];
+            return pg.update("files", &format!("{}-{}", self.opt.node, f.num), inner).map_err(|e| format!("update file {}: {e}", f.name));
+        }
         let key = format!("/{}files/_update/{}-{}", self.p(), path_enc(&self.opt.node), f.num);
-        let r = self.sink.request_raw("POST", &key, s.as_bytes()).map_err(|e| format!("update file {}: {e}", f.name))?;
+        let r = self.craw("POST", &key, s.as_bytes()).map_err(|e| format!("update file {}: {e}", f.name))?;
         if !status_ok(&r) {
             return Err(format!("couldn't update files doc {}-{}: HTTP {} {}", self.opt.node, f.num, r.status, r.body));
         }
@@ -495,9 +625,12 @@ impl EsClient {
     /// Create a files doc built by the caller (rewrite mode, `crates/arkime-pcap` files_doc) with
     /// `refresh=true`, so it is searchable before any session referencing it is sent.
     pub fn create_files_doc(&self, num: u32, body: &Value) -> Result<(), String> {
+        if let Some(pg) = &self.pg {
+            return pg.put("files", &format!("{}-{num}", self.opt.node), &body.to_string(), 0);
+        }
         let key = format!("/{}files/_doc/{}-{num}?refresh=true", self.p(), path_enc(&self.opt.node));
         let b = serde_json::to_vec(body).map_err(|e| e.to_string())?;
-        let r = self.sink.request_raw("POST", &key, &b).map_err(|e| format!("create files doc {num}: {e}"))?;
+        let r = self.csink().request_raw("POST", &key, &b).map_err(|e| format!("create files doc {num}: {e}"))?;
         if !status_ok(&r) {
             return Err(format!("couldn't create files doc {}-{num}: HTTP {} {}", self.opt.node, r.status, r.body));
         }
@@ -507,6 +640,10 @@ impl EsClient {
     /// `_update` of a files doc (close-time update), retried a few times: it is the marker that the
     /// file is complete.
     pub fn update_files_doc(&self, num: u32, body: &Value) -> Result<(), String> {
+        if let Some(pg) = &self.pg {
+            let inner = body.get("doc").unwrap_or(body);
+            return pg.update("files", &format!("{}-{num}", self.opt.node), &inner.to_string());
+        }
         let key = format!("/{}files/_update/{}-{num}", self.p(), path_enc(&self.opt.node));
         let b = serde_json::to_vec(body).map_err(|e| e.to_string())?;
         let mut last = String::new();
@@ -514,7 +651,7 @@ impl EsClient {
             if attempt > 0 {
                 std::thread::sleep(Duration::from_millis(500 << attempt));
             }
-            match self.sink.request_raw("POST", &key, &b) {
+            match self.csink().request_raw("POST", &key, &b) {
                 Ok(r) if status_ok(&r) => return Ok(()),
                 Ok(r) => last = format!("HTTP {} {}", r.status, r.body),
                 Err(e) => last = e.to_string(),
@@ -525,7 +662,23 @@ impl EsClient {
 
     /// `/<prefix>*/_refresh` at exit (db.c arkime_db_exit).
     pub fn refresh(&self) {
-        let _ = self.req("POST", &format!("/{}*/_refresh", self.p()), None);
+        if self.docs.is_none() {
+            let _ = self.sink.request_json("POST", &format!("/{}*/_refresh", self.opt.sessions_prefix), None);
+        }
+        if self.pg.is_none() && (self.cluster_sink.is_some() || self.opt.sessions_prefix != self.opt.prefix || self.docs.is_some()) {
+            let p = self.p();
+            let _ = self.req("POST", &format!("/{p}files,{p}stats,{p}dstats,{p}fields,{p}sequence/_refresh?ignore_unavailable=true"), None);
+        }
+    }
+
+    /// The newest files doc number of `name` on this node (db.c arkime_db_file_exists).
+    pub fn file_exists(&self, name: &str) -> Result<Option<u32>, String> {
+        if let Some(pg) = &self.pg {
+            return pg.file_exists(&self.opt.node, name);
+        }
+        let q = json!({"size": 1, "sort": [{"num": "desc"}], "query": {"bool": {"filter": [{"term": {"node": self.opt.node}}, {"term": {"name": name}}]}}});
+        let r = self.req("POST", &format!("/{}files/_search?rest_total_hits_as_int", self.p()), Some(&q))?;
+        Ok(r.body.pointer("/hits/hits/0/_source/num").and_then(|v| v.as_u64()).map(|v| v as u32))
     }
 }
 
@@ -566,6 +719,43 @@ fn existing_from_source(id: &str, src: &Value) -> Option<(String, ExistingField)
     ))
 }
 
+/// One fields write: a new field doc, or attributes merged into an existing one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FieldOp {
+    Index { id: String, doc: Vec<u8> },
+    /// `doc` is the partial object (`{"name": value}`).
+    Update { id: String, doc: Vec<u8> },
+}
+
+/// Fields ops as an ES `_bulk` body.
+pub fn render_field_ops(prefix: &str, ops: &[FieldOp]) -> Vec<u8> {
+    let mut body = Vec::new();
+    for op in ops {
+        match op {
+            FieldOp::Index { id, doc } => {
+                bulk_line(&mut body, "index", prefix, id);
+                body.extend_from_slice(doc);
+            }
+            FieldOp::Update { id, doc } => {
+                bulk_line(&mut body, "update", prefix, id);
+                body.extend_from_slice(b"{\"doc\": ");
+                body.extend_from_slice(doc);
+                body.push(b'}');
+            }
+        }
+        body.push(b'\n');
+    }
+    body
+}
+
+/// A fields op on the Postgres cluster db (dev7 arkime_db_add_field put / arkime_db_update_field update).
+fn pg_field_op(pg: &crate::pgdb::PgCluster, op: &FieldOp) -> Result<(), String> {
+    match op {
+        FieldOp::Index { id, doc } => pg.put("fields", id, &String::from_utf8_lossy(doc), 0),
+        FieldOp::Update { id, doc } => pg.update("fields", id, &String::from_utf8_lossy(doc)),
+    }
+}
+
 fn bulk_line(out: &mut Vec<u8>, action: &str, prefix: &str, id: &str) {
     out.extend_from_slice(format!("{{\"{action}\": {{\"_index\": \"{prefix}fields\", \"_id\": ").as_bytes());
     js0n_str(out, id.as_bytes(), true);
@@ -602,13 +792,24 @@ fn field_doc(friendly: &str, group: &str, help: &str, db: &str, kind: &str, extr
 /// arkime_field_define + companions) whose db field is not in ES yet; `update`s for differing
 /// friendlyName/category/transform/aliases of existing ones. Returns (body, added, updated).
 pub fn fields_bulk(prefix: &str, existing: &HashMap<String, ExistingField>, disabled_groups: &[String]) -> (Vec<u8>, usize, usize) {
-    let mut body = Vec::new();
+    let (ops, added, updated) = fields_ops(existing, disabled_groups, false);
+    (render_field_ops(prefix, &ops), added, updated)
+}
+
+/// The field writes `fields_bulk` sends, as ops. Returns (ops, added, updated).
+/// Field docs of the table that `db.pl init` (and the viewer) create, not capture: a Postgres cluster
+/// db (Arkime 7) gets none of them from capture.
+const DB_PL_FIELDS: &[&str] = &["asn", "asn.dst", "asn.src", "bytes", "bytes.dst", "bytes.src", "country", "country.dst", "country.src", "databytes", "databytes.dst", "databytes.src", "destination.as.number", "destination.as.organization.name", "file", "host", "huntId", "huntName", "id", "ip", "ip.dst", "ip.protocol", "ip.src", "node", "packets", "payload8.dst.hex", "payload8.dst.utf8", "payload8.hex", "payload8.src.hex", "payload8.src.utf8", "payload8.utf8", "port", "port.dst", "port.src", "rir", "rir.dst", "rir.src", "rootId", "scrubbed.by", "source.as.number", "source.as.organization.name", "srcNode", "starttime", "stoptime", "view"];
+
+/// `capture_only`: leave out the table's db.pl docs (`DB_PL_FIELDS`), for a Postgres cluster db.
+pub fn fields_ops(existing: &HashMap<String, ExistingField>, disabled_groups: &[String], capture_only: bool) -> (Vec<FieldOp>, usize, usize) {
+    let mut ops = Vec::new();
     let (mut added, mut updated) = (0, 0);
     let mut have_db: std::collections::HashSet<String> = existing.keys().cloned().collect();
     let mut have_exp: std::collections::HashSet<String> = existing.values().map(|e| e.expression.clone()).collect();
 
     // 1. Arkime's own field docs.
-    for line in ARKIME_FIELDS.lines() {
+    for line in ARKIME_FIELDS.lines().filter(|l| !capture_only || l.split_once('\t').is_none_or(|(id, _)| !DB_PL_FIELDS.contains(&id))) {
         if line.starts_with('#') || line.is_empty() {
             continue;
         }
@@ -624,15 +825,15 @@ pub fn fields_bulk(prefix: &str, existing: &HashMap<String, ExistingField>, disa
                 if let Some(w) = want
                     && have.as_ref() != Some(w)
                 {
-                    bulk_line(&mut body, "update", prefix, id);
-                    body.extend_from_slice(b"{\"doc\": {");
-                    body.extend_from_slice(format!("\"{name}\": ").as_bytes());
+                    let mut doc = Vec::new();
+                    doc.extend_from_slice(format!("{{\"{name}\": ").as_bytes());
                     if v.get(name).is_some_and(|x| x.is_array()) {
-                        body.extend_from_slice(v[name].to_string().as_bytes());
+                        doc.extend_from_slice(v[name].to_string().as_bytes());
                     } else {
-                        js0n_str(&mut body, w.as_bytes(), true);
+                        js0n_str(&mut doc, w.as_bytes(), true);
                     }
-                    body.extend_from_slice(b"}}\n");
+                    doc.push(b'}');
+                    ops.push(FieldOp::Update { id: id.to_string(), doc });
                     updated += 1;
                 }
             };
@@ -647,9 +848,7 @@ pub fn fields_bulk(prefix: &str, existing: &HashMap<String, ExistingField>, disa
         if have_db.contains(&db) {
             continue;
         }
-        bulk_line(&mut body, "index", prefix, id);
-        body.extend_from_slice(src.as_bytes());
-        body.push(b'\n');
+        ops.push(FieldOp::Index { id: id.to_string(), doc: src.as_bytes().to_vec() });
         have_db.insert(db);
         have_exp.insert(id.to_string());
         added += 1;
@@ -661,30 +860,27 @@ pub fn fields_bulk(prefix: &str, existing: &HashMap<String, ExistingField>, disa
         if disabled_groups.contains(&info.group) {
             continue;
         }
-        added += info_docs(prefix, info, &mut have_db, &mut have_exp, &mut body);
+        added += info_docs(info, &mut have_db, &mut have_exp, &mut ops);
     }
-    (body, added, updated)
+    (ops, added, updated)
 }
 
 /// Field docs (+ Cnt / GEO / ASN / RIR companions) of one registry field not yet in `have_db`/`have_exp`.
 fn info_docs(
-    prefix: &str,
     info: &field::FieldInfo,
     have_db: &mut std::collections::HashSet<String>,
     have_exp: &mut std::collections::HashSet<String>,
-    body: &mut Vec<u8>,
+    body: &mut Vec<FieldOp>,
 ) -> usize {
     if info.flags & flags::NODB != 0 {
         return 0;
     }
     let mut added = 0;
-    let mut add = |exp: &str, friendly: &str, help: &str, db: &str, kind: &str, extras: &[(String, String)], body: &mut Vec<u8>| {
+    let mut add = |exp: &str, friendly: &str, help: &str, db: &str, kind: &str, extras: &[(String, String)], body: &mut Vec<FieldOp>| {
         if have_db.contains(db) || have_exp.contains(exp) {
             return;
         }
-        bulk_line(body, "index", prefix, exp);
-        body.extend_from_slice(&field_doc(friendly, &info.group, help, db, kind, extras));
-        body.push(b'\n');
+        body.push(FieldOp::Index { id: exp.to_string(), doc: field_doc(friendly, &info.group, help, db, kind, extras) });
         have_db.insert(db.to_string());
         have_exp.insert(exp.to_string());
         added += 1;
@@ -899,7 +1095,8 @@ fn used_space_m(dirs: &[String], node: &str) -> u64 {
 impl StatsState {
     fn load(es: Arc<EsClient>, live: Arc<LiveCounters>) -> Result<StatsState, String> {
         let key = format!("/{}stats/_doc/{}", es.opt.prefix, path_enc(&es.opt.node));
-        let r = es.req("GET", &key, None)?;
+        // Postgres keeps only the typed stats columns (no totals), and an offline capture writes it unversioned
+        let r = if es.pg.is_some() { JsonReply { status: 404, body: Value::Null } } else { es.req("GET", &key, None)? };
         if !status_ok(&r) && r.status != 404 {
             return Err(format!("Couldn't fetch stats {key}: HTTP {} {}", r.status, r.body));
         }
@@ -983,13 +1180,26 @@ impl StatsState {
             self.start_sec,
         );
         self.last.insert(iv, cur);
+        if let Some(pg) = &es.pg {
+            // db.pg.c: stats upserted by node (unversioned for an offline capture), dstats by slot
+            let r = if iv == 0 {
+                pg.put("stats", &es.opt.node, &doc, 0)
+            } else {
+                let now = now_ms() / 1000;
+                pg.put("dstats", &format!("{}-{}-{iv}", es.opt.node, (now / iv) % 1440), &doc, 0)
+            };
+            if let Err(e) = r {
+                eprintln!("WARNING - {e}");
+            }
+            return;
+        }
         let node = path_enc(&es.opt.node);
         if iv == 0 {
             // external versioning keeps out-of-order stats writes from going backwards (db.c live mode)
             for _ in 0..3 {
                 self.version += 1;
                 let key = format!("/{}stats/_doc/{node}?version_type=external&version={}", es.opt.prefix, self.version);
-                match es.sink.request_raw("POST", &key, doc.as_bytes()) {
+                match es.csink().request_raw("POST", &key, doc.as_bytes()) {
                     Ok(r) if r.status == 409 => {
                         // a tombstone or another writer holds a higher version: jump ahead
                         self.version = self.version.max(now_ms());
@@ -1008,7 +1218,7 @@ impl StatsState {
         } else {
             let now = now_ms() / 1000;
             let key = format!("/{}dstats/_doc/{node}-{}-{iv}", es.opt.prefix, (now / iv) % 1440);
-            match es.sink.request_raw("POST", &key, doc.as_bytes()) {
+            match es.csink().request_raw("POST", &key, doc.as_bytes()) {
                 Ok(r) if !status_ok(&r) => eprintln!("WARNING - dstats write HTTP {}: {}", r.status, r.body),
                 Err(e) => eprintln!("WARNING - dstats write: {e}"),
                 _ => {}
