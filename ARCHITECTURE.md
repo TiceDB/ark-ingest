@@ -374,7 +374,11 @@ disables wise.so), `oracle/delta.py` (compares the *feature delta* per session, 
   replay-the-input behaviour). With several shards each shard writes its own output files, so positions do not
   depend on thread interleaving (a mid-file resume needs the same `packetThreads`). At lease start every output
   number recorded for the lease's files (its partition) whose files doc has no `finishTimestamp` and that the
-  restored checkpoint does not continue is removed with its pcap file; the replay recreates it.
+  restored checkpoint does not continue is removed with its pcap file; the replay recreates it. Other writer modes: xor-2048 and
+  short-header outputs resume the same way (xor keyed by offset); `localPcapIndex` index files are
+  append-only and never truncated or removed (entries written for documents of the interrupted attempt stay
+  valid because the replay rewrites identical bytes; replayed documents only append unused entries); with
+  several `pcapDir` entries a recreated output may land in another directory (the files doc names it).
 * **SIGTERM / budget**: input stops at the next 4096-packet tick, a progress checkpoint is written, docs
   are acked and the lease is released (`shutdown` / `budget_exhausted`, the latter once per stream and
   process, when the engine had to admit input over budget because nothing was spillable).
