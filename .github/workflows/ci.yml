@@ -72,7 +72,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
-      - run: sudo apt-get update -qq && sudo apt-get install -y -qq python3-dev
+      # libpcap is dlopen()ed at runtime to compile BPF filters (rules tests)
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq python3-dev libpcap-dev
       - name: upstream test corpus (tests/ only)
         run: |
           git clone --filter=blob:none --no-checkout https://github.com/arkime/arkime.git "$RUNNER_TEMP/arkime"
