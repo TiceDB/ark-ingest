@@ -194,13 +194,17 @@ cargo test --release            # all pass (213 lib tests + integration tests; t
   IPFIX (options, varlen, biflow; UDP, TCP and SCTP transport with per-session templates), sFlow v5 (incl.
   extended user/url/VNI/router/gateway/MPLS/NAT records; unknown enterprise records counted), nfcapd (nfdump
   1.6 layout 1 and 1.7 layout 2, none/LZO/BZ2/LZ4/ZSTD, both byte orders) -> packet-less sessions,
-  bidirectional merge, deterministic ids (docs/INPUTS.md).
+  bidirectional merge, deterministic ids (docs/INPUTS.md); exporter data without an Arkime field (next hops,
+  AS, interfaces, masks, ToS, NAT, VLAN in/out, MPLS, sampling, exporter/domain, sFlow router/gateway/MPLS/NAT
+  records) as the `flow.*` field group, registered in `<prefix>fields` (`flowExtraFields=true`).
 - Spooler `crates/spooler` (`ark-spool`): PCAP-over-IP server/client, TZSP, flow UDP, IPFIX over TCP/SCTP
   (template replay per file) -> rolling atomic pcaps, disk-full back-pressure, kill -9 safe, coordinator
   registration.
 - Verified by: `tests/flows/run.sh` (all pass: generated v1/v5/v7/v9/IPFIX-UDP/TCP/SCTP/sFlow data verify
   exactly; nfcapd files written by real nfdump 1.6.25, 1.7.6 and 1.7.6 on big-endian s390x (qemu) in every
-  compression equal nfdump's own record dump, 14/14 files x 1668 records; IPFIX over TCP/SCTP through
+  compression equal nfdump's own record dump incl. the `flow.*` values, 14/14 files x 1668 records; every
+  `flow.*` field each format carries verified exactly; stock viewer `flow.* == value` search = ES count for
+  all 26 fields, IP fields mapped `ip` (docs/INPUTS.md §3); IPFIX over TCP/SCTP through
   ark-spool), `cargo test --test flows` (fixtures, garbled inputs), `tests/flows/compare_perl.py`
   (vs contrib/netflow2arkime.pl), `tests/spool/spool_test.py`; stock viewer list/detail/spiview/
   connections/unique/tags pass on flow docs.
@@ -302,9 +306,8 @@ indexed exactly the expected docs. With `compressESLevel=6` mixed sends 51.9 MB 
 
 ## Known gaps / future work
 Inputs
-- sFlow extended router/gateway/MPLS/NAT data and NetFlow/IPFIX fields beyond the session fields (next hops,
-  AS paths, post-NAT addresses) have no Arkime field and are not stored. NetFlow v9 over TCP is not framed
-  (not standardised; IPFIX only). Encrypted nfcapd files do not exist (no nfdump version implements it).
+- NetFlow v9 over TCP is not framed (not standardised; IPFIX only). Encrypted nfcapd files do not exist (no
+  nfdump version implements it).
 Viewer at thousands of nodes (stock viewer, no code change; docs/DEPLOY.md §4)
 - Hard limits in the viewer code: `/api/parliament` reads at most 1000 `stats` docs (`size: 1000`) and the
   Capture Stats retention column covers at most 1000 nodes (files terms agg `size: 1000`); Parliament is

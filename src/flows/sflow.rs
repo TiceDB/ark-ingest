@@ -3,15 +3,16 @@
 //! and scaled by the sampling rate. Counter samples (standard and host-sflow) are counted and ignored.
 //!
 //! Extended flow records (sFlow v5 spec + sflow.org extensions): switch (VLAN), user (`user`),
-//! url (`http.host`/`http.uri`), VNI egress/ingress (`vni`) are used; router, gateway, MPLS (+ tunnel,
-//! VC, FEC, LVP FEC), NAT (+ port), VLAN tunnel, 802.11, L2/IPv4/IPv6 tunnel, decapsulation, queue,
-//! ACL, function, transit, host-sflow socket/application records are validated and skipped (no Arkime
-//! field). Records of other formats (any non-zero enterprise) are skipped and counted.
+//! url (`http.host`/`http.uri`), VNI egress/ingress (`vni`) are used; router, gateway, MPLS and NAT (+ port)
+//! records and the sample's input/output interfaces become `flow.*` fields; MPLS tunnel/VC/FEC/LVP FEC,
+//! VLAN tunnel, 802.11, L2/IPv4/IPv6 tunnel, decapsulation, queue, ACL, function, transit, host-sflow
+//! socket/application records are validated and skipped (no Arkime field). Records of other formats
+//! (any non-zero enterprise) are skipped and counted.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use super::{FlowExtra, FlowKind, FlowOptions, FlowRecord, FlowStats, v4};
+use super::{FlowExtra, FlowFields, FlowKind, FlowOptions, FlowRecord, FlowStats, ff, v4};
 use crate::config::Config;
 use crate::decode::{DLT_EN10MB, DLT_IPV4, DLT_IPV6, Decoder};
 use crate::packet::{MProto, Packet};
@@ -61,12 +62,13 @@ impl<'a> Rd<'a> {
         self.bytes((4 - n % 4) % 4)?;
         Some(v)
     }
-    fn u32s(&mut self, max: usize) -> Option<()> {
+    fn u32s(&mut self, max: usize) -> Option<Vec<u32>> {
         let n = self.u32()? as usize;
         if n > max {
             return None;
         }
-        self.bytes(n.checked_mul(4)?).map(|_| ())
+        let b = self.bytes(n.checked_mul(4)?)?;
+        Some(b.chunks(4).map(|c| u32::from_be_bytes([c[0], c[1], c[2], c[3]])).collect())
     }
     fn done(&self) -> bool {
         self.o == self.b.len()
@@ -94,11 +96,15 @@ struct Sample {
     dst_mac: Option<[u8; 6]>,
     bytes: u64,
     extra: Option<Box<FlowExtra>>,
+    ff: Option<Box<FlowFields>>,
 }
 
 /// What an extended flow record contributes.
 enum Ext {
-    Vlan(u16),
+    /// Extended switch: source VLAN, destination VLAN.
+    Vlan(u16, u16),
+    /// Router / gateway / MPLS / NAT data (`flow.*` fields).
+    Ff(FlowFields),
     Macs([u8; 6], [u8; 6]),
     Extra(FlowExtra),
     /// Known format, nothing to use.
@@ -128,30 +134,52 @@ fn ext_record(fmt: u32, d: &[u8]) -> Ext {
             // extended switch: src vlan, src priority, dst vlan, dst priority
             1001 => {
                 let v = x.u32()?;
-                x.bytes(12)?;
-                Ext::Vlan((v & 0xfff) as u16)
+                x.u32()?;
+                let d = x.u32()?;
+                x.u32()?;
+                Ext::Vlan((v & 0xfff) as u16, (d & 0xfff) as u16)
             }
             // extended router: next hop, src/dst mask
             1002 => {
-                x.addr()?;
-                x.bytes(8)?;
-                Ext::Skip
+                let mut f = FlowFields::default();
+                f.ip(ff::NEXTHOP, x.addr()?);
+                f.int(ff::SRC_MASK, x.u32()? as u64);
+                f.int(ff::DST_MASK, x.u32()? as u64);
+                Ext::Ff(f)
             }
             // extended gateway: next hop, as, src as, src peer as, as path segments, communities, localpref
             1003 => {
-                x.addr()?;
-                x.bytes(12)?;
+                let mut f = FlowFields::default();
+                f.ip(ff::BGP_NEXTHOP, x.addr()?);
+                x.u32()?; // the router's own AS
+                f.int(ff::SRC_AS, x.u32()? as u64);
+                f.int(ff::PREV_AS, x.u32()? as u64);
                 let n = x.u32()?;
                 if n > 1024 {
                     return None;
                 }
+                let mut path = Vec::new();
+                let (mut first, mut last) = (0u32, 0u32);
                 for _ in 0..n {
-                    x.u32()?; // segment type
-                    x.u32s(1024)?;
+                    let t = x.u32()?; // segment type: 1 AS_SET, 2 AS_SEQUENCE
+                    let a = x.u32s(1024)?;
+                    if let (Some(&a0), Some(&a1)) = (a.first(), a.last()) {
+                        if first == 0 {
+                            first = a0;
+                        }
+                        last = a1;
+                    }
+                    let j: Vec<String> = a.iter().map(|v| v.to_string()).collect();
+                    path.push(if t == 1 { format!("{{{}}}", j.join(",")) } else { j.join(" ") });
                 }
-                x.u32s(1024)?;
-                x.u32()?;
-                Ext::Skip
+                f.str(ff::AS_PATH, path.join(" "));
+                f.int(ff::NEXT_AS, first as u64);
+                f.int(ff::DST_AS, last as u64);
+                for c in x.u32s(1024)? {
+                    f.str(ff::COMMUNITY, format!("{}:{}", c >> 16, c & 0xffff));
+                }
+                f.int(ff::LOCAL_PREF, x.u32()? as u64);
+                Ext::Ff(f)
             }
             // extended user: src charset, src user, dst charset, dst user
             1004 => {
@@ -188,16 +216,20 @@ fn ext_record(fmt: u32, d: &[u8]) -> Ext {
             }
             // extended mpls: next hop, in label stack, out label stack
             1006 => {
-                x.addr()?;
-                x.u32s(256)?;
-                x.u32s(256)?;
-                Ext::Skip
+                let mut f = FlowFields::default();
+                f.ip(ff::NEXTHOP, x.addr()?);
+                for l in x.u32s(256)?.into_iter().chain(x.u32s(256)?) {
+                    // label stack entries (label << 12 | exp | bos | ttl); a bare 20-bit label is kept as is
+                    f.int(ff::MPLS, if l > 0xf_ffff { (l >> 12) as u64 } else { l as u64 });
+                }
+                Ext::Ff(f)
             }
             // extended nat: src, dst address
             1007 => {
-                x.addr()?;
-                x.addr()?;
-                Ext::Skip
+                let mut f = FlowFields::default();
+                f.ip(ff::NAT_SRC_IP, x.addr()?);
+                f.ip(ff::NAT_DST_IP, x.addr()?);
+                Ext::Ff(f)
             }
             // mpls tunnel / vc: name, id, cos
             1008 | 1009 => {
@@ -223,8 +255,10 @@ fn ext_record(fmt: u32, d: &[u8]) -> Ext {
             }
             // nat port: src, dst port
             1020 => {
-                x.bytes(8)?;
-                Ext::Skip
+                let mut f = FlowFields::default();
+                f.int(ff::NAT_SRC_PORT, x.u32()? as u64);
+                f.int(ff::NAT_DST_PORT, x.u32()? as u64);
+                Ext::Ff(f)
             }
             // L2 tunnel egress/ingress: sampled ethernet
             1021 | 1022 => {
@@ -309,12 +343,25 @@ impl SflowDecoder {
         }
         let Some(rate) = r.u32() else { return false };
         r.o += 8; // pool, drops
-        r.o += if expanded { 16 } else { 8 }; // input/output
+        // input/output interface: compact = format (2 bits) + value (30 bits); expanded = format, value
+        let (inp, outp) = if expanded {
+            let (Some(fi), Some(vi), Some(fo), Some(vo)) = (r.u32(), r.u32(), r.u32(), r.u32()) else { return false };
+            ((fi == 0).then_some(vi), (fo == 0).then_some(vo))
+        } else {
+            let (Some(i), Some(o)) = (r.u32(), r.u32()) else { return false };
+            ((i >> 30 == 0).then_some(i & 0x3fff_ffff), (o >> 30 == 0).then_some(o & 0x3fff_ffff))
+        };
         let Some(nrec) = r.u32() else { return false };
         let mut sample: Option<Sample> = None;
         let mut vlan = None;
         let mut macs = None;
         let mut extra: Option<Box<FlowExtra>> = None;
+        let mut fx = FlowFields::default();
+        if self.opt.extra_fields {
+            fx.int(ff::IN_IF, inp.unwrap_or(0) as u64);
+            fx.int(ff::OUT_IF, outp.unwrap_or(0) as u64);
+            fx.int(ff::SAMPLING, rate as u64);
+        }
         for _ in 0..nrec {
             let (Some(fmt), Some(len)) = (r.u32(), r.u32()) else { return false };
             let Some(d) = r.bytes(len as usize) else { return false };
@@ -340,7 +387,15 @@ impl SflowDecoder {
                 }
                 3 | 4 => {}
                 _ => match ext_record(fmt, d) {
-                    Ext::Vlan(v) => vlan = Some(v),
+                    Ext::Vlan(v, d) => {
+                        vlan = Some(v);
+                        if self.opt.extra_fields {
+                            fx.int(ff::IN_VLAN, v as u64);
+                            fx.int(ff::OUT_VLAN, d as u64);
+                        }
+                    }
+                    Ext::Ff(f) if self.opt.extra_fields => fx.merge(&f, false),
+                    Ext::Ff(_) => {}
                     Ext::Macs(a, b) => macs = Some((a, b)),
                     Ext::Extra(e) => super::merge_extra(&mut extra, &Some(Box::new(e))),
                     Ext::Skip => {}
@@ -363,6 +418,9 @@ impl SflowDecoder {
             s.dst_mac = Some(b);
         }
         s.extra = extra;
+        if !fx.v.is_empty() {
+            s.ff = Some(Box::new(fx));
+        }
         let rate = rate.max(1) as u64;
         self.add(agent, sub, s, rate, now, out);
         true
@@ -413,6 +471,7 @@ impl SflowDecoder {
             dst_mac: None,
             bytes: frame_len.saturating_sub(stripped) as u64,
             extra: None,
+            ff: None,
         };
         match p.m.ip_protocol {
             6 | 17 | 132 => {
@@ -475,6 +534,8 @@ impl SflowDecoder {
         self.idle.insert((now, seq), k);
         let r = &mut e.rec;
         super::merge_extra(&mut r.extra, &s.extra);
+        let reverse = !(r.src == s.src && r.sport == s.sport);
+        super::merge_ff(&mut r.ff, &s.ff, reverse);
         r.last_ms = r.last_ms.max(now);
         r.first_ms = r.first_ms.min(now);
         r.sampling = r.sampling.max(rate as u32);
@@ -572,5 +633,6 @@ fn simple(src: [u8; 16], dst: [u8; 16], sp: u32, dp: u32, proto: u8, fl: u32, le
         dst_mac: None,
         bytes: len,
         extra: None,
+        ff: None,
     }
 }

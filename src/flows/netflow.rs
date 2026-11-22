@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use super::{FlowKind, FlowOptions, FlowRecord, FlowStats, v4};
+use super::{FlowFields, FlowKind, FlowOptions, FlowRecord, FlowStats, ff, v4};
 
 /// RFC 5103 reverse information elements enterprise number.
 const PEN_REVERSE: u32 = 29305;
@@ -139,11 +139,11 @@ impl NetflowDecoder {
         let count = be16(p, 2) as usize;
         let uptime = be32(p, 4);
         let export_ms = be32(p, 8) as i64 * 1000 + be32(p, 12) as i64 / 1_000_000;
-        let (engine, samp) = if ver == 5 {
+        let (engine, samp, raw_samp) = if ver == 5 {
             let samp = (be16(p, 22) & 0x3fff) as u32;
-            (((p[20] as u32) << 8) | p[21] as u32, if self.opt.scale_sampling && samp > 1 { samp } else { 1 })
+            (((p[20] as u32) << 8) | p[21] as u32, if self.opt.scale_sampling && samp > 1 { samp } else { 1 }, samp)
         } else {
-            (0, 1)
+            (0, 1, 0)
         };
         let mut ok = true;
         for i in 0..count {
@@ -174,6 +174,24 @@ impl NetflowDecoder {
             };
             if f.proto != 6 {
                 f.tcp_flags = 0;
+            }
+            if self.opt.extra_fields {
+                // v1/v5/v7 common: nexthop 8, input 12, output 14, tos 39; v5/v7: src/dst AS 40/42, masks 44/45
+                let mut x = FlowFields::default();
+                x.ip(ff::NEXTHOP, v4(r[8..12].try_into().unwrap()));
+                x.int(ff::IN_IF, be16(r, 12) as u64);
+                x.int(ff::OUT_IF, be16(r, 14) as u64);
+                x.int(ff::TOS, r[39] as u64);
+                if ver != 1 {
+                    x.int(ff::SRC_AS, be16(r, 40) as u64);
+                    x.int(ff::DST_AS, be16(r, 42) as u64);
+                    x.int(ff::SRC_MASK, r[44] as u64);
+                    x.int(ff::DST_MASK, r[45] as u64);
+                }
+                if raw_samp > 1 {
+                    x.int(ff::SAMPLING, raw_samp as u64);
+                }
+                f.ff = Some(Box::new(x));
             }
             out.push(f);
         }
@@ -381,7 +399,7 @@ impl NetflowDecoder {
                 }
                 continue;
             }
-            match record(exporter, &vals, hdr, stream, self.opt.scale_sampling) {
+            match record(exporter, &vals, hdr, stream, self.opt.scale_sampling, self.opt.extra_fields) {
                 Some(r) => out.push(r),
                 None => st.records_no_ip += 1,
             }
@@ -396,7 +414,10 @@ fn stream_take(streams: &mut HashMap<StreamKey, StreamState>, key: StreamKey, id
 }
 
 /// Build a flow record from the decoded fields of one data record.
-fn record(exporter: [u8; 16], vals: &[(&TField, &[u8])], hdr: Hdr, stream: &StreamState, scale: bool) -> Option<FlowRecord> {
+fn record(exporter: [u8; 16], vals: &[(&TField, &[u8])], hdr: Hdr, stream: &StreamState, scale: bool, extra: bool) -> Option<FlowRecord> {
+    let mut x = FlowFields::default();
+    let ip4 = |v: &[u8]| v4(v.try_into().unwrap());
+    let ip6 = |v: &[u8]| -> [u8; 16] { v.try_into().unwrap() };
     let mut r = FlowRecord { kind: Some(hdr.kind), exporter, domain: hdr.domain, sampling: 1, ..Default::default() };
     let (mut src, mut dst) = (None, None);
     let (mut first, mut last): (Option<i64>, Option<i64>) = (None, None);
@@ -475,7 +496,40 @@ fn record(exporter: [u8; 16], vals: &[(&TField, &[u8])], hdr: Hdr, stream: &Stre
             56 if v.len() == 6 => r.src_mac = Some((*v).try_into().unwrap()),
             80 if v.len() == 6 => r.dst_mac = Some((*v).try_into().unwrap()),
             57 if v.len() == 6 && r.dst_mac.is_none() && hdr.kind == FlowKind::NetflowV9 => r.dst_mac = Some((*v).try_into().unwrap()),
-            58 | 243 => r.vlan = Some(be(v) as u16 & 0x0fff),
+            58 | 243 => {
+                r.vlan = Some(be(v) as u16 & 0x0fff);
+                x.int(ff::IN_VLAN, be(v) & 0x0fff);
+            }
+            59 | 254 => x.int(ff::OUT_VLAN, be(v) & 0x0fff),
+            5 => x.int(ff::TOS, *v.last().unwrap() as u64),
+            195 => x.int(ff::TOS, (*v.last().unwrap() as u64 & 0x3f) << 2),
+            9 | 29 => x.int(ff::SRC_MASK, be(v)),
+            13 | 30 => x.int(ff::DST_MASK, be(v)),
+            10 => x.int(ff::IN_IF, be(v)),
+            14 => x.int(ff::OUT_IF, be(v)),
+            15 if v.len() == 4 => x.ip(ff::NEXTHOP, ip4(v)),
+            62 if v.len() == 16 => x.ip(ff::NEXTHOP, ip6(v)),
+            18 if v.len() == 4 => x.ip(ff::BGP_NEXTHOP, ip4(v)),
+            63 if v.len() == 16 => x.ip(ff::BGP_NEXTHOP, ip6(v)),
+            16 => x.int(ff::SRC_AS, be(v)),
+            17 => x.int(ff::DST_AS, be(v)),
+            128 => x.int(ff::NEXT_AS, be(v)),
+            129 => x.int(ff::PREV_AS, be(v)),
+            136 => x.int(ff::END_REASON, be(v)),
+            225 if v.len() == 4 => x.ip(ff::NAT_SRC_IP, ip4(v)),
+            226 if v.len() == 4 => x.ip(ff::NAT_DST_IP, ip4(v)),
+            281 if v.len() == 16 => x.ip(ff::NAT_SRC_IP, ip6(v)),
+            282 if v.len() == 16 => x.ip(ff::NAT_DST_IP, ip6(v)),
+            227 => x.int(ff::NAT_SRC_PORT, be(v)),
+            228 => x.int(ff::NAT_DST_PORT, be(v)),
+            230 => x.int(ff::NAT_EVENT, be(v)),
+            // Cisco ASA (NSEL) NetFlow v9 translation elements
+            40001 if v.len() == 4 && hdr.kind == FlowKind::NetflowV9 => x.ip(ff::NAT_SRC_IP, ip4(v)),
+            40002 if v.len() == 4 && hdr.kind == FlowKind::NetflowV9 => x.ip(ff::NAT_DST_IP, ip4(v)),
+            40003 if hdr.kind == FlowKind::NetflowV9 => x.int(ff::NAT_SRC_PORT, be(v)),
+            40004 if hdr.kind == FlowKind::NetflowV9 => x.int(ff::NAT_DST_PORT, be(v)),
+            // mplsTopLabelStackSection .. mplsLabelStackSection10: label(20) exp(3) bos(1)
+            70..=79 => x.int(ff::MPLS, be(v) >> 4),
             34 | 50 | 305 => {
                 let s = be(v) as u32;
                 if s > 0 {
@@ -534,6 +588,14 @@ fn record(exporter: [u8; 16], vals: &[(&TField, &[u8])], hdr: Hdr, stream: &Stre
         r.tcp_flags = 0;
         r.rev_tcp_flags = 0;
     }
+    if extra {
+        if sampling > 1 {
+            x.int(ff::SAMPLING, sampling as u64);
+        }
+        if !x.v.is_empty() {
+            r.ff = Some(Box::new(x));
+        }
+    }
     Some(r)
 }
 
@@ -564,6 +626,12 @@ mod tests {
         r[34..36].copy_from_slice(&80u16.to_be_bytes());
         r[37] = 0x12;
         r[38] = 6;
+        r[8..12].copy_from_slice(&[10, 9, 9, 9]); // nexthop
+        r[12..16].copy_from_slice(&[0, 3, 0, 4]); // input, output
+        r[39] = 0x28; // tos
+        r[40..44].copy_from_slice(&[0xfc, 0, 0xfc, 1]); // src/dst AS 64512/64513
+        r[44] = 24;
+        r[45] = 0; // dst mask 0: not reported
         let mut d = NetflowDecoder::new(opt());
         let mut out = Vec::new();
         assert!(d.datagram([0; 16], &p, 0, &mut out, &mut FlowStats::default()));
@@ -571,6 +639,13 @@ mod tests {
         assert_eq!(out[0].first_ms, 1_700_000_000_000 - 10_000);
         assert_eq!(out[0].last_ms, 1_700_000_000_000 - 500);
         assert_eq!((out[0].packets, out[0].bytes, out[0].sport, out[0].dport, out[0].tcp_flags), (7, 700, 1234, 80, 0x12));
+        let x = out[0].ff.as_ref().unwrap();
+        let ints = |i| x.get(i).cloned().collect::<Vec<_>>();
+        assert_eq!(ints(ff::NEXTHOP), vec![super::super::FfVal::Ip(v4([10, 9, 9, 9]))]);
+        for (i, n) in [(ff::IN_IF, 3), (ff::OUT_IF, 4), (ff::TOS, 0x28), (ff::SRC_AS, 64512), (ff::DST_AS, 64513), (ff::SRC_MASK, 24)] {
+            assert_eq!(ints(i), vec![super::super::FfVal::Int(n)]);
+        }
+        assert!(ints(ff::DST_MASK).is_empty());
     }
 
     #[test]
