@@ -12,7 +12,8 @@ scripts/all-oracles.sh          # ALL PASS on edbd401
   python        35/35 files                        4657/4657 values  (also PYOPTS="-o pythonMode=per-shard -o packetThreads=2|4")
   filenameops   12/12 files                         1926/1926 values
   magic        219/219 files                       93006/93006 values (magicMode=libmagic|libmagicnotext|both)
-cargo test --release            # all pass (194 lib tests + integration tests)
+  arkime7      200/200 files   927/927 sessions   56365/56365 values (arkimeVersion=7 vs dev7 b4ebe088a goldens)
+cargo test --release            # all pass (212 lib tests + integration tests; tests/sinks.rs with ES/ClickHouse/Postgres)
 (cd crates/coordinator && cargo test --release)   # all pass (needs Postgres; ES for delete tests: ARKCOORD_TEST_ES)
 ```
 
