@@ -95,10 +95,40 @@ pub fn define_pre_parsers(r: &mut FieldRegistry) -> CoreFields {
         }
     }
     // core mprotocol "parsers"
-    let arp_mac = d(r, "arp", "lotermfield", "arp.mac", "arp.mac", StrHash, CNT);
-    let arp_oui = d(r, "arp", "termfield", "arp.oui", "arp.oui", StrHash, CNT);
-    let arp_opcode = d(r, "arp", "integer", "arp.opcode", "arp.opcode", IntGHash, CNT | INTERN);
-    let arp_ip = d(r, "arp", "ip", "arp.ip", "arp.ip", IpGHash, CNT);
+    // Arkime 6 disables arp.so (no field docs), dev7 loads it: its docs (arp.c)
+    let (arp_mac, arp_oui, arp_opcode, arp_ip) = if crate::config::arkime7() {
+        (
+            r.define(
+                "arp",
+                "lotermfield",
+                "arp.mac",
+                "ARP Sender MAC",
+                "arp.mac",
+                "Ethernet sender hardware address from ARP replies (the trustworthy IP\u{2194}MAC binding for srcIp)",
+                StrHash,
+                CNT,
+            ),
+            r.define("arp", "termfield", "arp.oui", "ARP Sender OUI", "arp.oui", "Ethernet sender OUI from ARP replies", StrHash, CNT),
+            r.define("arp", "integer", "arp.opcode", "ARP Opcode", "arp.opcode", "ARP operation (1=request, 2=reply)", IntGHash, CNT | INTERN),
+            r.define(
+                "arp",
+                "ip",
+                "arp.ip",
+                "ARP Sender IP",
+                "arp.ip",
+                "Sender protocol address from ARP replies (the IP side of the trustworthy IP\u{2194}MAC binding)",
+                IpGHash,
+                CNT,
+            ),
+        )
+    } else {
+        (
+            d(r, "arp", "lotermfield", "arp.mac", "arp.mac", StrHash, CNT),
+            d(r, "arp", "termfield", "arp.oui", "arp.oui", StrHash, CNT),
+            d(r, "arp", "integer", "arp.opcode", "arp.opcode", IntGHash, CNT | INTERN),
+            d(r, "arp", "ip", "arp.ip", "arp.ip", IpGHash, CNT),
+        )
+    };
     let esis_type = d(r, "esis", "lotermfield", "esis.type", "esis.type", StrGHash, INTERN);
     let icmp_type = d(r, "general", "integer", "icmp.type", "icmp.type", IntGHash, INTERN);
     let icmp_code = d(r, "general", "integer", "icmp.code", "icmp.code", IntGHash, INTERN);
