@@ -1,0 +1,82 @@
+# ark-ingest dev stack (PLAN.md §5 Phase 0 item 6). Start/stop with dev/up.sh / dev/down.sh.
+# Host ports are offset (+20000) so they do not clash with a regular Arkime/ES install on the same box.
+#   ES 29200, Postgres 25432, viewer 28005, WISE 28081, coordinator 28090
+# The viewer and WISE are the unmodified upstream node apps from an Arkime checkout at the pinned oracle
+# commit (ARKIME_SRC, mounted read-only; it must have node_modules and viewer/vueapp/dist built).
+name: ark-dev
+
+x-arkime-node: &arkime-node
+  image: node:22-bookworm-slim
+  user: "${DEV_UID:-1000}:${DEV_GID:-1000}"
+  volumes:
+    - ${ARKIME_SRC:?set ARKIME_SRC (dev/up.sh does)}:/arkime:ro
+    - ./run:/run-dev
+  restart: unless-stopped
+
+services:
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.15.0
+    environment:
+      discovery.type: single-node
+      xpack.security.enabled: "false"
+      xpack.security.enrollment.enabled: "false"
+      cluster.name: ark-dev
+      ES_JAVA_OPTS: -Xms2g -Xmx2g
+    ports: ["127.0.0.1:29200:9200"]
+    volumes: [es-data:/usr/share/elasticsearch/data]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf 'http://localhost:9200/_cluster/health?wait_for_status=yellow&timeout=5s'"]
+      interval: 5s
+      timeout: 10s
+      retries: 60
+
+  postgres:
+    image: postgres:18
+    environment:
+      POSTGRES_USER: arkingest
+      POSTGRES_PASSWORD: arkingest
+      POSTGRES_DB: arkingest
+    ports: ["127.0.0.1:25432:5432"]
+    volumes: [pg-data:/var/lib/postgresql]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U arkingest"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+
+  wise:
+    <<: *arkime-node
+    working_dir: /arkime/wiseService
+    command: ["node", "wiseService.js", "-c", "/run-dev/wise.ini"]
+    ports: ["127.0.0.1:28081:8081"]
+    depends_on:
+      elasticsearch: { condition: service_healthy }
+
+  viewer:
+    <<: *arkime-node
+    working_dir: /arkime/viewer
+    command: ["node", "viewer.js", "-c", "/run-dev/viewer.ini", "-n", "dev"]
+    ports: ["127.0.0.1:28005:8005"]
+    depends_on:
+      elasticsearch: { condition: service_healthy }
+      wise: { condition: service_started }
+
+  coordinator:
+    image: ark-coordinator:dev
+    build:
+      context: ..
+      dockerfile: docker/ark-coordinator.Dockerfile
+      args: { CARGO_BUILD_JOBS: "2" }
+    environment:
+      ARK_CONFIG: /run-dev/coordinator.yaml
+      RUST_LOG: info
+    volumes: [./run:/run-dev:ro]
+    ports: ["127.0.0.1:28090:8090"]
+    depends_on:
+      postgres: { condition: service_healthy }
+      elasticsearch: { condition: service_healthy }
+    restart: unless-stopped
+
+volumes:
+  es-data:
+  pg-data:
