@@ -3,7 +3,7 @@
 //!
 //! Usage: compare_arkime <arkime-file> <zstd|gzip|none> [sessions.json] [fileNum]
 //!          [--files-doc doc.json] [--kek passphrase]
-//! sessions.json: an ES `_search` response with `_source.packetPos` (gap0, or localIndex triples
+//! sessions.json: an ES `_search` response with `_source.packetPos` (gap0 / raw, or localIndex triples
 //! when the files doc says `packetPosEncoding: localIndex`; the index file is then read from the
 //! doc's `indexFilename`). `--files-doc` (the `_source` of the `<prefix>files` doc) is needed for
 //! encrypted files (`--kek` = the `[keks]` passphrase): the DEK is unwrapped and reused, so the
@@ -153,6 +153,11 @@ fn main() {
     let ourset: BTreeSet<u64> = pos.iter().copied().collect();
     let local = doc.as_ref().is_some_and(|d| s(d, "packetPosEncoding") == "localIndex");
     let index = doc.as_ref().filter(|_| local).map(|d| std::fs::read(s(d, "indexFilename")).unwrap());
+    // files doc without packetPosEncoding = raw positions (gapPacketPos=false)
+    let pmode = match &doc {
+        Some(d) if s(d, "packetPosEncoding") != "gap0" => PacketPosMode::Raw,
+        _ => PacketPosMode::Gap0,
+    };
     let (mut sessions, mut matched, mut total, mut reenc_same) = (0, 0, 0, 0);
     for h in v["hits"]["hits"].as_array().unwrap() {
         let pp: Vec<i64> = h["_source"]["packetPos"].as_array().unwrap().iter().map(|x| x.as_i64().unwrap()).collect();
@@ -175,8 +180,8 @@ fn main() {
             }
             continue;
         }
-        let dec = decode_packet_pos(PacketPosMode::Gap0, &pp);
-        let mut enc = PacketPosEncoder::new(PacketPosMode::Gap0);
+        let dec = decode_packet_pos(pmode, &pp);
+        let mut enc = PacketPosEncoder::new(pmode);
         let mut file = 0;
         for &p in &dec {
             if p < 0 {

@@ -791,7 +791,7 @@ impl State {
 
     /// db.c `arkime_db_create_file_full`: round-robin rotates after picking; the free-space
     /// algorithms pick the entry with the most free space (ties -> later entry), measured on the
-    /// `pcapDir` entry itself; entries that can't be measured are skipped.
+    /// `pcapDir` entry itself (created first if missing); entries that can't be measured are skipped.
     fn pick_dir(&mut self, o: &RewriteOptions) -> String {
         let n = o.dirs.len();
         if self.dir_pos >= n {
@@ -806,6 +806,11 @@ impl State {
             DirAlgorithm::MaxFreePercent | DirAlgorithm::MaxFreeBytes => {
                 let mut best = 0f64;
                 for (i, b) in o.base_dirs.iter().enumerate() {
+                    if self.write_files && !self.dirs_ready.contains(b) {
+                        // a missing entry can't be measured; create it so it can be chosen
+                        let _ = std::fs::create_dir_all(b);
+                        self.dirs_ready.insert(b.clone());
+                    }
                     let Some((avail, blocks, frsize)) = statvfs(b) else { continue };
                     let v = if o.dir_algorithm == DirAlgorithm::MaxFreePercent {
                         if blocks == 0 {
