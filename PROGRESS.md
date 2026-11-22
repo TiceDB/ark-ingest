@@ -87,6 +87,9 @@ cargo test --release            # all pass (213 lib tests + integration tests; t
   dns/smtp/imap/pop3/ftp/irc/nbns/ssdp, smb/dcerpc/krb5/ldap/rdp/tds/mysql/postgresql/oracle, telecom, ICS,
   misc/gtp/bgp/dhcp, ...); helpers in `src/parsers/util/` (asn1, ntlm, bsb, http_parser, hpack, magic, glib);
   named-function registry (`ParserInit::add_named_func`). JA3/JA3S/JA4 byte-identical.
+- JA4+ (Arkime's closed ja4plus plugin): JA4S, JA4X, JA4SSH in `src/parsers/ja4plus.rs`, opt-in `ja4plus=true`
+  (FoxIO License 1.1, see DEVIATIONS.md "JA4+"). Verified by: unit tests against FoxIO's published example
+  fingerprints, `tests/ja4plus.rs` on the corpus tls/dtls/ssh pcaps (on: only the new fields appear; off: unchanged).
 - Every parser's state is spillable (serde), see ARCHITECTURE.md "Spillable parser state".
 - Verified by: corpus parity 905/905 sessions, 54176/54176 values (100%, 0 missing, 0 extra).
 - Large inputs (`oracle/large/diff.py`, oracle/large/RESULTS.md): scan 500k, scan5 2.5M, bulk 48 and mixed
@@ -277,8 +280,6 @@ Inputs
   AS paths, post-NAT addresses) have no Arkime field and are not stored. NetFlow v9 over TCP is not framed
   (not standardised; IPFIX only). Encrypted nfcapd files do not exist (no nfdump version implements it).
 Parsers / fields
-- ja4plus-only named functions (`tls_process_certificate_wInfo`: ja4x/ja4s), `ssh_counting200`,
-  `dtls_process_server_hello` (no open-source provider).
 Python
 - `pythonMode=free-threaded` is implemented but untested: no free-threaded CPython (python3.14t) package in apt
   on the dev box; a GIL build refuses the mode with an error.

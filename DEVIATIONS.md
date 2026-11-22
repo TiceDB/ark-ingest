@@ -93,8 +93,7 @@ or where Arkime behaviour looks like a bug that we currently *match*.
 * quic.c: `quic_2445_udp_parser` loops over frames but returns on the first one (ported as a single check).
 
 ## Not ported (no open-source provider)
-* Named functions `tls_process_certificate_wInfo` (ja4plus: ja4x/ja4s), `ssh_counting200`, `dtls_process_server_hello` and the
-  internal `cert.alt` rules field (`arkime_field_by_exp_add_internal`, needs the rules engine).
+* The internal `cert.alt` rules field (`arkime_field_by_exp_add_internal`, needs the rules engine).
 * adb.c: on port 5037, a client-server frame whose 4-byte length is not hex clears `isClientServer` but keeps the
   buffered bytes, which are then parsed as transport messages (usually dropped by the magic check).
 * bacnet.c: object-name extraction scans byte-by-byte for anything that looks like a CharacterString tag, so a
@@ -206,3 +205,26 @@ start minute; tags add `ipfix`/`nfcapd`/`sflow`/`sampled`; index suffix from `la
 | Late detection | — | watermark sent to the coordinator = newest packet − `lateSlackSeconds` (60) |
 | Overlap accounting | per file | for overlap groups the balanced record is per group (`accounting.group`), each file reports its own packets/bytes/duplicates |
 | `budget_exhausted` | — | released once per stream and process when the engine admitted input over budget (nothing spillable); `wtest.py budget` |
+
+## JA4+ (`ja4plus=true`, off by default)
+Arkime gets JA4S, JA4X and JA4SSH from its closed `ja4plus` plugin through the named functions
+`tls_process_server_hello`/`dtls_process_server_hello`, `tls_process_certificate_wInfo` and `ssh_counting200`.
+ark-ingest implements them (`src/parsers/ja4plus.rs`) from FoxIO's public description (github.com/FoxIO-LLC/ja4:
+README examples and the technical_details diagrams), not from the plugin, so values are not oracle-checked.
+
+Licence: JA4 (`tls.ja4`, always on) is BSD-3-Clause. JA4S/JA4X/JA4SSH are JA4+, patent-pending and licensed under the
+FoxIO License 1.1 (https://github.com/FoxIO-LLC/ja4/blob/main/LICENSE): use, modify and distribute for non-commercial
+purposes only — personal use, academic research, testing/evaluation, and internal business use that does not monetize
+it; offering it as a hosted/managed service, or using it to give value to paying customers, needs an OEM licence from
+FoxIO; recipients must get the licence terms or its URL; JA4+ is a FoxIO trademark. Hence opt-in: with `ja4plus` unset
+no field is defined, nothing is computed and output is byte-identical to before.
+
+Fields (Arkime db.pl mappings): `tls.ja4s`, `tls.ja4s_r` (with `ja4Raw=true`), `cert.ja4x`/`cert.ja4x_r` (`ja4x_r` with
+`ja4Raw=true`; keys appended to each cert object like `arkime_field_certsinfo_update_extra`), `ssh.ja4ssh`.
+Friendly names/help text are ours (the plugin's field docs are not public).
+
+| Fingerprint | ark-ingest | Notes |
+|---|---|---|
+| JA4S | `{t\|q\|d}{ver}{#ext:02}{alpn}_{cipher:04x}_{sha256_12(ext types in wire order)}`; ver from supported_versions else legacy (DTLS `d1/d2/d3`); raw keeps the comma list | matches FoxIO's Sliver/SoftEther/IcedID examples; GREASE extension types are skipped (servers do not send them); `q` for TLS over other UDP (OpenVPN) like JA4 |
+| JA4X | sha256_12 of the comma-joined hex OID bytes of issuer RDN types, subject RDN types, extension ids, in order; raw keeps the lists | matches FoxIO's Cobalt Strike/SoftEther/Sliver/Qakbot examples. An empty list is `000000000000` (current README); FoxIO's older diagram shows `e3b0c44298fc` (sha256 of "") for Qakbot. Certs that fail strict DER parsing get no JA4X |
+| JA4SSH | `c{mode}s{mode}_c{pkts}s{pkts}_c{acks}s{acks}` over a window | the window is Arkime's ssh.c hook: 200 *payload* packets (FoxIO: 200 packets incl. ACKs), emitted every window and on each save (partial window, not reset, like ssh.c); the parser only sees payload, so bare ACKs are the session's other packets per direction from the window's first payload packet on (a FIN/RST counts too); mode ties go to the smaller length (FoxIO does not define ties); ssh2.pcap = `c16s23_c7s6_c2s4` |
