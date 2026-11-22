@@ -897,6 +897,8 @@ fn statvfs(path: &str) -> Option<(u64, u64, u64)> {
     if unsafe { libc::statvfs(c.as_ptr(), &mut v) } != 0 {
         return None;
     }
+    // statvfs field widths differ between platforms (u32 on some 32 bit targets)
+    #[allow(clippy::unnecessary_cast)]
     Some((v.f_bavail as u64, v.f_blocks as u64, v.f_frsize as u64))
 }
 
