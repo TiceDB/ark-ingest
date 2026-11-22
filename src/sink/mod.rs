@@ -115,7 +115,9 @@ pub fn build(raw: &RawConfig) -> Result<Option<Box<dyn DocOutput>>, String> {
         #[cfg(feature = "kafka")]
         Target::Kafka(f) => Ok(Some(Box::new(kafka::KafkaSink::new(raw, f)?))),
         #[cfg(not(feature = "kafka"))]
-        Target::Kafka(_) => Err("the kafka plugin is configured but this ark-ingest was built without the `kafka` feature (cargo build --features kafka)".into()),
+        Target::Kafka(_) => {
+            Err("the kafka plugin is configured but this ark-ingest was built without the `kafka` feature (cargo build --features kafka)".into())
+        }
     }
 }
 
