@@ -180,12 +180,15 @@ cargo test --release            # all pass (194 lib tests + integration tests)
   1/2 threads == whole stream), coordinator `tests/partitions.rs`, `wtest.py partition` (mixed slice + mash,
   K=2, K=3 and K=3 with kill -9 of partition workers == K=1 by `_id`/`_source`, files docs equal, ledger done).
 - Rewrite crash safety: mid-file progress checkpoints with open rewritten outputs (`PcapWriter::snapshot/resume`:
-  durable prefix + the open block, byte-identical continuation, aes-ctr re-seeked), per-shard outputs so
+  durable prefix + the open block, byte-identical continuation, aes-ctr re-seeked; gzip continues the stream
+  after the block's Z_FULL_FLUSH with a raw deflater and the checkpointed CRC-32), per-shard outputs so
   positions do not depend on thread interleaving, keyed output numbers recorded with the coordinator before use;
   at lease start unfinished files docs of this lease's outputs not continued by the checkpoint are removed with
   their pcap. Verified by: `wtest.py rewritechaos` (pcapWriteMethod=rewrite, 12 kill -9 incl. right after progress
-  checkpoints, packetThreads 1 and 2: same docs as a clean run and every referenced packet reads back identical
-  bytes; no unfinished files docs).
+  checkpoints, packetThreads 1 and 2, uncompressed + localPcapIndex, gzip: same docs as a clean run, every
+  referenced packet reads back identical bytes, finished files byte-identical; no unfinished files docs);
+  `roundtrip.rs resume_byte_identical` (resume before every 4th packet: gzip levels 1-9, zstd, none, encrypted,
+  short header == uninterrupted bytes) and resumed gzip/zstd files in `viewer_compat.sh` (stock viewer).
 - Spill throughput: pressure from counted allocator bytes (+ non-heap baseline), RSS only beyond
   `memoryRssMargin` (15% of the budget); batched spill writes. mixed.pcap at a 50% cgroup limit (68M):
   134 s -> 27 s (unconstrained 18-22 s on the same loaded box), identical output, maxrss 61 MB; 25% (34M):
@@ -224,9 +227,6 @@ Inputs
 - sFlow extended router/gateway/MPLS/NAT data and NetFlow/IPFIX fields beyond the session fields (next hops,
   AS paths, post-NAT addresses) have no Arkime field and are not stored. NetFlow v9 over TCP is not framed
   (not standardised; IPFIX only). Encrypted nfcapd files do not exist (no nfdump version implements it).
-Storage / rewrite
-- gzip-compressed rewritten outputs (`simpleCompression=gzip`) are not checkpointed mid-file (zlib stream
-  state): a crash replays such an input from the previous checkpoint (zstd / none / aes-256-ctr / xor-2048 resume).
 Parsers / fields
 - ja4plus-only named functions (`tls_process_certificate_wInfo`: ja4x/ja4s), `ssh_counting200`,
   `dtls_process_server_hello` (no open-source provider).
@@ -245,5 +245,5 @@ Viewer at thousands of nodes (stock viewer, no code change)
 - `/api/dstats` Total/Average fails (`max_result_window`), Parliament lists only 1000 nodes, the retention
   column is 0 (aggregates unlocked files only, 1000 nodes); use `hide=old` and Grafana (docs/DEPLOY.md §4).
 Project infrastructure
-- No CI workflow or docker-compose dev stack checked in; fuzzing is the `tests/fuzz.rs` corpus mutation test
-  (no cargo-fuzz targets).
+- `.github/workflows/ci.yml` has only been run step by step locally (actionlint-validated), not on GitHub
+  (repo not pushed).

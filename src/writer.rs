@@ -528,6 +528,9 @@ pub struct OutputSnap {
     /// files-doc key fields: encoding, iv, dek, kek_id, dek_encoding, dek_salt, dek_iv, dek_tag
     pub enc: Option<[String; 8]>,
     pub short_base: Option<u32>,
+    /// gzip: CRC-32 of the uncompressed bytes before `block` (continues the gzip trailer).
+    #[serde(default)]
+    pub gzip_crc: u32,
 }
 
 /// Rewrite state of a progress checkpoint: open outputs and rotation counters.
@@ -712,19 +715,13 @@ impl Storage {
         self.st().open.values().map(|o| o.num).collect()
     }
 
-    /// Can open outputs be checkpointed mid-file (`snapshot`)? Not with gzip compression.
-    pub fn resumable_outputs(&self) -> bool {
-        !matches!(self.st().opts.as_ref().map(|o| o.compression), Some(Compression::Gzip { .. }))
-    }
-
     /// Keep each output's open block in memory so that `snapshot` can checkpoint mid-file.
     pub fn set_resumable(&self, on: bool) {
         self.st().resumable = on;
     }
 
     /// Write out (through the disk queue) and fsync every open output and return their resumable
-    /// state. Call at a barrier (no shard writes concurrently). Err if an output can't be resumed
-    /// (gzip). `localPcapIndex` index files are append-only and need no state: entries written for
+    /// state. Call at a barrier (no shard writes concurrently). `localPcapIndex` index files are append-only and need no state: entries written for
     /// documents of an interrupted attempt stay valid because the replay rewrites identical bytes.
     pub fn snapshot(&self) -> Result<StorageSnap, String> {
         let mut st = self.st();
@@ -757,6 +754,7 @@ impl Storage {
                 stats: (f.filesize, f.packets_size, f.packets, f.first_packet, f.last_packet),
                 enc: ws.encryption.as_ref().map(enc_to_snap),
                 short_base: ws.short_base,
+                gzip_crc: ws.gzip_crc,
             });
         }
         let mut rots: Vec<(OutKey, u32)> = st.rots.iter().map(|(k, v)| (*k, *v)).collect();
@@ -806,6 +804,7 @@ impl Storage {
                 },
                 encryption: s.enc.as_ref().map(enc_from_snap),
                 short_base: s.short_base,
+                gzip_crc: s.gzip_crc,
             };
             let w = SimpleWriter::resume(out, wo, &ws).map_err(|e| format!("resume {}: {e}", s.name))?;
             if let Some(d) = std::path::Path::new(&s.name).parent() {
@@ -830,11 +829,6 @@ impl Storage {
     /// Numbers for rewritten outputs: asked first with the input index and output key (None = next sequence number).
     pub fn set_num_allocator(&self, f: NumAlloc) {
         self.st().num_alloc = Some(f);
-    }
-
-    /// Is input `idx` currently rewritten (from the start, or since an oversize record)?
-    pub fn input_rewritten(&self, idx: u32) -> bool {
-        self.st().inputs.get(idx as usize).is_some_and(|i| i.rewrite)
     }
 
     pub fn mode(&self) -> StorageMode {
