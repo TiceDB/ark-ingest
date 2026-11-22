@@ -76,3 +76,32 @@ fn hash_partitions_union_equals_whole_stream() {
         }
     }
 }
+
+/// `timeoutMode=arkime-strict`: any shard count reproduces one Arkime packet thread (`packetThreads=1`),
+/// incl. the per-packet sweep caps that bind on `arkime_synthetic` (many sessions expiring at once).
+#[test]
+fn arkime_strict_matches_one_packet_thread() {
+    let dir = "/home/ubuntu/arkime/tests/pcap";
+    let names = ["arkime_synthetic", "http-content-gzip", "smtp-starttls", "dns-tcp", "bt-tcp", "long-session", "sctp-www", "cloudshark-bgp-md5", "y2038-bgp"];
+    let pcaps: Vec<String> = names.iter().map(|n| format!("{dir}/{n}.pcap")).filter(|p| std::path::Path::new(p).exists()).collect();
+    if pcaps.is_empty() {
+        return;
+    }
+    // one stream over every file too: sessions and timers of several captures interleave in the queues
+    let all: Vec<&str> = pcaps.iter().map(|s| s.as_str()).collect();
+    let mut cases: Vec<Vec<&str>> = pcaps.iter().map(|p| vec![p.as_str()]).collect();
+    cases.push(all);
+    for c in &cases {
+        let one = docs(c, "packetThreads=1");
+        assert!(!one.is_empty(), "{c:?}");
+        for extra in [
+            "timeoutMode=arkime-strict\npacketThreads=2",
+            "timeoutMode=arkime-strict\npacketThreads=4",
+            "timeoutMode=arkime-strict\npacketThreads=3\nspillForce=true",
+            "timeoutMode=arkime-strict\npacketThreads=2\nmaxStreams=200",
+        ] {
+            let base = if extra.contains("maxStreams") { docs(c, "packetThreads=1\nmaxStreams=200") } else { one.clone() };
+            assert_eq!(base, docs(c, extra), "{c:?} with {extra}");
+        }
+    }
+}

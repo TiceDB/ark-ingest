@@ -98,6 +98,11 @@ impl Shard {
         }
     }
 
+    /// Fingerprint and mprotocol of every open session (arkime-strict checkpoint import).
+    pub fn ckpt_mprotos(&self) -> Vec<([u64; 2], MProto)> {
+        self.table.iter().map(|&i| (self.slab.get(i).fp, self.slab.get(i).mprotocol)).collect()
+    }
+
     /// Live sessions in creation order.
     fn live_by_created(&self) -> Vec<u32> {
         let mut idx: Vec<(u64, u32)> = self.table.iter().map(|&i| (self.slab.get(i).created, i)).collect();
