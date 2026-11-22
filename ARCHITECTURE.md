@@ -87,8 +87,14 @@ sequence number, file-number reservation, stream clock) -> `Shard::on_packet` (t
 **Accounting.** The binary installs `mem::Tracking` as global allocator: live bytes per subsystem tag
 (thread-local tag: reader, session, spill, output, other; batched per thread). The Python heap is added
 through `mem::set_external_heap`. `mem::Budget` = `memoryBudget` (bytes, `512M`, `2G`, or `NN%`; default 80%
-of the cgroup `memory.max`, else of host RAM). "Used" = anonymous RSS (sampled every 10 ms by a thread,
-`/proc/self/statm` resident - shared) + heap growth since the sample. Pressure levels: < 70% normal,
+of the cgroup `memory.max`, else of host RAM). "Used" = counted live bytes (Rust heap + Python heap + the
+non-heap resident baseline measured when the budget is installed), or — when the anonymous RSS (sampled every
+10 ms, `/proc/self/statm` resident - shared, extrapolated by the heap delta) exceeds that by more than
+`memoryRssMargin` × budget (default 0.15; allocator fragmentation) — RSS minus that margin. Counted bytes drop
+as soon as sessions are spilled, so spilling stops at the target instead of chasing an RSS that glibc returns
+slowly (the previous RSS-only rule made mixed.pcap at a 50% cgroup limit spill/restore 556k times, 7-8x
+slower); the RSS term keeps the process under the cgroup limit (80% + 15% of 80% = 92%) and triggers
+`malloc_trim` after spilling. Pressure levels: < 70% normal,
 70-90% spill, 90-100% block admission, > 100% hard. `--mem-report` prints the numbers (and per-session
 heap/RSS at end of input).
 
@@ -106,7 +112,8 @@ TCP out-of-order queues and SCTP state cost one pointer until used. GeoIP databa
 **Spill (T1).** Each shard keeps resident sessions in an LRU list. Under pressure (checked every 64
 packets and while idle) it serialises the least recently used bodies (`spill::encode`: postcard, then zstd
 level `spillCompressLevel`=1 when smaller) into its own spill file in `spillDir` (default `/var/tmp`; must be
-disk, not tmpfs), leaving only the slot. Any access (packet, timer, mid-save, save, end-of-input flush)
+disk, not tmpfs), leaving only the slot; records are batched into 256 KiB writes (reads of a record still
+in the batch are served from it). Any access (packet, timer, mid-save, save, end-of-input flush)
 restores the body first (`Shard::ensure`), so spilling never changes output. The file is unlinked at
 creation; dead records are punched out per 1 MiB region and the file is truncated whenever it holds no
 live record; written ranges are written back and dropped from the page cache every 4 MiB (dirty page cache
@@ -331,6 +338,33 @@ disables wise.so), `oracle/delta.py` (compares the *feature delta* per session, 
   session whose first packet is `draftAfter` seconds (packet time) before the stream clock gets a draft
   document (tag `ingest-draft`, `index` op, `_id` of its next save); the final save overwrites it, or
   deletes it after the final doc is acked when the index changed. Draft ids are kept in the checkpoint.
+* **Hash partitions** (PLAN §4.4 last bullet): for a stream with interface policy `partitions: K` (or
+  automatically when the batch's bytes per hour of packet time exceed `leases.partitionBytesPerHour`) the
+  coordinator turns the batch into K partition leases (`stream_partitions`; the stream row holds the batch with
+  owner `~partitioned`). Partition i reads every file of the batch and decodes every packet (the stream clock
+  and the fragment table are the same in every partition) but dispatches only packets whose session
+  fingerprint has `fp[0] % K == i` (`Engine::partition`, `hashPartition=i/k` for the CLI); shards inside a
+  partition use `fp[1]`. Timeouts use `timeoutMode=exact` (forced), so the union of the partitions equals the
+  unpartitioned exact output (`maxStreams` is a per-shard cap and must not bind). Each partition has its own
+  checkpoint chain (`<stream>/p<i>of<K>/`); a stream checkpoint taken unpartitioned is split on import by the
+  same hash, K stays fixed while sessions are held (until finalized). Accounting: partition 0 accounts packets
+  without session (decode discards, fragments) and the others' sessions as `other_partition`, the other
+  partitions everything but their sessions; the last `complete` merges the K results in the coordinator
+  (packets_read once, sessions/discards/docs summed, `other_partition` dropped, rewritten outputs
+  concatenated) and commits the batch in one transaction. In-place files docs: one per input (number shared
+  through `filenum`), closed by partition 0, session counters summed by the coordinator; stats/dstats are written
+  by partition 0 only; partition 0 asks for re-parse windows.
+* **Rewritten outputs and crashes**: outputs are keyed per (input, linktype, shard, rotation) and every
+  output's number is recorded with the coordinator under that key (`filenum` with `key`, `file_nums`) before the
+  file is created, so a replay reuses names and numbers. Progress checkpoints are also taken while rewriting:
+  `Storage::snapshot` flushes and fsyncs each open output and records its durable prefix (complete zstd blocks,
+  or every byte uncompressed) plus the uncompressed bytes of the open block; `restore` truncates the file to the
+  prefix and replays the block with the same write calls, so the continuation is byte-identical (aes-256-ctr:
+  the DEK is unwrapped with the KEK and the counter re-seeked; gzip outputs are not resumable and keep the old
+  replay-the-input behaviour). With several shards each shard writes its own output files, so positions do not
+  depend on thread interleaving (a mid-file resume needs the same `packetThreads`). At lease start every output
+  number recorded for the lease's files (its partition) whose files doc has no `finishTimestamp` and that the
+  restored checkpoint does not continue is removed with its pcap file; the replay recreates it.
 * **SIGTERM / budget**: input stops at the next 4096-packet tick, a progress checkpoint is written, docs
   are acked and the lease is released (`shutdown` / `budget_exhausted`, the latter once per stream and
   process, when the engine had to admit input over budget because nothing was spillable).

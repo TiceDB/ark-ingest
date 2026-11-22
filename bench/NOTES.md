@@ -76,3 +76,23 @@ gain at half the CPU. Wall times (52-71 s) were dominated by ES indexing and are
   (-21%), output byte-identical (scan/mixed `--tests` md5, corpus parity 100%).
 - CPU s (user+sys, perf task-clock), box heavily loaded by other jobs (load 5-20, wall not comparable):
   scan t1 5.2-5.5 -> 4.2-4.3, t2 5.6-5.9 -> 4.5-4.6; mixed t1 14.0-14.7 -> 12.9-13.9, t2 15.2-17.0 -> 14.5-15.8.
+
+## 2026-11-22 Spill throughput: pressure from counted bytes (scale-out)
+`bench/spill-cgroup.sh` (mixed.pcap / scan.pcap, `oracle/compare.ini` + `maxStreams=1500000`, budget 80% of the
+cgroup limit, `--tests` output written outside the cgroup). Box shared with four other build/test jobs (load
+5-7): wall times vary by +-30% between identical runs, compare within a row.
+
+| run | limit | before (master: RSS pressure) | after (counted + 15% RSS margin, batched spill writes) |
+|---|---|---|---|
+| mixed unconstrained | 4G | 17.8 s, 128 MB | 22.6 s, 126 MB (same binary behaviour, load noise) |
+| mixed 50% | 68M | 134.1 s, 556,410 spill writes, maxrss 60 MB | 27.1 s, 230,771 spill writes, maxrss 61 MB |
+| mixed 25% | 34M | - | 87.1 s, maxrss 39 MB |
+| scan 25% | 85M | 17.0 / 37.1 s, maxrss 85 MB | 21.5 / 25.2 / 40.7 s, maxrss 84-89 MB (no change: heap-bound) |
+
+All outputs identical (mixed 369164 docs 9ec415b4..., scan 500000 docs 5606d596...), no OOM kill. Cause of the old
+slowdown: at 68M the counted heap peaked at 30 MB but glibc kept the RSS near 60 MB (fragmentation after spills,
+plus zstd contexts allocated outside the Rust allocator), so RSS-based pressure stayed at "spill" for the whole
+run and every session was spilled and restored ~1.5 times. Counted bytes fall as soon as bodies are spilled; the
+RSS term (RSS - 15% of the budget) still governs when fragmentation grows beyond the margin, with `malloc_trim`
+after each spill round. A different allocator (jemalloc/mimalloc) was not needed for the <= 3x target
+(50%: ~1.2-1.5x of an unconstrained run measured in the same conditions) and was not added.

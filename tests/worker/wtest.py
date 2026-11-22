@@ -993,7 +993,7 @@ def test_rewrite_chaos(kills=12):
     streams = [('rm', sorted(glob.glob(f'{d}/m*.pcap'))), ('rc', sorted(glob.glob(f'{d}/c*.pcap')))]
     ok = True
     results = {}
-    for name, pt in (('rwclean', 1), ('rwchaos', 1), ('rwchaos2', 2)):
+    for name, pt in (('rwclean', 1), ('rwchaos', 1), ('rwclean2', 2), ('rwchaos2', 2)):
         pcapdir = f'{WORK}/{name}-pcap'
         shutil.rmtree(pcapdir, ignore_errors=True)
         env = Env(name, f'wk{name}', ttl=3, extra_cfg=f'pcapWriteMethod=rewrite\npcapDir={pcapdir}\ntimeoutMode=exact\npacketThreads={pt}\n')
@@ -1008,7 +1008,7 @@ def test_rewrite_chaos(kills=12):
             logp = f'{env.dir}/logs/rw.log'
             while not env.idle([s for s, _ in streams]):
                 env.start_worker('rw', *opts, streams=2)
-                if name == 'rwclean' or n >= kills:
+                if name.startswith('rwclean') or n >= kills:
                     env.wait_idle([s for s, _ in streams], timeout=900)
                     break
                 mode = rnd.choice(['random', 'progress'])
@@ -1042,9 +1042,8 @@ def test_rewrite_chaos(kills=12):
                              ledger_ok(env, allowed=('done',)), env.deadletters())
         finally:
             env.cleanup()
-    want = results['rwclean']
-    for name in ('rwchaos', 'rwchaos2'):
-        got = results[name]
+    for name, ref in (('rwchaos', 'rwclean'), ('rwchaos2', 'rwclean2')):
+        want, got = results[ref], results[name]
         a, b = diff_multisets(want[0], got[0])
         same_pkts = want[1] == got[1]
         ok &= check(f'rewrite-chaos/{name}', a == 0 and b == 0 and same_pkts and not got[2] and not got[7] and got[8] == 0,
