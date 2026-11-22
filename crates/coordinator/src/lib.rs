@@ -10,7 +10,11 @@
 //!   worker, first one wins, returned); `.../complete {gen, files:[{file_id, status,
 //!   accounting?, blake3_full?, last_ts?, packets?, arkime_file_num?, error?}], checkpoint_ref,
 //!   watermark, state: waiting|finalized, deadletters?}`; `.../release {gen, reason, checkpoint_ref?}`
-//!   — stale generations get 409.
+//!   — stale generations get 409. `filenum` with `key` records the number of one rewritten output of the
+//!   file (`file_nums`, returned in later leases as `files[].nums`).
+//! - Partitioned streams (PLAN §4.4): a lease with `partition: {index, count}` is one hash partition of
+//!   the stream's batch; heartbeat/filenum/complete/release then carry `partition: index` and the
+//!   partition lease's `gen`. The last partition's `complete` merges all results and commits the batch.
 //! - `GET /v1/status`, `GET /v1/interfaces`, `GET|PATCH /v1/interfaces/{id}`,
 //!   `POST /v1/interfaces/{id}/delete {delete_pcaps?}`, `POST /v1/reparse {interface, from, to}`
 //!   (seconds), `POST /v1/groups/rebalance`, `GET /v1/jobs`, `GET /v1/jobs/{id}`, `/metrics`, `/healthz`.
