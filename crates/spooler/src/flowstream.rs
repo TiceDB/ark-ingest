@@ -1,8 +1,9 @@
-//! Flow export over TCP (IPFIX, RFC 7011 §10.4) and SCTP (IPFIX / NetFlow v9, kernel SCTP sockets).
+//! Flow export over TCP (IPFIX, RFC 7011 §10.4; NetFlow v9 framed by parsing, `src/flows/v9frame.rs`)
+//! and SCTP (IPFIX / NetFlow v9 RFC 3954, one export packet per user message, kernel SCTP sockets).
 //!
 //! Every connection / association is written as synthetic packets (linktype RAW, exporter ->
 //! listener) that `ark-ingest` reassembles like captured export traffic (`src/flows/stream.rs`):
-//! TCP: a SYN, one data segment per IPFIX message (split above 65000 bytes), FIN at the end (RST on a
+//! TCP: a SYN, one data segment per IPFIX message / v9 packet (split above 65000 bytes), FIN at the end (RST on a
 //! framing error); SCTP: an INIT chunk, one DATA chunk per user message with its stream id (fragmented
 //! above 65000 bytes), SHUTDOWN at the end. The spooler frames TCP itself, so every segment starts at a
 //! message boundary.
@@ -10,8 +11,8 @@
 //! Template lifetime is the transport session, and exporters send templates only once on TCP/SCTP.
 //! So that every spooled file can be ingested on its own, the templates and options templates seen so
 //! far on a connection, plus the last options data set of each options template (sampling interval,
-//! systemInitTimeMilliseconds, ...), are replayed (as one extra IPFIX message per observation domain)
-//! at the start of every file after the first.
+//! systemInitTimeMilliseconds, ...), are replayed (as one extra IPFIX message per observation domain,
+//! or NetFlow v9 packet per source id) at the start of every file after the first.
 
 use std::collections::BTreeMap;
 use std::io::{self, Read};
@@ -23,6 +24,7 @@ use std::sync::mpsc::Sender;
 use std::thread;
 use std::time::Duration;
 
+use crate::v9frame::{V9, V9Framer};
 use crate::{Counters, Opts, Reg, STOP, Spool, ip_header, log, native_header, native_record, now_us};
 
 const MAX_CHUNK: usize = 65000;
@@ -30,32 +32,40 @@ const MAX_CHUNK: usize = 65000;
 fn be16(b: &[u8], o: usize) -> u16 {
     u16::from_be_bytes([b[o], b[o + 1]])
 }
+fn be32(b: &[u8], o: usize) -> u32 {
+    u32::from_be_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
+}
 
-/// IPFIX (set id 2) and options (set id 3) template records seen on one transport session,
-/// per (observation domain, set id, template id).
+/// Template records seen on one transport session, per (version, observation domain / source id,
+/// set id, template id): IPFIX sets 2 / 3, NetFlow v9 FlowSets 0 / 1.
 #[derive(Default)]
 pub struct TplCache {
-    recs: BTreeMap<(u32, u16, u16), Vec<u8>>,
-    /// Last options data set per (domain, options template id): sampling, systemInitTime, ...
-    opt_data: BTreeMap<(u32, u16), Vec<u8>>,
+    recs: BTreeMap<(u16, u32, u16, u16), Vec<u8>>,
+    /// Last options data set per (version, domain, options template id): sampling, systemInitTime, ...
+    opt_data: BTreeMap<(u16, u32, u16), Vec<u8>>,
+    /// NetFlow v9: (sysUptime, export seconds, sequence) of the last header per source id.
+    v9_hdr: BTreeMap<u32, (u32, u32, u32)>,
 }
 
 impl TplCache {
-    /// Learn the template sets of one IPFIX message (withdrawals remove).
+    /// Learn the template sets of one IPFIX message or NetFlow v9 packet (IPFIX withdrawals remove).
     pub fn learn(&mut self, m: &[u8]) {
+        if m.len() >= 20 && be16(m, 0) == 9 {
+            return self.learn_v9(m);
+        }
         if m.len() < 16 || be16(m, 0) != 10 {
             return;
         }
         let len = (be16(m, 2) as usize).min(m.len());
-        let dom = u32::from_be_bytes([m[12], m[13], m[14], m[15]]);
+        let dom = be32(m, 12);
         let mut o = 16;
         while o + 4 <= len {
             let (sid, slen) = (be16(m, o), be16(m, o + 2) as usize);
             if slen < 4 || o + slen > len {
                 return;
             }
-            if sid >= 256 && self.recs.contains_key(&(dom, 3, sid)) {
-                self.opt_data.insert((dom, sid), m[o..o + slen].to_vec());
+            if sid >= 256 && self.recs.contains_key(&(10, dom, 3, sid)) {
+                self.opt_data.insert((10, dom, sid), m[o..o + slen].to_vec());
             }
             if sid == 2 || sid == 3 {
                 let set = &m[o + 4..o + slen];
@@ -66,13 +76,13 @@ impl TplCache {
                     if cnt == 0 {
                         // withdrawal: one template, or all of this set type (tid == set id)
                         if tid == sid {
-                            self.recs.retain(|k, _| !(k.0 == dom && k.1 == sid));
+                            self.recs.retain(|k, _| !(k.0 == 10 && k.1 == dom && k.2 == sid));
                             if sid == 3 {
-                                self.opt_data.retain(|k, _| k.0 != dom);
+                                self.opt_data.retain(|k, _| !(k.0 == 10 && k.1 == dom));
                             }
                         } else {
-                            self.recs.remove(&(dom, sid, tid));
-                            self.opt_data.remove(&(dom, tid));
+                            self.recs.remove(&(10, dom, sid, tid));
+                            self.opt_data.remove(&(10, dom, tid));
                         }
                         r += 4;
                         continue;
@@ -92,7 +102,7 @@ impl TplCache {
                     if !ok || e > set.len() {
                         break;
                     }
-                    self.recs.insert((dom, sid, tid), set[r..e].to_vec());
+                    self.recs.insert((10, dom, sid, tid), set[r..e].to_vec());
                     r = e;
                 }
             }
@@ -100,39 +110,93 @@ impl TplCache {
         }
     }
 
-    /// One IPFIX message per observation domain carrying all known template records.
+    /// NetFlow v9: template FlowSets (0), options template FlowSets (1), options data.
+    fn learn_v9(&mut self, m: &[u8]) {
+        let src = be32(m, 16);
+        self.v9_hdr.insert(src, (be32(m, 4), be32(m, 8), be32(m, 12)));
+        let mut o = 20;
+        while o + 4 <= m.len() {
+            let (sid, slen) = (be16(m, o), be16(m, o + 2) as usize);
+            if slen < 4 || o + slen > m.len() {
+                return;
+            }
+            if sid >= 256 && self.recs.contains_key(&(9, src, 1, sid)) {
+                self.opt_data.insert((9, src, sid), m[o..o + slen].to_vec());
+            }
+            if sid <= 1 {
+                let set = &m[o + 4..o + slen];
+                let hl = if sid == 0 { 4 } else { 6 };
+                let mut r = 0;
+                while r + hl <= set.len() && be16(set, r) >= 256 {
+                    let n = if sid == 0 { be16(set, r + 2) as usize * 4 } else { be16(set, r + 2) as usize + be16(set, r + 4) as usize };
+                    let e = r + hl + n;
+                    if e > set.len() {
+                        break;
+                    }
+                    self.recs.insert((9, src, sid, be16(set, r)), set[r..e].to_vec());
+                    r = e;
+                }
+            }
+            o += slen;
+        }
+    }
+
+    /// One message per (version, observation domain / source id) carrying all known template records
+    /// (and the last options data). IPFIX messages carry `export_secs`; NetFlow v9 packets repeat the
+    /// last header of their source id (sysUptime, time, sequence).
     pub fn replay(&self, export_secs: u32) -> Vec<Vec<u8>> {
         let mut out = Vec::new();
-        let mut doms: Vec<u32> = self.recs.keys().map(|k| k.0).collect();
+        let mut doms: Vec<(u16, u32)> = self.recs.keys().map(|k| (k.0, k.1)).collect();
         doms.dedup();
-        for d in doms {
-            let mut m = vec![0, 10, 0, 0];
-            m.extend_from_slice(&export_secs.to_be_bytes());
-            m.extend_from_slice(&0u32.to_be_bytes());
-            m.extend_from_slice(&d.to_be_bytes());
-            for sid in [2u16, 3] {
-                let recs: Vec<&Vec<u8>> = self.recs.iter().filter(|(k, _)| k.0 == d && k.1 == sid).map(|(_, v)| v).collect();
+        for (ver, d) in doms {
+            let mut m = if ver == 9 {
+                let (up, secs, seq) = self.v9_hdr.get(&d).copied().unwrap_or((0, export_secs, 0));
+                [&[0u8, 9, 0, 0][..], &up.to_be_bytes(), &secs.to_be_bytes(), &seq.to_be_bytes(), &d.to_be_bytes()].concat()
+            } else {
+                [&[0u8, 10, 0, 0][..], &export_secs.to_be_bytes(), &0u32.to_be_bytes(), &d.to_be_bytes()].concat()
+            };
+            let hlen = m.len();
+            let mut count = 0usize;
+            let sids: [u16; 2] = if ver == 9 { [0, 1] } else { [2, 3] };
+            for sid in sids {
+                let recs: Vec<&Vec<u8>> = self.recs.iter().filter(|(k, _)| k.0 == ver && k.1 == d && k.2 == sid).map(|(_, v)| v).collect();
                 if recs.is_empty() {
                     continue;
                 }
                 let n: usize = 4 + recs.iter().map(|r| r.len()).sum::<usize>();
-                if m.len() + n > 65535 {
+                let pad = if ver == 9 { (4 - n % 4) % 4 } else { 0 };
+                if m.len() + n + pad > 65535 {
                     break; // cannot happen with real template counts; never write an oversized message
                 }
+                count += recs.len();
                 m.extend_from_slice(&sid.to_be_bytes());
-                m.extend_from_slice(&(n as u16).to_be_bytes());
+                m.extend_from_slice(&((n + pad) as u16).to_be_bytes());
                 for r in recs {
                     m.extend_from_slice(r);
                 }
+                m.extend(std::iter::repeat_n(0, pad));
             }
-            for (_, set) in self.opt_data.range((d, 0)..=(d, u16::MAX)) {
+            for ((_, _, tid), set) in self.opt_data.range((ver, d, 0)..=(ver, d, u16::MAX)) {
                 if m.len() + set.len() <= 65535 {
+                    if ver == 9 {
+                        // v9 counts records: options data records of the options template's length
+                        let Some(t) = self.recs.get(&(9, d, 1, *tid)) else { continue };
+                        let rl: usize = (0..(t.len() - 6) / 4).map(|i| be16(t, 6 + i * 4 + 2) as usize).sum();
+                        if rl == 0 {
+                            continue;
+                        }
+                        count += (set.len() - 4) / rl;
+                    }
                     m.extend_from_slice(set);
                 }
             }
-            let l = m.len() as u16;
-            m[2..4].copy_from_slice(&l.to_be_bytes());
-            if m.len() > 16 {
+            if m.len() > hlen {
+                if ver == 9 {
+                    m[2..4].copy_from_slice(&(count.min(65535) as u16).to_be_bytes());
+                } else {
+                    let l = m.len() as u16;
+                    m[2..4].copy_from_slice(&l.to_be_bytes());
+                }
                 out.push(m);
             }
         }
@@ -273,22 +337,85 @@ impl Conn {
     }
 }
 
-/// Split a TCP byte stream into IPFIX messages.
+/// Split a TCP byte stream into IPFIX messages (framed by their length) or NetFlow v9 packets (framed
+/// by parsing, `src/flows/v9frame.rs`: a v9 packet that cannot be framed because its template is not
+/// known yet is discarded and counted, and a broken v9 stream is re-synchronised on the next plausible
+/// header). Anything else ends the connection.
 fn pump_tcp(mut s: TcpStream, c: &mut Conn) -> io::Result<()> {
     s.set_read_timeout(Some(Duration::from_millis(500)))?;
     let mut buf: Vec<u8> = Vec::with_capacity(1 << 17);
     let mut chunk = vec![0u8; 64 * 1024];
+    let mut v9 = V9Framer::default();
+    let mut ver: Option<u16> = None;
+    let (mut synced, mut junk) = (true, 0u64);
+    let bad = |c: &mut Conn, what: String| {
+        c.sp.ctr.stream_errors.fetch_add(1, Relaxed);
+        Err(io::Error::new(io::ErrorKind::InvalidData, what))
+    };
     loop {
         let mut o = 0;
-        while buf.len() - o >= 4 {
-            let (ver, len) = (be16(&buf, o), be16(&buf, o + 2) as usize);
-            if ver != 10 || len < 16 {
-                c.sp.ctr.stream_errors.fetch_add(1, Relaxed);
-                return Err(io::Error::new(io::ErrorKind::InvalidData, format!("not an IPFIX message (version {ver}, length {len})")));
+        loop {
+            let b = &buf[o..];
+            if !synced {
+                let mut i = 0;
+                let mut found = false;
+                while i + 4 <= b.len() {
+                    match v9.plausible(&b[i..]) {
+                        Some(true) => {
+                            found = true;
+                            break;
+                        }
+                        None => break,
+                        Some(false) => i += 1,
+                    }
+                }
+                c.sp.ctr.stream_discarded_bytes.fetch_add(i as u64, Relaxed);
+                junk += i as u64;
+                o += i;
+                if !found {
+                    if junk > 64 << 10 {
+                        return bad(c, "no NetFlow v9 packet header within 64 KiB".into());
+                    }
+                    break;
+                }
+                synced = true;
+                continue;
             }
-            if buf.len() - o < len {
+            if b.len() < 4 {
                 break;
             }
+            let (v, l) = (be16(b, 0), be16(b, 2) as usize);
+            let len = match v {
+                10 if ver != Some(9) => {
+                    if l < 16 {
+                        return bad(c, format!("not an IPFIX message (version 10, length {l})"));
+                    }
+                    if b.len() < l {
+                        break;
+                    }
+                    l
+                }
+                9 if ver != Some(10) => match v9.frame(b) {
+                    V9::Need => break,
+                    V9::Packet(n) => n,
+                    V9::Skip(n) => {
+                        c.sp.ctr.v9_unframed.fetch_add(1, Relaxed);
+                        c.sp.ctr.stream_discarded_bytes.fetch_add(n as u64, Relaxed);
+                        o += n;
+                        continue;
+                    }
+                    V9::Bad => {
+                        c.sp.ctr.stream_resyncs.fetch_add(1, Relaxed);
+                        c.sp.ctr.stream_discarded_bytes.fetch_add(1, Relaxed);
+                        o += 1;
+                        synced = false;
+                        continue;
+                    }
+                },
+                _ => return bad(c, format!("not an IPFIX message or NetFlow v9 packet (version {v}, length {l})")),
+            };
+            ver = Some(v);
+            junk = 0;
             let m = buf[o..o + len].to_vec();
             c.message(0, &m)?;
             o += len;
@@ -491,7 +618,7 @@ pub fn flow_stream_server(opts: Arc<Opts>, iface: String, addr: String, proto: P
             return;
         }
     };
-    log(format!("{iface}: flow export over {} on {local}", if proto == Proto::Tcp { "TCP (IPFIX)" } else { "SCTP" }));
+    log(format!("{iface}: flow export over {} on {local}", if proto == Proto::Tcp { "TCP (IPFIX, NetFlow v9)" } else { "SCTP (IPFIX, NetFlow v9)" }));
     let active = Arc::new(AtomicU64::new(0));
     let mut conn = 0u64;
     let mut handles = Vec::new();
@@ -562,6 +689,30 @@ pub fn flow_stream_server(opts: Arc<Opts>, iface: String, addr: String, proto: P
 #[cfg(test)]
 mod tests {
     use super::TplCache;
+    use crate::v9frame::{V9, V9Framer};
+
+    #[test]
+    fn template_cache_netflow_v9() {
+        // v9 packet, source id 4: template 256 (2 fields), options template 258 (scope 4, option 1),
+        // options data (one 5-byte record + padding), a data FlowSet
+        let mut m = vec![0, 9, 0, 4, 0, 0, 1, 0, 0x65, 0, 0, 0, 0, 0, 0, 42, 0, 0, 0, 4];
+        m.extend_from_slice(&[0, 0, 0, 16, 1, 0, 0, 2, 0, 8, 0, 4, 0, 7, 0, 2]);
+        m.extend_from_slice(&[0, 1, 0, 20, 1, 2, 0, 4, 0, 4, 0, 1, 0, 4, 0, 34, 0, 1, 0, 0]);
+        m.extend_from_slice(&[1, 2, 0, 12, 0, 0, 0, 1, 7, 0, 0, 0]);
+        m.extend_from_slice(&[1, 0, 0, 10, 1, 2, 3, 4, 5, 6]);
+        let mut c = TplCache::default();
+        c.learn(&m);
+        assert_eq!(c.recs.len(), 2);
+        let r = c.replay(0);
+        assert_eq!(r.len(), 1);
+        // the replay is a v9 packet with the right record count (framable), same header time/sequence
+        assert_eq!(V9Framer::default().frame(&r[0]), V9::Packet(r[0].len()));
+        assert_eq!(&r[0][..4], &[0, 9, 0, 3]);
+        assert_eq!(&r[0][4..20], &m[4..20]);
+        let mut c2 = TplCache::default();
+        c2.learn(&r[0]);
+        assert_eq!((c2.recs, c2.opt_data), (c.recs, c.opt_data));
+    }
 
     #[test]
     fn template_cache_learn_replay_withdraw() {

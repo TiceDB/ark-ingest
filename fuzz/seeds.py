@@ -207,8 +207,8 @@ def main():
             if not name.endswith('.pcap'):
                 continue
             v = bytearray()
-            if name.startswith('ipfix-'):
-                # IPFIX over TCP / SCTP: whole transport packets, flagged 0x8000, selector byte 1 = TCP
+            if name.endswith(('-tcp.pcap', '-sctp.pcap')):
+                # IPFIX / NetFlow v9 over TCP / SCTP: whole transport packets, flagged 0x8000, selector byte 1 = TCP
                 for dlt, b in records(os.path.join(td, name)):
                     ver, ip = l3(dlt, b)
                     if ver != 4 or ip[9] not in (6, 132):

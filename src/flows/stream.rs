@@ -2,7 +2,10 @@
 //! by `ark-spool` `flow-tcp` / `flow-sctp` inputs):
 //!
 //! * **TCP** (IPFIX, RFC 7011 §10.4): messages back to back in the byte stream, framed by the
-//!   message length. Segments are ordered by sequence number (retransmissions/overlaps trimmed,
+//!   message length. NetFlow v9 packets (RFC 3954 has no TCP mapping, but exporters write them back
+//!   to back the same way) carry no length and are framed by parsing ([`super::v9frame`]): a packet
+//!   whose data FlowSet has no known template cannot be framed and is skipped (counted in
+//!   `stream_unframed` / `stream_skipped_bytes`). Segments are ordered by sequence number (retransmissions/overlaps trimmed,
 //!   out-of-order data buffered up to 4 MiB per connection, a hole that never fills is skipped and the
 //!   framing re-synchronised on the next plausible message header). A connection picked up mid-stream
 //!   (no SYN, e.g. a capture or spool file that starts later) is re-synchronised the same way.
@@ -17,6 +20,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use super::FlowStats;
+use super::v9frame::{V9, V9Framer};
 
 /// Exporter address, exporter port, collector address, collector port.
 type Key = ([u8; 16], u16, [u8; 16], u16);
@@ -47,6 +51,9 @@ struct Tcp {
     ever_synced: bool,
     junk: u64,
     dead: bool,
+    /// Export protocol version of the connection (9 or 10), set by the first framed message.
+    ver: Option<u16>,
+    v9: V9Framer,
 }
 
 struct Sctp {
@@ -141,6 +148,8 @@ impl Streams {
                     ever_synced: false,
                     junk: 0,
                     dead: false,
+                    ver: None,
+                    v9: V9Framer::default(),
                 },
             );
         }
@@ -295,6 +304,18 @@ impl Tcp {
         }
     }
 
+    /// Plausible message start (IPFIX or NetFlow v9, the connection's version once known).
+    fn plausible(&self, b: &[u8]) -> Option<bool> {
+        match self.ver {
+            Some(10) => plausible(b),
+            Some(_) => self.v9.plausible(b),
+            None => match plausible(b) {
+                Some(false) => self.v9.plausible(b),
+                x => x,
+            },
+        }
+    }
+
     fn frame(&mut self, exporter: [u8; 16], out: &mut Vec<Ev>, st: &mut FlowStats) {
         let mut pos = 0;
         loop {
@@ -303,7 +324,7 @@ impl Tcp {
                 let mut found = None;
                 let mut i = 0;
                 while i + 4 <= b.len() {
-                    match plausible(&b[i..]) {
+                    match self.plausible(&b[i..]) {
                         Some(true) => {
                             found = Some(i);
                             break;
@@ -329,16 +350,45 @@ impl Tcp {
             if b.len() < 4 {
                 break;
             }
-            let len = be16(b, 2) as usize;
-            if be16(b, 0) != 10 || len < 16 {
-                st.stream_resyncs += 1;
-                self.synced = false;
-                continue;
-            }
-            if b.len() < len {
-                break;
-            }
+            let ver = be16(b, 0);
+            let len = match ver {
+                10 if self.ver != Some(9) => {
+                    let len = be16(b, 2) as usize;
+                    if len < 16 {
+                        st.stream_resyncs += 1;
+                        self.synced = false;
+                        continue;
+                    }
+                    if b.len() < len {
+                        break;
+                    }
+                    len
+                }
+                9 if self.ver != Some(10) => match self.v9.frame(b) {
+                    V9::Need => break,
+                    V9::Packet(n) => n,
+                    V9::Skip(n) => {
+                        st.stream_unframed += 1;
+                        st.stream_skipped_bytes += n as u64;
+                        pos += n;
+                        continue;
+                    }
+                    V9::Bad => {
+                        st.stream_resyncs += 1;
+                        st.stream_skipped_bytes += 1;
+                        pos += 1;
+                        self.synced = false;
+                        continue;
+                    }
+                },
+                _ => {
+                    st.stream_resyncs += 1;
+                    self.synced = false;
+                    continue;
+                }
+            };
             self.ever_synced = true;
+            self.ver = Some(ver);
             st.stream_messages += 1;
             out.push(Ev::Msg { exporter, session: self.session, data: b[..len].to_vec() });
             pos += len;
@@ -398,6 +448,43 @@ mod tests {
             s.tcp(a, b, &g, &mut out, &mut st);
             s.sctp(a, b, &g, &mut out, &mut st);
         }
+    }
+
+    /// NetFlow v9 packet: source id 3, template 256 (one 4-byte field) when `tpl`, `n` data records.
+    fn v9(seq: u32, tpl: bool, n: usize) -> Vec<u8> {
+        let mut m = vec![0, 9, 0, (n + tpl as usize) as u8, 0, 0, 0, 1, 0x65, 0, 0, 0];
+        m.extend_from_slice(&seq.to_be_bytes());
+        m.extend_from_slice(&3u32.to_be_bytes());
+        if tpl {
+            m.extend_from_slice(&[0, 0, 0, 12, 1, 0, 0, 1, 0, 8, 0, 4]);
+        }
+        m.extend_from_slice(&[1, 0, 0, 4 + 4 * n as u8]);
+        m.extend((0..4 * n).map(|i| i as u8));
+        m
+    }
+
+    #[test]
+    fn tcp_netflow_v9_framing() {
+        let mut s = Streams::default();
+        let mut st = FlowStats::default();
+        let mut out = Vec::new();
+        let (a, b) = ([1u8; 16], [2u8; 16]);
+        // data before its template (skipped), template + data, then data cut across segments
+        let pk = [v9(0, false, 2), v9(1, true, 3), v9(2, false, 1), v9(3, false, 5)];
+        let stream: Vec<u8> = pk.concat();
+        s.tcp(a, b, &seg(99, 2, &[]), &mut out, &mut st);
+        for (i, c) in stream.chunks(7).enumerate() {
+            s.tcp(a, b, &seg(100 + 7 * i as u32, 0x18, c), &mut out, &mut st);
+        }
+        s.tcp(a, b, &seg(100 + stream.len() as u32, 0x11, &[]), &mut out, &mut st);
+        let msgs: Vec<_> = out.iter().filter_map(|e| if let Ev::Msg { data, .. } = e { Some(data.clone()) } else { None }).collect();
+        assert_eq!(msgs, pk[1..].to_vec());
+        assert_eq!((st.stream_unframed, st.stream_skipped_bytes, st.stream_resyncs), (1, pk[0].len() as u64, 0));
+        // mid-stream pickup (no SYN) starting inside a packet: re-synchronised on the next header
+        out.clear();
+        let d: Vec<u8> = [&v9(7, false, 2)[9..], &v9(8, true, 1)[..], &v9(9, false, 2)[..]].concat();
+        s.tcp(a, b, &seg(1, 0x18, &d), &mut out, &mut st);
+        assert_eq!(out, vec![Ev::Msg { exporter: a, session: 2, data: v9(8, true, 1) }, Ev::Msg { exporter: a, session: 2, data: v9(9, false, 2) }]);
     }
 
     #[test]
