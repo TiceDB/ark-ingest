@@ -70,6 +70,14 @@ fn field_pos(exp: &str) -> i32 {
     if let Some(p) = getter_pos(exp) {
         return p;
     }
+    // parser getters (dns.host, cert.alt, ...) and `<field>.cnt`, at Arkime's positions
+    let ip = match with_load(|ctx| ctx.fields.internal_pos(exp)) {
+        Some(p) => p,
+        None => field::try_registry().and_then(|r| r.internal_pos(exp)),
+    };
+    if let Some(p) = ip {
+        return p;
+    }
     warn_once(format!("unknown field expression '{exp}'"));
     -1
 }
@@ -207,8 +215,7 @@ fn register_save_kind(py: Python<'_>, pre: bool, cb: &Bound<'_, PyAny>) -> PyRes
         return Ok(());
     }
     if let Some(idx) = add_cb(py, if pre { ":pre_save" } else { ":save" }, cb) {
-        let mut reg = REG.lock().unwrap();
-        if pre { reg.pre_save.push(idx) } else { reg.save.push(idx) }
+        with_reg(|reg| if pre { reg.pre_save.push(idx) } else { reg.save.push(idx) });
     }
     Ok(())
 }
@@ -228,6 +235,8 @@ fn field_define(field: &str, def: &str) -> PyResult<i32> {
     let (field, def) = (no_nul(field)?, no_nul(def)?);
     match with_load(|ctx| ctx.fields.define_text(Some(field), def)) {
         Some(id) => Ok(id.0),
+        // per-shard replay: the field was defined when the main interpreter ran this script
+        None if replaying() => Ok(field::try_registry().map(|r| r.by_exp(field).0).unwrap_or(-1)),
         None => Err(PyRuntimeError::new_err("arkime.field_define() can only be called at start up.")),
     }
 }
@@ -237,27 +246,31 @@ fn field_get(field: &str) -> i32 {
     field_pos(field)
 }
 
-#[pymodule]
+#[pymodule(gil_used = false)]
 #[pyo3(name = "arkime")]
 pub(crate) fn arkime_mod(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(register_tcp_classifier, m)?)?;
-    m.add_function(wrap_pyfunction!(register_udp_classifier, m)?)?;
-    m.add_function(wrap_pyfunction!(register_sctp_classifier, m)?)?;
-    m.add_function(wrap_pyfunction!(register_sctp_protocol_classifier, m)?)?;
-    m.add_function(wrap_pyfunction!(register_port_classifier, m)?)?;
-    m.add_function(wrap_pyfunction!(register_save, m)?)?;
-    m.add_function(wrap_pyfunction!(register_pre_save, m)?)?;
-    m.add_function(wrap_pyfunction!(field_define, m)?)?;
-    m.add_function(wrap_pyfunction!(field_get, m)?)?;
-    m.add("VERSION", ARKIME_VERSION)?;
-    m.add("CONFIG_PREFIX", CONFIG_PREFIX)?;
-    m.add("API_VERSION", API_VERSION)?;
-    m.add("PORT_UDP_SRC", ps::PORT_UDP_SRC)?;
-    m.add("PORT_UDP_DST", ps::PORT_UDP_DST)?;
-    m.add("PORT_TCP_SRC", ps::PORT_TCP_SRC)?;
-    m.add("PORT_TCP_DST", ps::PORT_TCP_DST)?;
-    m.add("PORT_SCTP_SRC", ps::PORT_SCTP_SRC)?;
-    m.add("PORT_SCTP_DST", ps::PORT_SCTP_DST)?;
+    fill_arkime(m)
+}
+
+fn fill_arkime(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    add_fn(m, wrap_pyfunction!(register_tcp_classifier, m)?)?;
+    add_fn(m, wrap_pyfunction!(register_udp_classifier, m)?)?;
+    add_fn(m, wrap_pyfunction!(register_sctp_classifier, m)?)?;
+    add_fn(m, wrap_pyfunction!(register_sctp_protocol_classifier, m)?)?;
+    add_fn(m, wrap_pyfunction!(register_port_classifier, m)?)?;
+    add_fn(m, wrap_pyfunction!(register_save, m)?)?;
+    add_fn(m, wrap_pyfunction!(register_pre_save, m)?)?;
+    add_fn(m, wrap_pyfunction!(field_define, m)?)?;
+    add_fn(m, wrap_pyfunction!(field_get, m)?)?;
+    add_const(m, "VERSION", ARKIME_VERSION)?;
+    add_const(m, "CONFIG_PREFIX", CONFIG_PREFIX)?;
+    add_const(m, "API_VERSION", API_VERSION)?;
+    add_const(m, "PORT_UDP_SRC", ps::PORT_UDP_SRC)?;
+    add_const(m, "PORT_UDP_DST", ps::PORT_UDP_DST)?;
+    add_const(m, "PORT_TCP_SRC", ps::PORT_TCP_SRC)?;
+    add_const(m, "PORT_TCP_DST", ps::PORT_TCP_DST)?;
+    add_const(m, "PORT_SCTP_SRC", ps::PORT_SCTP_SRC)?;
+    add_const(m, "PORT_SCTP_DST", ps::PORT_SCTP_DST)?;
     Ok(())
 }
 
@@ -453,6 +466,16 @@ fn get(py: Python<'_>, session: u64, field: &Bound<'_, PyAny>) -> PyResult<Py<Py
         if pos >= FIELDS_MAX - GETTERS.len() as i32 && pos < FIELDS_MAX {
             return getter(py, s, pos);
         }
+        if let Some(exp) = field::try_registry().and_then(|r| r.internal_exp(pos)) {
+            // a parser getter (STR_ARRAY / STR_GHASH -> list); `.cnt` internals have no getter
+            return match crate::fieldops::resolve(exp) {
+                Some(crate::fieldops::Target::Internal(i @ crate::fieldops::Internal::Ext(_))) => match i.strs(s) {
+                    Some(v) => list(py, v.iter().map(|x| lossy(x))),
+                    None => py.None(),
+                },
+                _ => py.None(),
+            };
+        }
         match real_field(pos).and_then(|id| s.field(id)) {
             Some(f) => value(py, &f.val),
             None => py.None(),
@@ -476,23 +499,27 @@ fn get_attr(py: Python<'_>, session: u64, key: &str) -> PyResult<Py<PyAny>> {
     })
 }
 
-#[pymodule]
+#[pymodule(gil_used = false)]
 #[pyo3(name = "arkime_session")]
 pub(crate) fn arkime_session_mod(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(register_parser, m)?)?;
-    m.add_function(wrap_pyfunction!(register_parser_buf, m)?)?;
-    m.add_function(wrap_pyfunction!(parser_buf_del, m)?)?;
-    m.add_function(wrap_pyfunction!(parser_buf_skip, m)?)?;
-    m.add_function(wrap_pyfunction!(add_tag, m)?)?;
-    m.add_function(wrap_pyfunction!(add_protocol, m)?)?;
-    m.add_function(wrap_pyfunction!(has_protocol, m)?)?;
-    m.add_function(wrap_pyfunction!(add_int, m)?)?;
-    m.add_function(wrap_pyfunction!(add_string, m)?)?;
-    m.add_function(wrap_pyfunction!(incref, m)?)?;
-    m.add_function(wrap_pyfunction!(decref, m)?)?;
-    m.add_function(wrap_pyfunction!(get, m)?)?;
-    m.add_function(wrap_pyfunction!(set_attr, m)?)?;
-    m.add_function(wrap_pyfunction!(get_attr, m)?)?;
+    fill_arkime_session(m)
+}
+
+fn fill_arkime_session(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    add_fn(m, wrap_pyfunction!(register_parser, m)?)?;
+    add_fn(m, wrap_pyfunction!(register_parser_buf, m)?)?;
+    add_fn(m, wrap_pyfunction!(parser_buf_del, m)?)?;
+    add_fn(m, wrap_pyfunction!(parser_buf_skip, m)?)?;
+    add_fn(m, wrap_pyfunction!(add_tag, m)?)?;
+    add_fn(m, wrap_pyfunction!(add_protocol, m)?)?;
+    add_fn(m, wrap_pyfunction!(has_protocol, m)?)?;
+    add_fn(m, wrap_pyfunction!(add_int, m)?)?;
+    add_fn(m, wrap_pyfunction!(add_string, m)?)?;
+    add_fn(m, wrap_pyfunction!(incref, m)?)?;
+    add_fn(m, wrap_pyfunction!(decref, m)?)?;
+    add_fn(m, wrap_pyfunction!(get, m)?)?;
+    add_fn(m, wrap_pyfunction!(set_attr, m)?)?;
+    add_fn(m, wrap_pyfunction!(get_attr, m)?)?;
     Ok(())
 }
 
@@ -528,7 +555,8 @@ fn packet_get(py: Python<'_>, packet: u64, field: &str) -> PyResult<Py<PyAny>> {
             "payloadOffset" => m.payload_offset as u64,
             "pktlen" => m.pktlen as u64,
             "readerFilePos" => p.file_pos,
-            "readerPos" => 0,
+            // reader-scheme.c: uint8_t slot claimed per input file, the first file is 1
+            "readerPos" => ((p.file_idx as u64) + 1) & 0xff,
             "tunnel" => m.tunnel as u64,
             "v6" => m.v6 as u64,
             "vlan" => m.vlan as u64,
@@ -586,9 +614,11 @@ fn set_packet_cb(py: Python<'_>, is_ip: bool, t: i32, cb: &Bound<'_, PyAny>) -> 
     }
     let t = t as u16;
     if let Some(idx) = add_cb(py, if is_ip { ":ip_cb" } else { ":ethernet_cb" }, cb) {
-        let mut reg = REG.lock().unwrap();
-        let map = if is_ip { &mut reg.ip } else { &mut reg.ether };
-        if map.insert(t, idx).is_some() {
+        let replaced = with_reg(|reg| {
+            let map = if is_ip { &mut reg.ip } else { &mut reg.ether };
+            map.insert(t, idx).is_some()
+        });
+        if replaced && !replaying() {
             println!("redefining existing callback type {t}");
         }
     }
@@ -631,20 +661,48 @@ fn run_ip_cb(batch: u64, packet: u64, data: &Bound<'_, PyAny>, r#type: i32, _des
     run_cb(batch, packet, data, r#type, true)
 }
 
-#[pymodule]
+#[pymodule(gil_used = false)]
 #[pyo3(name = "arkime_packet")]
 pub(crate) fn arkime_packet_mod(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(packet_get, m)?)?;
-    m.add_function(wrap_pyfunction!(packet_set, m)?)?;
-    m.add_function(wrap_pyfunction!(run_ethernet_cb, m)?)?;
-    m.add_function(wrap_pyfunction!(run_ip_cb, m)?)?;
-    m.add_function(wrap_pyfunction!(set_ethernet_cb, m)?)?;
-    m.add_function(wrap_pyfunction!(set_ip_cb, m)?)?;
-    m.add("DO_PROCESS", 0)?;
-    m.add("CORRUPT", 3)?;
-    m.add("UNKNOWN_ETHER", 4)?;
-    m.add("UNKNOWN_IP", 5)?;
-    m.add("DONT_PROCESS", 7)?;
-    m.add("DONT_PROCESS_OR_FREE", 8)?;
+    fill_arkime_packet(m)
+}
+
+fn fill_arkime_packet(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    add_fn(m, wrap_pyfunction!(packet_get, m)?)?;
+    add_fn(m, wrap_pyfunction!(packet_set, m)?)?;
+    add_fn(m, wrap_pyfunction!(run_ethernet_cb, m)?)?;
+    add_fn(m, wrap_pyfunction!(run_ip_cb, m)?)?;
+    add_fn(m, wrap_pyfunction!(set_ethernet_cb, m)?)?;
+    add_fn(m, wrap_pyfunction!(set_ip_cb, m)?)?;
+    add_const(m, "DO_PROCESS", 0)?;
+    add_const(m, "CORRUPT", 3)?;
+    add_const(m, "UNKNOWN_ETHER", 4)?;
+    add_const(m, "UNKNOWN_IP", 5)?;
+    add_const(m, "DONT_PROCESS", 7)?;
+    add_const(m, "DONT_PROCESS_OR_FREE", 8)?;
+    Ok(())
+}
+
+// Module attributes are set with plain setattr: pyo3's `add`/`add_function` also maintain `__all__` through
+// an interned string cached process-wide, which must not leak into another (sub-)interpreter.
+fn add_fn(m: &Bound<'_, PyModule>, f: Bound<'_, pyo3::types::PyCFunction>) -> PyResult<()> {
+    let name: String = f.getattr("__name__")?.extract()?;
+    m.setattr(name.as_str(), f)
+}
+
+fn add_const<'py, T: IntoPyObject<'py>>(m: &Bound<'py, PyModule>, name: &str, v: T) -> PyResult<()> {
+    m.setattr(name, v)
+}
+
+/// Create the three modules in the current (sub-)interpreter and put them into `sys.modules` (Arkime's
+/// `arkime_python_thread_init`); pyo3's `#[pymodule]` init refuses sub-interpreters.
+pub(crate) fn install_modules(py: Python<'_>) -> PyResult<()> {
+    let modules = py.import("sys")?.getattr("modules")?;
+    type Fill = fn(&Bound<'_, PyModule>) -> PyResult<()>;
+    for (name, fill) in [("arkime", fill_arkime as Fill), ("arkime_session", fill_arkime_session), ("arkime_packet", fill_arkime_packet)] {
+        let m = PyModule::new(py, name)?;
+        fill(&m)?;
+        modules.set_item(name, m)?;
+    }
     Ok(())
 }

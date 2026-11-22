@@ -2,9 +2,15 @@
 //!
 //! User scripts written for Arkime's `arkime`, `arkime_session` and `arkime_packet` modules run unmodified.
 //! Differences from Arkime (see DEVIATIONS.md):
-//! * `pythonMode=single` (the only mode so far): ONE interpreter for the whole process, scripts executed once,
-//!   callbacks serialised by the GIL. Arkime runs every script in a sub-interpreter per packet thread and per
-//!   reader thread.
+//! * `pythonMode=single` (default): ONE interpreter for the whole process, scripts executed once, callbacks
+//!   serialised by the GIL; Python forces `packetThreads=1`.
+//! * `pythonMode=per-shard` (Python >= 3.12): like Arkime, every thread that runs Python callbacks (each shard /
+//!   packet thread) gets its own isolated sub-interpreter with its own GIL (`_PyInterpreterConfig_INIT`) and
+//!   runs every script in it; the main interpreter (scripts loaded first, registrations with the engine)
+//!   serves the thread that initialised Python (decoder / packet callbacks). Sub-interpreters are pooled and
+//!   reused by later threads.
+//! * `pythonMode=free-threaded`: one interpreter without a GIL; only accepted when built against a
+//!   free-threaded CPython (`Py_GIL_DISABLED`, e.g. python3.14t), refused otherwise.
 //! * Handles passed to Python are opaque ids validated on every call, never pointers. A session handle is valid
 //!   while a callback for that session runs and while the session is held by `incref`; a parser-buf or packet
 //!   handle only during its callback. Anything else raises `ValueError("Invalid Arkime handle")`.
@@ -42,6 +48,24 @@ static HAS_PRE_SAVE: AtomicBool = AtomicBool::new(false);
 static HAS_SAVE: AtomicBool = AtomicBool::new(false);
 static PARITY_NAMES: AtomicBool = AtomicBool::new(false);
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mode {
+    Single,
+    PerShard,
+    FreeThreaded,
+}
+
+static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
+
+pub fn mode() -> Mode {
+    *MODE.get().unwrap_or(&Mode::Single)
+}
+
+/// Python callbacks may run on several shard threads (`pythonMode=per-shard|free-threaded`).
+pub fn allows_shards() -> bool {
+    mode() != Mode::Single
+}
+
 /// True once Python has been initialised (`disablePython=false`).
 pub fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
@@ -68,7 +92,19 @@ pub(crate) struct Registry {
     pub by_key: HashMap<String, usize>,
 }
 
-pub(crate) static REG: LazyLock<Mutex<Registry>> = LazyLock::new(|| Mutex::new(Registry::default()));
+/// One registry per interpreter slot (slot 0 = main interpreter; per-shard sub-interpreters 1..). Callback
+/// indices are the same in every slot: each slot runs the same scripts in the same order.
+pub(crate) static REGS: LazyLock<Mutex<Vec<Registry>>> = LazyLock::new(|| Mutex::new(vec![Registry::default()]));
+
+/// Run `f` on the registry of this thread's interpreter.
+pub(crate) fn with_reg<R>(f: impl FnOnce(&mut Registry) -> R) -> R {
+    let slot = SLOT.with(|c| c.get());
+    let mut g = REGS.lock().unwrap();
+    f(&mut g[slot])
+}
+
+/// Script paths in load order (replayed in every sub-interpreter).
+static SCRIPT_PATHS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 #[derive(Default)]
 struct ScriptStats {
@@ -85,7 +121,9 @@ static ERRORS: AtomicU64 = AtomicU64::new(0);
 /// mode) an earlier registration with the same key now points at this callable instead.
 pub(crate) fn add_cb(py: Python<'_>, key_prefix: &str, cb: &Bound<'_, PyAny>) -> Option<usize> {
     let script = CUR_SCRIPT.with(|c| c.get());
-    let mut reg = REG.lock().unwrap();
+    let slot = SLOT.with(|c| c.get());
+    let mut regs = REGS.lock().unwrap();
+    let reg = &mut regs[slot];
     if PARITY_NAMES.load(Ordering::Relaxed) {
         let key = match cb.getattr("__name__").and_then(|n| n.extract::<String>()) {
             Ok(n) => format!("{key_prefix}:{n}"),
@@ -104,12 +142,11 @@ pub(crate) fn add_cb(py: Python<'_>, key_prefix: &str, cb: &Bound<'_, PyAny>) ->
 }
 
 fn cb_get(py: Python<'_>, idx: usize) -> Option<(Py<PyAny>, u32)> {
-    let reg = REG.lock().unwrap();
-    reg.cbs.get(idx).map(|c| (c.obj.clone_ref(py), c.script))
+    with_reg(|reg| reg.cbs.get(idx).map(|c| (c.obj.clone_ref(py), c.script)))
 }
 
 pub(crate) fn script_name(i: u32) -> String {
-    REG.lock().unwrap().scripts.get(i as usize).cloned().unwrap_or_else(|| "?".into())
+    SCRIPT_PATHS.lock().unwrap().get(i as usize).cloned().unwrap_or_else(|| "?".into())
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -123,6 +160,12 @@ thread_local! {
     static CUR_SCRIPT: Cell<u32> = const { Cell::new(0) };
     /// The thread keeps a Python thread state alive between callbacks (cheap re-attach).
     static PRIMED: Cell<bool> = const { Cell::new(false) };
+    /// Interpreter slot of this thread (0 = main interpreter).
+    static SLOT: Cell<usize> = const { Cell::new(0) };
+    /// Scripts are being replayed into this thread's sub-interpreter (registrations stay local).
+    static REPLAY: Cell<bool> = const { Cell::new(false) };
+    /// Nesting depth of `attach` on this thread (per-shard mode).
+    static DEPTH: Cell<u32> = const { Cell::new(0) };
 }
 
 /// Run `f` with the `ParserInit` of the initialisation in progress (None at run time).
@@ -132,7 +175,12 @@ pub(crate) fn with_load<R>(f: impl FnOnce(&mut ParserInit<'static>) -> R) -> Opt
 }
 
 pub(crate) fn loading() -> bool {
-    !LOAD.with(|c| c.get()).is_null()
+    !LOAD.with(|c| c.get()).is_null() || REPLAY.with(|c| c.get())
+}
+
+/// Scripts are being replayed into a per-shard sub-interpreter.
+pub(crate) fn replaying() -> bool {
+    REPLAY.with(|c| c.get())
 }
 
 pub(crate) struct PktCtx {
@@ -180,7 +228,8 @@ pub(crate) fn sess_state(s: &mut Session) -> &mut PySess {
 }
 
 /// Sessions kept alive by `incref` after their final save was requested.
-static HELD: LazyLock<Mutex<HashMap<u64, Session>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Held sessions with the interpreter slot they belong to.
+static HELD: LazyLock<Mutex<HashMap<u64, (usize, Session)>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 static RELEASED: LazyLock<Mutex<Vec<u64>>> = LazyLock::new(|| Mutex::new(Vec::new()));
 static N_RELEASED: AtomicUsize = AtomicUsize::new(0);
 
@@ -195,7 +244,7 @@ pub(crate) fn with_session<R>(h: u64, f: impl FnOnce(&mut Session) -> R) -> PyRe
         return Ok(f(unsafe { &mut *p }));
     }
     let mut held = HELD.lock().unwrap();
-    if let Some(s) = held.get_mut(&h) {
+    if let Some((_, s)) = held.get_mut(&h) {
         return Ok(f(s));
     }
     Err(invalid_handle())
@@ -244,6 +293,19 @@ impl Drop for ScriptGuard {
 /// Attach to Python. The first call on a thread creates a thread state that stays alive so that later
 /// attaches only swap the GIL instead of creating and destroying a thread state every time.
 fn attach<R>(f: impl for<'py> FnOnce(Python<'py>) -> R) -> R {
+    #[cfg(Py_3_12)]
+    if mode() == Mode::PerShard && DEPTH.with(|c| c.get()) == 0 {
+        if let Some(ts) = subinterp::thread_state() {
+            // SAFETY: `ts` is this thread's own thread state of its sub-interpreter, detached between calls.
+            // pyo3's PyGILState_Ensure then finds it bound and current (no-op).
+            unsafe { pyo3::ffi::PyEval_RestoreThread(ts) };
+            DEPTH.with(|c| c.set(1));
+            let r = Python::attach(f);
+            DEPTH.with(|c| c.set(0));
+            unsafe { pyo3::ffi::PyEval_SaveThread() };
+            return r;
+        }
+    }
     if !PRIMED.with(|c| c.get()) {
         PRIMED.with(|c| c.set(true));
         unsafe {
@@ -347,6 +409,34 @@ pub(crate) struct PyParser {
     /// `register_parser_buf`: handle + per-direction buffer
     pub buf: Option<(u64, ParserBuf)>,
     pub ident: usize,
+}
+
+// Python objects are released while attached on the dropping thread (per-shard: that thread's interpreter),
+// never through pyo3's deferred pool, which could decref them from another interpreter.
+impl Drop for PyParser {
+    fn drop(&mut self) {
+        if let Some(cb) = self.cb.take() {
+            if unsafe { pyo3::ffi::Py_IsInitialized() } != 0 {
+                attach(|_py| drop(cb));
+            } else {
+                std::mem::forget(cb);
+            }
+        }
+    }
+}
+
+impl Drop for PySess {
+    fn drop(&mut self) {
+        if self.attrs.is_empty() {
+            return;
+        }
+        let attrs = std::mem::take(&mut self.attrs);
+        if unsafe { pyo3::ffi::Py_IsInitialized() } != 0 {
+            attach(|_py| drop(attrs));
+        } else {
+            std::mem::forget(attrs);
+        }
+    }
 }
 
 impl crate::parsers::Parser for PyParser {
@@ -498,11 +588,10 @@ fn rc_of(r: &Bound<'_, PyAny>) -> ParserRc {
 
 fn run_save_list(s: &mut Session, final_: bool, pre: bool) {
     attach(|py| {
-        let list = {
-            let reg = REG.lock().unwrap();
+        let list = with_reg(|reg| {
             let l = if pre { &reg.pre_save } else { &reg.save };
             l.iter().map(|&i| (reg.cbs[i].obj.clone_ref(py), reg.cbs[i].script)).collect::<Vec<_>>()
-        };
+        });
         let h = sess_state(s).handle;
         let _g = SessGuard::push(h, s as *mut Session);
         for (obj, script) in list {
@@ -531,7 +620,7 @@ fn hook_hold(s: Session) -> Option<Session> {
     if out == 0 {
         return Some(s);
     }
-    HELD.lock().unwrap().insert(h, s);
+    HELD.lock().unwrap().insert(h, (SLOT.with(|c| c.get()), s));
     None
 }
 
@@ -539,15 +628,29 @@ fn hook_released(all: bool) -> Vec<Session> {
     if !all && N_RELEASED.load(Ordering::Relaxed) == 0 {
         return Vec::new();
     }
-    let ids: Vec<u64> = std::mem::take(&mut *RELEASED.lock().unwrap());
-    N_RELEASED.store(0, Ordering::Relaxed);
+    // only this thread's sessions (per-shard: their Python objects live in this thread's interpreter)
+    let slot = SLOT.with(|c| c.get());
     let mut held = HELD.lock().unwrap();
-    let mut out: Vec<Session> = ids.iter().filter_map(|h| held.remove(h)).collect();
-    if all && !held.is_empty() {
-        println!("WARNING - python: {} session(s) still incref'd at end of input; saving them anyway", held.len());
-        let mut rest: Vec<(u64, Session)> = held.drain().collect();
-        rest.sort_by_key(|(h, _)| *h);
-        out.extend(rest.into_iter().map(|(_, s)| s));
+    let mut out = Vec::new();
+    {
+        let mut rel = RELEASED.lock().unwrap();
+        rel.retain(|h| match held.get(h) {
+            Some((sl, _)) if *sl == slot => {
+                out.push(held.remove(h).unwrap().1);
+                false
+            }
+            Some(_) => true,
+            None => false,
+        });
+        N_RELEASED.store(rel.len(), Ordering::Relaxed);
+    }
+    if all {
+        let mut rest: Vec<u64> = held.iter().filter(|(_, (sl, _))| *sl == slot).map(|(h, _)| *h).collect();
+        if !rest.is_empty() {
+            println!("WARNING - python: {} session(s) still incref'd at end of input; saving them anyway", rest.len());
+            rest.sort();
+            out.extend(rest.into_iter().map(|h| held.remove(&h).unwrap().1));
+        }
     }
     out
 }
@@ -560,10 +663,7 @@ fn hook_free(s: &mut Session) {
 
 /// Packet callback trampoline (`arkime_python_packet_cb`).
 fn packet_run(dec: &mut Decoder, p: &mut Packet, off: usize, len: i32, is_ip: bool, t: u16) -> Rc {
-    let idx = {
-        let reg = REG.lock().unwrap();
-        if is_ip { reg.ip.get(&t).copied() } else { reg.ether.get(&t).copied() }
-    };
+    let idx = with_reg(|reg| if is_ip { reg.ip.get(&t).copied() } else { reg.ether.get(&t).copied() });
     let Some(idx) = idx else { return Rc::DoProcess };
     let decp = dec as *mut Decoder;
     let pktp = p as *mut Packet;
@@ -624,11 +724,13 @@ fn run_script(py: Python<'_>, path: &str) -> bool {
             return false;
         }
     };
-    let idx = {
-        let mut reg = REG.lock().unwrap();
+    let idx = with_reg(|reg| {
         reg.scripts.push(path.to_string());
         (reg.scripts.len() - 1) as u32
-    };
+    });
+    if !replaying() {
+        SCRIPT_PATHS.lock().unwrap().push(path.to_string());
+    }
     let _g = ScriptGuard::set(idx);
     let r = (|| -> PyResult<()> {
         let main = py.import("__main__")?;
@@ -677,10 +779,27 @@ pub fn init(cfg: &Config) -> bool {
     if enabled() {
         return true;
     }
-    let mode = cfg.raw.str("pythonMode", Some("single")).unwrap_or_default();
-    if mode != "single" {
-        println!("WARNING - pythonMode={mode} is not implemented yet; using pythonMode=single");
-    }
+    let m = cfg.raw.str("pythonMode", Some("single")).unwrap_or_default();
+    let mode = match m.as_str() {
+        "single" => Mode::Single,
+        "per-shard" if cfg!(Py_3_12) => Mode::PerShard,
+        "per-shard" => {
+            eprintln!("ERROR - pythonMode=per-shard needs Python >= 3.12 (isolated sub-interpreters); this build uses an older Python");
+            std::process::exit(1);
+        }
+        "free-threaded" if cfg!(Py_GIL_DISABLED) => Mode::FreeThreaded,
+        "free-threaded" => {
+            eprintln!(
+                "ERROR - pythonMode=free-threaded needs ark-ingest built against a free-threaded CPython (Py_GIL_DISABLED, e.g. python3.14t: PYO3_PYTHON=python3.14t cargo build); this build has a GIL"
+            );
+            std::process::exit(1);
+        }
+        other => {
+            eprintln!("ERROR - Unknown pythonMode '{other}' (single, per-shard, free-threaded)");
+            std::process::exit(1);
+        }
+    };
+    let _ = MODE.set(mode);
     PARITY_NAMES.store(cfg.raw.boolean("pythonCallbackNameKeys", false), Ordering::Relaxed);
     alloc::install();
     pyo3::append_to_inittab!(arkime_mod);
@@ -743,7 +862,8 @@ pub fn install_hooks() {
         return;
     }
     let (pre, save, ether, ip) = {
-        let r = REG.lock().unwrap();
+        let regs = REGS.lock().unwrap();
+        let r = &regs[0];
         (!r.pre_save.is_empty(), !r.save.is_empty(), r.ether.keys().copied().collect::<Vec<_>>(), r.ip.keys().copied().collect::<Vec<_>>())
     };
     HAS_PRE_SAVE.store(pre, Ordering::Relaxed);
@@ -805,4 +925,142 @@ pub fn finish() -> Option<String> {
         HELD.lock().unwrap().len(),
         per.join(" ")
     ))
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// pythonMode=per-shard: one isolated sub-interpreter (own GIL) per callback thread
+// ---------------------------------------------------------------------------------------------------------
+
+#[cfg(Py_3_12)]
+mod subinterp {
+    use std::cell::Cell;
+    use std::sync::Mutex;
+
+    use pyo3::ffi;
+    use pyo3::prelude::*;
+
+    use super::{REGS, REPLAY, Registry, SCRIPT_PATHS, SLOT};
+
+    /// Sub-interpreters (slot, interpreter) not bound to a live thread, reused by the next thread.
+    static POOL: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+    /// This thread's binding: its thread state in its sub-interpreter (dropped at thread exit).
+    struct Bound {
+        ts: *mut ffi::PyThreadState,
+        slot: usize,
+        interp: *mut ffi::PyInterpreterState,
+    }
+
+    impl Drop for Bound {
+        fn drop(&mut self) {
+            // SAFETY: our own thread state; cleared and deleted while attached, then the interpreter is
+            // returned to the pool for another thread.
+            unsafe {
+                if ffi::Py_IsInitialized() == 0 {
+                    return;
+                }
+                ffi::PyEval_RestoreThread(self.ts);
+                Python::attach(flush_stdio);
+                ffi::PyThreadState_Clear(self.ts);
+                ffi::PyThreadState_DeleteCurrent();
+            }
+            POOL.lock().unwrap().push((self.slot, self.interp as usize));
+        }
+    }
+
+    thread_local! {
+        /// 0 = not decided, 1 = main interpreter, 2 = bound to a sub-interpreter
+        static STATE: Cell<u8> = const { Cell::new(0) };
+        static BOUND: std::cell::RefCell<Option<Bound>> = const { std::cell::RefCell::new(None) };
+    }
+
+    fn flush_stdio(py: Python<'_>) {
+        if let Ok(sys) = py.import("sys") {
+            for f in ["stdout", "stderr"] {
+                let _ = sys.getattr(f).and_then(|o| o.call_method0("flush"));
+            }
+        }
+    }
+
+    /// This thread's sub-interpreter thread state (created on first use), or None when the thread uses the
+    /// main interpreter (it already has a main-interpreter thread state, e.g. the thread that started Python).
+    pub(super) fn thread_state() -> Option<*mut ffi::PyThreadState> {
+        match STATE.with(|c| c.get()) {
+            1 => return None,
+            2 => return BOUND.with(|b| b.borrow().as_ref().map(|b| b.ts)),
+            _ => {}
+        }
+        // SAFETY: plain query of this thread's gilstate binding.
+        if unsafe { ffi::PyGILState_GetThisThreadState() }.is_null() {
+            let b = bind();
+            let ts = b.ts;
+            SLOT.with(|c| c.set(b.slot));
+            BOUND.with(|x| *x.borrow_mut() = Some(b));
+            STATE.with(|c| c.set(2));
+            Some(ts)
+        } else {
+            STATE.with(|c| c.set(1));
+            None
+        }
+    }
+
+    fn bind() -> Bound {
+        let pooled = POOL.lock().unwrap().pop();
+        if let Some((slot, interp)) = pooled {
+            let interp = interp as *mut ffi::PyInterpreterState;
+            // SAFETY: a fresh thread (no gilstate binding): the new thread state becomes its binding.
+            let ts = unsafe { ffi::PyThreadState_New(interp) };
+            return Bound { ts, slot, interp };
+        }
+        // SAFETY: the sequence below follows CPython's rules: the main GIL is held (through a temporary main
+        // thread state) while the sub-interpreter is created; the temporary state is deleted so that the
+        // thread's gilstate binding becomes the sub-interpreter thread state created afterwards.
+        unsafe {
+            let tmp = ffi::PyThreadState_New(ffi::PyInterpreterState_Main());
+            ffi::PyEval_RestoreThread(tmp);
+            let mut ts0: *mut ffi::PyThreadState = std::ptr::null_mut();
+            let cfg = ffi::_PyInterpreterConfig_INIT;
+            let st = ffi::Py_NewInterpreterFromConfig(&mut ts0, &cfg);
+            if ffi::PyStatus_Exception(st) != 0 || ts0.is_null() {
+                eprintln!("ERROR - pythonMode=per-shard: creating a sub-interpreter failed");
+                std::process::exit(1);
+            }
+            let interp = ffi::PyThreadState_GetInterpreter(ts0);
+            ffi::PyEval_SaveThread(); // detach ts0 (sub GIL)
+            ffi::PyEval_RestoreThread(tmp); // main GIL again to delete tmp
+            ffi::PyThreadState_Clear(tmp);
+            ffi::PyThreadState_DeleteCurrent();
+            let ts = ffi::PyThreadState_New(interp); // binds this thread's gilstate
+            ffi::PyEval_RestoreThread(ts0);
+            ffi::PyThreadState_Clear(ts0);
+            ffi::PyThreadState_DeleteCurrent();
+            let slot = {
+                let mut regs = REGS.lock().unwrap();
+                regs.push(Registry::default());
+                regs.len() - 1
+            };
+            SLOT.with(|c| c.set(slot));
+            ffi::PyEval_RestoreThread(ts);
+            // Python::attach (not assume_attached): pyo3 must count this thread as attached so that drops are
+            // immediate decrefs, never queued in its process-wide deferred pool. PyGILState_Ensure finds `ts`
+            // bound and current: no-op.
+            Python::attach(load);
+            ffi::PyEval_SaveThread();
+            Bound { ts, slot, interp }
+        }
+    }
+
+    /// Install the modules and run every script in this (new) sub-interpreter; registrations stay local.
+    fn load(py: Python<'_>) {
+        if let Err(e) = super::api::install_modules(py) {
+            eprintln!("ERROR - pythonMode=per-shard: installing the arkime modules failed: {e}");
+            std::process::exit(1);
+        }
+        let paths = SCRIPT_PATHS.lock().unwrap().clone();
+        REPLAY.with(|c| c.set(true));
+        for p in &paths {
+            super::run_script(py, p);
+        }
+        REPLAY.with(|c| c.set(false));
+    }
 }
