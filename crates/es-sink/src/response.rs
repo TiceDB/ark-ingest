@@ -82,6 +82,17 @@ pub fn classify_item(action: Action, status: u16) -> Outcome {
     }
 }
 
+/// `classify_item` with the item's error: an index/cluster block is transient whatever its status. ES 8 answers
+/// the disk flood-stage block (`index.blocks.read_only_allow_delete`) with 429, but ES 7 and OpenSearch answer it,
+/// like `index.blocks.write` / `read_only` and `cluster.blocks.read_only`, with 403 FORBIDDEN: the documents are
+/// fine and land once the block is lifted, so they are retried, never dead-lettered.
+pub fn classify_item_error(action: Action, status: u16, error: Option<&serde_json::Value>) -> Outcome {
+    if status == 403 && error.and_then(|e| e.get("type")).and_then(|t| t.as_str()) == Some("cluster_block_exception") {
+        return Outcome::Retry;
+    }
+    classify_item(action, status)
+}
+
 /// What to do with a whole `_bulk` request given its HTTP status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WholeOutcome {
@@ -141,5 +152,14 @@ mod tests {
         assert_eq!(classify_whole(400), WholeOutcome::Split);
         assert_eq!(classify_whole(503), WholeOutcome::Retry);
         assert_eq!(classify_whole(401), WholeOutcome::Retry);
+    }
+
+    #[test]
+    fn read_only_blocks_are_transient() {
+        // ES 7 / OpenSearch flood stage and index write blocks: 403 cluster_block_exception
+        let p = parse_bulk_response(br#"{"errors":true,"items":[{"create":{"status":403,"error":{"type":"cluster_block_exception","reason":"index [x] blocked by: [FORBIDDEN/12/index read-only / allow delete (api)];"}}},{"create":{"status":429,"error":{"type":"cluster_block_exception","reason":"blocked by: [TOO_MANY_REQUESTS/12/disk usage exceeded flood-stage watermark, index has read-only-allow-delete block];"}}},{"create":{"status":403,"error":{"type":"security_exception","reason":"action [indices:data/write/bulk[s]] is unauthorized"}}}]}"#).unwrap();
+        let oc: Vec<Outcome> = p.items.iter().map(|i| classify_item_error(Action::Create, i.status, i.error.as_ref())).collect();
+        assert_eq!(oc, vec![Outcome::Retry, Outcome::Retry, Outcome::Dead]);
+        assert_eq!(classify_item_error(Action::Index, 400, Some(&serde_json::json!({"type": "document_parsing_exception"}))), Outcome::Dead);
     }
 }
