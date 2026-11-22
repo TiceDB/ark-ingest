@@ -182,6 +182,9 @@ pub struct EsConfig {
     pub timeout_seconds: u64,
     /// `requests_per_second` for `_delete_by_query` (-1 = unthrottled). Default -1.
     pub delete_requests_per_second: f64,
+    /// Arkime 7 Postgres cluster db of the workers (`dbUrl=postgres://...`, tables `<prefix>files`, ...):
+    /// the node delete job removes the files/sequence/stats/dstats rows there instead of ES docs.
+    pub cluster_db_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -329,6 +332,7 @@ impl Default for EsConfig {
             password: None,
             timeout_seconds: 60,
             delete_requests_per_second: -1.0,
+            cluster_db_url: None,
         }
     }
 }

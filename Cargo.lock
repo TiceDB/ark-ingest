@@ -95,6 +95,8 @@ dependencies = [
  "pyo3-build-config",
  "rdkafka",
  "regex",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "sha1",

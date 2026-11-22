@@ -29,6 +29,7 @@ fn complete(generation: i64, files: Vec<FileResult>, state: &str) -> CompleteReq
         deadletters: vec![],
         wise_retry: vec![],
         partition: None,
+        cluster_db: None,
     }
 }
 

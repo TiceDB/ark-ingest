@@ -416,6 +416,8 @@ pub struct NgSection {
     pub offsets: Vec<u64>,
     /// File offset just past the section's first IDB: from here on records belong to this section.
     pub start: u64,
+    /// File offset of the section's Section Header Block.
+    pub shb: u64,
 }
 
 /// The sections of an uncompressed pcapng file the Arkime 7 viewer can read in place (dev7
@@ -442,6 +444,7 @@ pub fn pcapng_sections(path: &str) -> Option<Vec<NgSection>> {
     let mut secs: Vec<NgSection> = Vec::new();
     // the current section has an IDB (an open slot)
     let mut open = false;
+    let mut shb = 0u64;
     let mut nifaces = 0usize;
     let mut buf = [0u8; 12];
     loop {
@@ -467,6 +470,7 @@ pub fn pcapng_sections(path: &str) -> Option<Vec<NgSection>> {
             consumed = 12;
             swap = bom(&buf[8..12])?;
             tl = rd32(&buf[4..8], swap) as u64;
+            shb = pos;
             open = false;
             nifaces = 0;
             continue;
@@ -475,7 +479,7 @@ pub fn pcapng_sections(path: &str) -> Option<Vec<NgSection>> {
         match rd32(&buf[0..4], swap) {
             1 => {
                 if !open {
-                    secs.push(NgSection { offsets: Vec::new(), start: pos + tl });
+                    secs.push(NgSection { offsets: Vec::new(), start: pos + tl, shb });
                     open = true;
                 }
                 nifaces += 1;
@@ -489,6 +493,23 @@ pub fn pcapng_sections(path: &str) -> Option<Vec<NgSection>> {
         }
     }
     Some(secs)
+}
+
+/// The first record time of each section (the `first`/`firstTimestamp` of its files doc): the
+/// section's header blocks followed by its records, read without the rest of the file.
+pub fn pcapng_section_first_ts(path: &str, secs: &[NgSection]) -> Vec<Option<(i64, i64)>> {
+    use std::io::{Seek, SeekFrom};
+    secs.iter()
+        .map(|s| {
+            let mut head = File::open(path).ok()?;
+            head.seek(SeekFrom::Start(s.shb)).ok()?;
+            let mut rest = File::open(path).ok()?;
+            rest.seek(SeekFrom::Start(s.start)).ok()?;
+            let r = head.take(s.start.checked_sub(s.shb)?).chain(BufReader::with_capacity(64 * 1024, rest));
+            let mut pr = PcapReader::new(Box::new(r));
+            pr.next_record().map(|r| (r.ts_sec, r.ts_usec))
+        })
+        .collect()
 }
 
 /// Arkime 7 files-doc `interfaceOffsets` of an uncompressed single-section pcapng file (see
@@ -626,7 +647,7 @@ mod tests {
         g.extend(blk(6, &[0u8; 24]));
         std::fs::write(&dir, &g).unwrap();
         let secs = pcapng_sections(p).unwrap();
-        assert_eq!(secs, vec![NgSection { offsets: vec![28, 48], start: 48 }, NgSection { offsets: vec![132], start: 152 }]);
+        assert_eq!(secs, vec![NgSection { offsets: vec![28, 48], start: 48, shb: 0 }, NgSection { offsets: vec![132], start: 152, shb: 104 }]);
         assert_eq!(pcapng_interface_offsets(p), None);
         assert_eq!(section_bytes(&secs, 3_000_000), vec![0xfffff, 3_000_000 - 0xfffff]);
         // a truncated block: not readable in place

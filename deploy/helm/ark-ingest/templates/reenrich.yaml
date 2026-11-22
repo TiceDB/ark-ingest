@@ -5,6 +5,7 @@ down; each run finishes when nothing is left to do. */ -}}
 {{- $fullname := include "ark.fullname" . -}}
 {{- $cfgVars := "ARK_PG_URL" -}}
 {{- if .Values.elasticsearch.existingSecret }}{{ $cfgVars = "ARK_PG_URL ES_USERNAME ES_PASSWORD" }}{{ end -}}
+{{- if include "ark.pgCluster" . }}{{ $cfgVars = printf "%s ARK_CLUSTER_DB_URL" $cfgVars }}{{ end -}}
 apiVersion: batch/v1
 kind: CronJob
 metadata:
@@ -44,6 +45,7 @@ spec:
                   {{- if .Values.reenrich.sweep }} --sweep{{ end }}
               env:
                 {{- include "ark.pgEnv" . | nindent 16 }}
+                {{- include "ark.clusterDbEnv" . | nindent 16 }}
                 {{- include "ark.esEnv" . | nindent 16 }}
                 - { name: ARK_CONFIG_TEMPLATE, value: /etc/ark-ingest/config.ini }
                 - { name: ARK_CONFIG_VARS, value: {{ $cfgVars | quote }} }

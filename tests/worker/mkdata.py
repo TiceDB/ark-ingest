@@ -7,6 +7,8 @@
   mkdata.py interleave IN A B     two overlapping producers: records alternate between A and B
                                   (records with equal timestamps stay in the same file)
   mkdata.py dupe IN A B           A = all records, B = every other record (exact duplicates of A's)
+  mkdata.py ngsplit IN OUTPREFIX N S  N pcapng files of consecutive records, each with S sections
+                                  (own SHB + IDB; Arkime 7 keeps them in place, one files doc per section)
 """
 import glob, os, struct, sys
 
@@ -33,6 +35,20 @@ def write(path, hdr, recs):
         for s, us, ol, b in recs:
             f.write(struct.pack('<IIII', s, us, len(b), ol))
             f.write(b)
+
+def ng_block(t, body):
+    body += b'\x00' * (-len(body) % 4)
+    n = 12 + len(body)
+    return struct.pack('<II', t, n) + body + struct.pack('<I', n)
+
+def write_ng(path, lt, sections):
+    with open(path, 'wb') as f:
+        for recs in sections:
+            f.write(ng_block(0x0a0d0d0a, struct.pack('<IHHq', 0x1a2b3c4d, 1, 0, -1)))
+            f.write(ng_block(1, struct.pack('<HHI', lt, 0, 0)))
+            for s, us, ol, b in recs:
+                ts = s * 1000000 + us
+                f.write(ng_block(6, struct.pack('<IIIII', 0, ts >> 32, ts & 0xffffffff, len(b), ol) + b))
 
 HDR = struct.pack('<IHHiIII', 0xa1b2c3d4, 2, 4, 0, 0, 65535, 1)
 
@@ -80,6 +96,14 @@ def main():
         per = (len(recs) + n - 1) // n
         for i in range(n):
             write(f'{sys.argv[3]}{i:02d}.pcap', h[0], recs[i*per:(i+1)*per])
+    elif cmd == 'ngsplit':
+        h, recs = read(sys.argv[2])
+        n, k = int(sys.argv[4]), int(sys.argv[5])
+        per = (len(recs) + n - 1) // n
+        for i in range(n):
+            part = recs[i*per:(i+1)*per]
+            sp = (len(part) + k - 1) // k
+            write_ng(f'{sys.argv[3]}{i:02d}.pcapng', h[1], [part[j*sp:(j+1)*sp] for j in range(k)])
     elif cmd == 'interleave':
         h, recs = read(sys.argv[2])
         a, b, side, last = [], [], 0, None
