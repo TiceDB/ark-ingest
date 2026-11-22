@@ -294,17 +294,18 @@ impl Drop for ScriptGuard {
 /// attaches only swap the GIL instead of creating and destroying a thread state every time.
 fn attach<R>(f: impl for<'py> FnOnce(Python<'py>) -> R) -> R {
     #[cfg(Py_3_12)]
-    if mode() == Mode::PerShard && DEPTH.with(|c| c.get()) == 0 {
-        if let Some(ts) = subinterp::thread_state() {
-            // SAFETY: `ts` is this thread's own thread state of its sub-interpreter, detached between calls.
-            // pyo3's PyGILState_Ensure then finds it bound and current (no-op).
-            unsafe { pyo3::ffi::PyEval_RestoreThread(ts) };
-            DEPTH.with(|c| c.set(1));
-            let r = Python::attach(f);
-            DEPTH.with(|c| c.set(0));
-            unsafe { pyo3::ffi::PyEval_SaveThread() };
-            return r;
-        }
+    if mode() == Mode::PerShard
+        && DEPTH.with(|c| c.get()) == 0
+        && let Some(ts) = subinterp::thread_state()
+    {
+        // SAFETY: `ts` is this thread's own thread state of its sub-interpreter, detached between calls.
+        // pyo3's PyGILState_Ensure then finds it bound and current (no-op).
+        unsafe { pyo3::ffi::PyEval_RestoreThread(ts) };
+        DEPTH.with(|c| c.set(1));
+        let r = Python::attach(f);
+        DEPTH.with(|c| c.set(0));
+        unsafe { pyo3::ffi::PyEval_SaveThread() };
+        return r;
     }
     if !PRIMED.with(|c| c.get()) {
         PRIMED.with(|c| c.set(true));
