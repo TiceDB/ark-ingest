@@ -51,6 +51,10 @@ or where Arkime behaviour looks like a bug that we currently *match*.
 | Sessions index names | `<prefix>sessions3-<suffix>` | same with `indexMode=shared` (default); `indexMode=grouped` writes `<prefix>g<NNN>_sessions3-<suffix>` (viewer reads them via `queryExtraIndices`; ids become `x@<index>:<id>`; tags/hunts on them become searchable after the index refresh interval because the viewer only refreshes its own `sessions3*` pattern; `db.pl expire` ignores them -> `scripts/grouped-indices.py retention`) |
 | Per-node cleanup (`db.pl rm-node`) | manual | coordinator delete job: sessions (delete_by_query or dropping dedicated group indices), files, `sequence fn-<node>`, `stats`, `dstats`, ledger, optional pcaps |
 
+| Postgres cluster db (`dbUrl=postgres://`, Arkime 7) | libpq: any conninfo, TLS (remote defaults to `verify-full`), writes queued on a thread; droppable writes (file close updates, stats) dropped beyond 500 queued, a write lost after 30 tries | own client: URI form, no TLS (remote host needs an explicit `sslmode=disable`), synchronous writes, nothing dropped (same 30 reconnecting tries, then an error); stats unversioned like an offline capture |
+| Multi-section pcapng files docs (Arkime 7) | per-section `filesize`/`packetsSize` = bytes of the 1 MiB read chunks started in that section, create-time `filesize` 0 | same close update; create-time `filesize` = file size (overwritten by the close update) |
+| `arkimeVersion=7` | dev7 capture | the profile matches dev7 b4ebe088a's documents; dev7's raw UTF-8 DNS label handling is not ported |
+
 ## Arkime behaviours matched for parity that look like bugs
 * IPv4 session-id address ordering compares addresses as little-endian u32 (affects nothing visible except tie cases).
 * `session->consumed[]` is a uint8 that wraps; classification re-runs only when `totalDatabytes == consumed`.
