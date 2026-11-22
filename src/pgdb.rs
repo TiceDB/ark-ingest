@@ -180,7 +180,10 @@ impl ConnInfo {
                 ));
             }
             Some("require" | "verify-ca" | "verify-full") => {
-                return Err(format!("Postgres sslmode={} needs TLS, which ark-ingest's Postgres client doesn't have", ci.sslmode.as_deref().unwrap_or("")));
+                return Err(format!(
+                    "Postgres sslmode={} needs TLS, which ark-ingest's Postgres client doesn't have",
+                    ci.sslmode.as_deref().unwrap_or("")
+                ));
             }
             None | Some("disable" | "allow" | "prefer") => {}
             Some(o) => return Err(format!("unknown Postgres sslmode '{o}'")),
@@ -309,9 +312,11 @@ impl PgConn {
             u.set_write_timeout(Some(Duration::from_secs(300)))?;
             Box::new(u)
         } else {
-            let addrs = (ci.host.as_str(), ci.port)
-                .to_socket_addrs()
-                .map_err(|e| PgError { code: None, msg: format!("resolve {}: {e}", ci.host), broken: true })?;
+            let addrs = (ci.host.as_str(), ci.port).to_socket_addrs().map_err(|e| PgError {
+                code: None,
+                msg: format!("resolve {}: {e}", ci.host),
+                broken: true,
+            })?;
             let mut last = None;
             let mut conn = None;
             for a in addrs {
@@ -369,7 +374,11 @@ impl PgConn {
         frontend::startup_message(params.iter().copied(), &mut b)?;
         self.send(&b)?;
         let need_pw = |c: &PgConn| {
-            c.ci.password.clone().ok_or_else(|| PgError { code: None, msg: "Postgres wants a password, none given (url, PGPASSWORD or ~/.pgpass)".into(), broken: true })
+            c.ci.password.clone().ok_or_else(|| PgError {
+                code: None,
+                msg: "Postgres wants a password, none given (url, PGPASSWORD or ~/.pgpass)".into(),
+                broken: true,
+            })
         };
         let mut scram: Option<ScramSha256> = None;
         loop {
@@ -395,7 +404,11 @@ impl PgConn {
                         ok |= m == SCRAM_SHA_256;
                     }
                     if !ok {
-                        return Err(PgError { code: None, msg: "Postgres offers no SASL mechanism ark-ingest supports (SCRAM-SHA-256)".into(), broken: true });
+                        return Err(PgError {
+                            code: None,
+                            msg: "Postgres offers no SASL mechanism ark-ingest supports (SCRAM-SHA-256)".into(),
+                            broken: true,
+                        });
                     }
                     let pw = need_pw(self)?;
                     let s = ScramSha256::new(pw.as_bytes(), ChannelBinding::unsupported());
@@ -547,8 +560,13 @@ const STATS_FIELDS: &[(&str, &str, u8)] = &[
     ("startTime", "long", 0),
 ];
 
-const FILES_FIELDS: &[(&str, &str, u8)] =
-    &[("node", "keyword", INDEXED), ("name", "keyword", INDEXED_WILDCARD), ("first", "long", INDEXED_SORT), ("num", "long", INDEXED_SORT), ("locked", "long", INDEXED)];
+const FILES_FIELDS: &[(&str, &str, u8)] = &[
+    ("node", "keyword", INDEXED),
+    ("name", "keyword", INDEXED_WILDCARD),
+    ("first", "long", INDEXED_SORT),
+    ("num", "long", INDEXED_SORT),
+    ("locked", "long", INDEXED),
+];
 
 struct Table {
     name: &'static str,
@@ -665,12 +683,20 @@ impl PgCluster {
                 typed.push(tb.name);
                 continue;
             }
-            create(&mut conn, &format!("CREATE TABLE IF NOT EXISTS {t} (id TEXT PRIMARY KEY, doc JSONB NOT NULL, version INTEGER NOT NULL DEFAULT 1)"))?;
+            create(
+                &mut conn,
+                &format!("CREATE TABLE IF NOT EXISTS {t} (id TEXT PRIMARY KEY, doc JSONB NOT NULL, version INTEGER NOT NULL DEFAULT 1)"),
+            )?;
             for (f, _, ix) in &tb.fields {
                 if *ix == 0 {
                     continue;
                 }
-                create(&mut conn, &format!("ALTER TABLE {t} ADD COLUMN IF NOT EXISTS f_{f} JSONB GENERATED ALWAYS AS (NULLIF(doc #> '{{{f}}}', 'null'::jsonb)) STORED"))?;
+                create(
+                    &mut conn,
+                    &format!(
+                        "ALTER TABLE {t} ADD COLUMN IF NOT EXISTS f_{f} JSONB GENERATED ALWAYS AS (NULLIF(doc #> '{{{f}}}', 'null'::jsonb)) STORED"
+                    ),
+                )?;
                 create(&mut conn, &format!("CREATE INDEX IF NOT EXISTS {t}_f_{f} ON {t} (f_{f})"))?;
                 if *ix == INDEXED_SORT {
                     create(&mut conn, &format!("CREATE INDEX IF NOT EXISTS {t}_f_{f}_desc ON {t} (f_{f} DESC NULLS LAST)"))?;
@@ -679,16 +705,12 @@ impl PgCluster {
             }
         }
         // File numbers start at 101
-        conn.exec(&format!("INSERT INTO {prefix}sequence (id, doc) VALUES ($1, '{{\"seq\":100}}') ON CONFLICT (id) DO NOTHING"), &[Some(&format!("fn-{node}"))])
-            .map_err(|e| format!("Couldn't create the fn-{node} sequence in Postgres: {e}"))?;
-        Ok(PgCluster {
-            conn: Mutex::new(Some(conn)),
-            ci,
-            prefix: prefix.to_string(),
-            typed_sql,
-            typed,
-            lost: Default::default(),
-        })
+        conn.exec(
+            &format!("INSERT INTO {prefix}sequence (id, doc) VALUES ($1, '{{\"seq\":100}}') ON CONFLICT (id) DO NOTHING"),
+            &[Some(&format!("fn-{node}"))],
+        )
+        .map_err(|e| format!("Couldn't create the fn-{node} sequence in Postgres: {e}"))?;
+        Ok(PgCluster { conn: Mutex::new(Some(conn)), ci, prefix: prefix.to_string(), typed_sql, typed, lost: Default::default() })
     }
 
     pub fn table(&self, name: &str) -> String {
@@ -761,7 +783,8 @@ impl PgCluster {
             );
             return self.write(name, id, |c| c.exec(&sql, &[Some(id), Some(json), Some(&vs)])).map(|_| ());
         }
-        let sql = format!("INSERT INTO {t} (id, doc) VALUES ($1, $2::jsonb) ON CONFLICT (id) DO UPDATE SET doc = excluded.doc, version = {t}.version + 1");
+        let sql =
+            format!("INSERT INTO {t} (id, doc) VALUES ($1, $2::jsonb) ON CONFLICT (id) DO UPDATE SET doc = excluded.doc, version = {t}.version + 1");
         self.write(name, id, |c| c.exec(&sql, &[Some(id), Some(json)])).map(|_| ())
     }
 
@@ -829,7 +852,10 @@ mod tests {
     #[test]
     fn parse_urls() {
         let c = ConnInfo::parse("postgres://u:p%40ss@127.0.0.1:5433/db1?sslmode=disable&application_name=x").unwrap();
-        assert_eq!((c.host.as_str(), c.port, c.user.as_str(), c.password.as_deref(), c.dbname.as_str()), ("127.0.0.1", 5433, "u", Some("p@ss"), "db1"));
+        assert_eq!(
+            (c.host.as_str(), c.port, c.user.as_str(), c.password.as_deref(), c.dbname.as_str()),
+            ("127.0.0.1", 5433, "u", Some("p@ss"), "db1")
+        );
         assert_eq!(c.application_name, "x");
         let c = ConnInfo::parse("postgresql://u@localhost/db").unwrap();
         assert_eq!((c.host.as_str(), c.port), ("localhost", 5432));
