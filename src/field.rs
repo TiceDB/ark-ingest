@@ -534,6 +534,9 @@ unsafe impl Send for FieldRc {}
 // SAFETY: as above; shared (count > 1) instances contain only plain data.
 unsafe impl Sync for FieldRc {}
 
+// Field is not Send/Sync (it may hold a boxed FieldObject); FieldRc's unsafe impls above are the
+// justification for putting it in an Arc.
+#[allow(clippy::arc_with_non_send_sync)]
 impl FieldRc {
     pub fn new(f: Field) -> FieldRc {
         FieldRc(std::sync::Arc::new(f))

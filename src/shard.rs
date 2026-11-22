@@ -1030,9 +1030,7 @@ impl Shard {
                 }
                 let h = l.head;
                 let ses = m.ses() as usize;
-                if l.count > self.cfg.max_streams[ses] {
-                    self.save(h);
-                } else if self.slab.get(h).last_sec + to < lps {
+                if l.count > self.cfg.max_streams[ses] || self.slab.get(h).last_sec + to < lps {
                     self.save(h);
                 } else {
                     break;

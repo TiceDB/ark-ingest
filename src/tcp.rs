@@ -63,9 +63,7 @@ pub fn pre_process(s: &mut Session, p: &mut Packet, is_new: bool) -> bool {
         if s.close_validated != 0 {
             return true;
         }
-        if s.tcp.src_isn_cnt < 0xff {
-            s.tcp.src_isn_cnt += 1;
-        }
+        s.tcp.src_isn_cnt = s.tcp.src_isn_cnt.saturating_add(1);
     }
     if is_new {
         if h.flags & TH_SYN != 0 && h.flags & TH_ACK != 0 {
@@ -192,9 +190,7 @@ fn packet_process(cfg: &Config, s: &mut Session, p: &Packet) {
     }
     if h.flags & (TH_FIN | TH_RST | TH_PUSH | TH_SYN | TH_ACK) == TH_ACK {
         s.tcp.flag_cnt[F::ACK] = s.tcp.flag_cnt[F::ACK].wrapping_add(1);
-        if s.icmp_info[dir] < 0xff {
-            s.icmp_info[dir] += 1;
-        }
+        s.icmp_info[dir] = s.icmp_info[dir].saturating_add(1);
         if s.tcp.ack_time == 0 {
             s.tcp.ack_time = rel_ms(p, s);
         }

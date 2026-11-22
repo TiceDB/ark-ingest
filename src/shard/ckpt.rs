@@ -227,7 +227,7 @@ impl Shard {
         }
         self.push_tail(ListRef::Res, i);
         acc.sessions += 1;
-        if acc.sessions % 1024 == 0 {
+        if acc.sessions.is_multiple_of(1024) {
             self.maybe_spill();
         }
         Ok(())

@@ -231,6 +231,7 @@ pub struct TcpSeg {
 
 /// A `Vec` that costs one pointer while empty (allocated on first mutable use).
 #[derive(Debug)]
+#[allow(clippy::box_collection)] // the point: one pointer (not three words) per empty vector
 pub struct LazyVec<T>(Option<Box<Vec<T>>>);
 
 impl<T> Default for LazyVec<T> {

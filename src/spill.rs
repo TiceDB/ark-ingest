@@ -85,7 +85,7 @@ pub fn register_ext(enc: ExtEnc, dec: ExtDec) {
 /// Intern `n` as a `&'static str` (each distinct value is leaked once).
 pub fn static_name(n: &str) -> &'static str {
     let mut g = NAMES.lock().unwrap();
-    *g.get_or_insert_with(Default::default).entry(n.to_string()).or_insert_with(|| Box::leak(n.to_string().into_boxed_str()))
+    g.get_or_insert_with(Default::default).entry(n.to_string()).or_insert_with(|| Box::leak(n.to_string().into_boxed_str()))
 }
 
 // ------------------------------------------------------------------------------------- codec
@@ -501,6 +501,7 @@ impl SpillRef {
     pub fn off(self) -> u64 {
         self.0 >> 24
     }
+    #[allow(clippy::len_without_is_empty)] // a packed (offset, length) reference, never "empty"
     pub fn len(self) -> u32 {
         (self.0 & 0xff_ffff) as u32
     }

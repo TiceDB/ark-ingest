@@ -132,6 +132,7 @@ impl Merge {
     }
 
     /// Next packet in merge order: (input position, record). Duplicates are counted and skipped.
+    #[allow(clippy::should_implement_trait)] // fallible merge step with side effects, not an Iterator
     pub fn next(&mut self) -> Option<(usize, Record)> {
         loop {
             let mut best: Option<(usize, (i64, i64))> = None;

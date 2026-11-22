@@ -285,6 +285,7 @@ impl Decoder {
 
         self.frag_seq += 1;
         let seq = self.frag_seq;
+        #[allow(clippy::map_entry)] // the new entry is built from `packet`, which the else branch also needs
         if !self.frags.contains_key(&key) {
             let e = FragEntry { packets: vec![packet], secs: 0, have_no_flags: !mf, seq };
             let secs = e.packets[0].ts_sec;

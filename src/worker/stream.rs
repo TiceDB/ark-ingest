@@ -168,6 +168,7 @@ fn accounting(a: &AccSnap, b: &AccSnap, dups: u64) -> Value {
     let fed = b.fed - a.fed;
     let mut disc = serde_json::Map::new();
     let mut decode = 0u64;
+    #[allow(clippy::needless_range_loop)] // indexes three parallel arrays
     for k in 0..11 {
         let n = b.decode_disc[k] - a.decode_disc[k];
         decode += n;
@@ -866,8 +867,7 @@ impl<'a> Run<'a> {
         let mut merge = Merge::new(inputs, self.pol.dedup, dedup);
         let mut n = 0u64;
         let tick_every = 256;
-        loop {
-            let Some((k, rec)) = merge.next() else { break };
+        while let Some((k, rec)) = merge.next() {
             let idx = merge.inputs[k].idx;
             let ts_ns = rec.ts_sec * 1_000_000_000 + rec.ts_usec * 1000;
             if ts_ns > self.st.max_ts_ns {
@@ -882,7 +882,7 @@ impl<'a> Run<'a> {
             p.oversize = rec.oversize;
             e.packet(p, &mut self.sink);
             n += 1;
-            if n % tick_every == 0 {
+            if n.is_multiple_of(tick_every) {
                 self.check_fenced()?;
                 self.push_metrics();
                 if self.in_late {
@@ -899,13 +899,13 @@ impl<'a> Run<'a> {
                     self.st.group =
                         Some(GroupProg { file_ids: g.iter().map(|f| f.file_id).collect(), acc_start: acc_start.clone(), dedup: merge.state.clone() });
                     self.record_positions(&merge);
-                    return Err(self.stop_and_release("shutdown").map_or_else(|e| e, |o| Stop::Done(o)));
+                    return Err(self.stop_and_release("shutdown").map_or_else(|e| e, Stop::Done));
                 }
                 if self.budget_stuck() {
                     self.st.group =
                         Some(GroupProg { file_ids: g.iter().map(|f| f.file_id).collect(), acc_start: acc_start.clone(), dedup: merge.state.clone() });
                     self.record_positions(&merge);
-                    return Err(self.stop_and_release("budget_exhausted").map_or_else(|e| e, |o| Stop::Done(o)));
+                    return Err(self.stop_and_release("budget_exhausted").map_or_else(|e| e, Stop::Done));
                 }
                 if !rewriting && (self.last_ck.elapsed() >= self.pol.ck_every || self.bytes_since_ck >= self.pol.ck_bytes) {
                     self.st.group =
@@ -959,10 +959,12 @@ impl<'a> Run<'a> {
                        "overlap_group": merge.inputs.iter().map(|i| i.file_id).collect::<Vec<_>>(), "group": group_acc})
             };
             let wf = self.files.lock().unwrap().files.get(inp.idx as usize).cloned().unwrap_or_default();
-            if wf.num != 0 && wf.num != u32::MAX && !self.fenced.load(Relaxed) {
-                if let Err(e) = self.es.update_file(&wf, std::fs::metadata(&inp.path).map(|m| m.len()).unwrap_or(0), inp.records, inp.last_ts) {
-                    eprintln!("ERROR - {e}");
-                }
+            if wf.num != 0
+                && wf.num != u32::MAX
+                && !self.fenced.load(Relaxed)
+                && let Err(e) = self.es.update_file(&wf, std::fs::metadata(&inp.path).map(|m| m.len()).unwrap_or(0), inp.records, inp.last_ts)
+            {
+                eprintln!("ERROR - {e}");
             }
             let rewritten: Vec<Value> = outputs
                 .iter()
