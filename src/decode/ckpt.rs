@@ -93,6 +93,18 @@ pub struct DecoderState {
     /// `enablePacketDedup` window.
     #[serde(default)]
     pub dedup: Option<crate::dedup::DedupState>,
+    /// Arkime 7 profile fragment table (key = `FRAG7_KEY_LEN` bytes).
+    #[serde(default)]
+    pub frags7: Vec<FragRec7>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct FragRec7 {
+    pub key: Vec<u8>,
+    pub secs: i64,
+    pub have_no_flags: bool,
+    pub seq: u64,
+    pub packets: Vec<PktRec>,
 }
 
 impl Decoder {
@@ -109,7 +121,20 @@ impl Decoder {
             })
             .collect();
         frags.sort_by_key(|f| f.seq);
+        let mut frags7: Vec<FragRec7> = self
+            .frags7
+            .iter()
+            .map(|(k, e)| FragRec7 {
+                key: k.to_vec(),
+                secs: e.secs,
+                have_no_flags: e.have_no_flags,
+                seq: e.seq,
+                packets: e.packets.iter().map(PktRec::from_packet).collect(),
+            })
+            .collect();
+        frags7.sort_by_key(|f| f.seq);
         DecoderState {
+            frags7,
             frags,
             frag_seq: self.frag_seq,
             counts: self.stats.counts.to_vec(),
@@ -129,6 +154,18 @@ impl Decoder {
                 FragEntry { packets: f.packets.iter().map(PktRec::to_packet).collect(), secs: f.secs, have_no_flags: f.have_no_flags, seq: f.seq },
             );
             self.frag_lru.insert(f.seq, f.key);
+        }
+        self.frags7.clear();
+        self.frag7_lru.clear();
+        self.frags7_packets = 0;
+        for f in &st.frags7 {
+            let Ok(key) = <[u8; super::FRAG7_KEY_LEN]>::try_from(f.key.as_slice()) else { continue };
+            self.frags7_packets += f.packets.len() as u64;
+            self.frags7.insert(
+                key,
+                FragEntry { packets: f.packets.iter().map(PktRec::to_packet).collect(), secs: f.secs, have_no_flags: f.have_no_flags, seq: f.seq },
+            );
+            self.frag7_lru.insert(f.seq, key);
         }
         self.frag_seq = st.frag_seq;
         for (a, b) in self.stats.counts.iter_mut().zip(&st.counts) {

@@ -15,6 +15,8 @@ OUT=out/arkime7
 mkdir -p "$OUT"
 for g in "$GOLD"/*.raw; do
   b=$(basename "$g" .raw)
-  "$BIN" --tests -c oracle/compare.ini -o arkimeVersion=7 -n test -r "$ARKIME/tests/pcap/$b.pcap" 2>"$OUT/$b.raw" >"$OUT/$b.log" || echo "FAILED: $b (exit $?)"
+  f="$ARKIME/tests/pcap/$b.pcap"
+  [ -f "oracle/arkime7/pcap/$b.pcap" ] && f="oracle/arkime7/pcap/$b.pcap"
+  "$BIN" --tests -c oracle/compare.ini -o arkimeVersion=7 -n test -r "$f" 2>"$OUT/$b.raw" >"$OUT/$b.log" || echo "FAILED: $b (exit $?)"
 done
 python3 oracle/compare.py "$GOLD" "$OUT" --json out/arkime7-summary.json "$@"
