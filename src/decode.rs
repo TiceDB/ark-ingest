@@ -128,6 +128,11 @@ struct FragEntry {
     seq: u64,
 }
 
+/// Arkime 7 (dev7 packet.c) fragment key: 4|src|dst|id (ip4) or 6|src|dst|id (ip6).
+pub const FRAG7_KEY_LEN: usize = 37;
+/// dev7: same as the BSD stacks
+const FRAG7_MAX_PER_DATAGRAM: usize = 128;
+
 #[derive(Default, Debug, Clone)]
 pub struct DecodeStats {
     pub counts: [u64; 11],
@@ -144,6 +149,12 @@ pub struct Decoder {
     frags: HashMap<[u8; 10], FragEntry>,
     frag_lru: BTreeMap<u64, [u8; 10]>,
     frag_seq: u64,
+    /// Arkime 7 profile: ip4 and ip6 datagrams (dev7 reassembly rules), LRU, packets held.
+    frags7: HashMap<[u8; FRAG7_KEY_LEN], FragEntry>,
+    frag7_lru: BTreeMap<u64, [u8; FRAG7_KEY_LEN]>,
+    frags7_packets: u64,
+    /// ip6: offset in the packet of the next header byte that points at the fragment header.
+    frag_nxt_pos: Option<usize>,
     pub stats: DecodeStats,
     /// `enablePacketDedup` (src/dedup.rs).
     pub dedup: Option<crate::dedup::Dedup>,
@@ -177,7 +188,19 @@ impl Decoder {
             gtp: e("gtp"),
         };
         let dedup = crate::dedup::Dedup::from_config(&cfg);
-        Decoder { cfg, en, frags: HashMap::new(), frag_lru: BTreeMap::new(), frag_seq: 0, stats: DecodeStats::default(), dedup }
+        Decoder {
+            cfg,
+            en,
+            frags: HashMap::new(),
+            frag_lru: BTreeMap::new(),
+            frag_seq: 0,
+            frags7: HashMap::new(),
+            frag7_lru: BTreeMap::new(),
+            frags7_packets: 0,
+            frag_nxt_pos: None,
+            stats: DecodeStats::default(),
+            dedup,
+        }
     }
 
     /// `arkime_packet_batch`: decode one packet; packets ready for session processing are pushed to `out`.
@@ -225,7 +248,12 @@ impl Decoder {
         }
         if rc == Rc::Frag {
             self.stats.counts[Rc::DontProcessOrFree as usize] += 1;
-            self.frags4(p, out);
+            let nxt = self.frag_nxt_pos.take();
+            if crate::config::arkime7() {
+                self.frags7(p, nxt, out);
+            } else {
+                self.frags4(p, out);
+            }
             return;
         }
         if rc == Rc::Corrupt && self.cfg.corrupt_save_pcap && p.m.pktlen as u32 >= p.m.ether_offset as u32 + 14 {
@@ -250,7 +278,194 @@ impl Decoder {
 
     /// IPv4 fragments still waiting for reassembly.
     pub fn frags_pending(&self) -> u64 {
-        self.frags.values().map(|e| e.packets.len() as u64).sum()
+        self.frags.values().map(|e| e.packets.len() as u64).sum::<u64>() + self.frags7_packets
+    }
+
+    fn frag7_remove(&mut self, key: &[u8; FRAG7_KEY_LEN]) -> Option<FragEntry> {
+        let e = self.frags7.remove(key)?;
+        self.frag7_lru.remove(&e.seq);
+        self.frags7_packets -= e.packets.len() as u64;
+        Some(e)
+    }
+
+    fn frag7_oldest(&self) -> Option<[u8; FRAG7_KEY_LEN]> {
+        self.frag7_lru.iter().next().map(|(_, k)| *k)
+    }
+
+    /// dev7 arkime_packet_frags: expire, bound the packets held, then reassemble.
+    fn frags7(&mut self, packet: Packet, nxt_pos: Option<usize>, out: &mut Vec<Packet>) {
+        while let Some(k) = self.frag7_oldest() {
+            if self.frags7[&k].secs + (self.cfg.frags_timeout as i64) < packet.ts_sec {
+                self.stats.dropped_frags += 1;
+                self.frag7_remove(&k);
+            } else {
+                break;
+            }
+        }
+        // bound the memory many tiny fragments can hold, oldest datagrams go first
+        while self.frags7_packets >= self.cfg.max_frags as u64 * 5
+            && let Some(k) = self.frag7_oldest()
+        {
+            self.stats.dropped_frags += 1;
+            self.frag7_remove(&k);
+        }
+        if let Some(p) = self.frags7_process(packet, nxt_pos) {
+            self.batch(p, out);
+        }
+    }
+
+    /// dev7 arkime_packet_frag_info: offset in 8 byte units and the more fragments flag.
+    fn frag7_info(p: &Packet, v6: bool) -> (u16, bool) {
+        if v6 {
+            let o = p.be16(p.m.payload_offset as usize - 8 + 2);
+            (o >> 3, o & 1 != 0)
+        } else {
+            let o = p.be16(p.m.ip_offset as usize + 6);
+            (o & 0x1fff, o & 0x2000 != 0)
+        }
+    }
+
+    /// dev7 arkime_packet_frags_process: overlapping ip6 fragments (RFC 5722) and ip4 ones whose bytes
+    /// differ drop the datagram, an exact duplicate is ignored.
+    fn frags7_process(&mut self, packet: Packet, nxt_pos: Option<usize>) -> Option<Packet> {
+        let v6 = nxt_pos.is_some();
+        let ipo = packet.m.ip_offset as usize;
+        let mut key = [0u8; FRAG7_KEY_LEN];
+        if v6 {
+            key[0] = 6;
+            key[1..33].copy_from_slice(&packet.bytes(ipo + 8, 32));
+            key[33..37].copy_from_slice(&packet.bytes(packet.m.payload_offset as usize - 4, 4));
+        } else {
+            key[0] = 4;
+            key[1..9].copy_from_slice(&packet.bytes(ipo + 12, 8));
+            key[9..11].copy_from_slice(&packet.bytes(ipo + 4, 2));
+        }
+        let (ip_off, more) = Self::frag7_info(&packet, v6);
+        self.frag_seq += 1;
+        let seq = self.frag_seq;
+        #[allow(clippy::map_entry)] // the new entry is built from `packet`, which the else branch also needs
+        if !self.frags7.contains_key(&key) {
+            let secs = packet.ts_sec;
+            self.frags7.insert(key, FragEntry { packets: vec![packet], secs, have_no_flags: !more, seq });
+            self.frag7_lru.insert(seq, key);
+            self.frags7_packets += 1;
+            if self.frags7.len() as u32 > self.cfg.max_frags {
+                self.stats.dropped_frags += 1;
+                if let Some(k) = self.frag7_oldest() {
+                    self.frag7_remove(&k);
+                }
+            }
+            return None;
+        }
+        {
+            let e = self.frags7.get_mut(&key).unwrap();
+            self.frag7_lru.remove(&e.seq);
+            e.seq = seq;
+            self.frag7_lru.insert(seq, key);
+        }
+        let plen = packet.m.payload_len as usize;
+        let start = ip_off as usize * 8;
+        let end = start + plen;
+        let pay = |p: &Packet| p.bytes(p.m.payload_offset as usize, p.m.payload_len as usize);
+        let mine = pay(&packet);
+        let mut drop_all = false;
+        for fp in &self.frags7[&key].packets {
+            let (fo, _) = Self::frag7_info(fp, v6);
+            let fstart = fo as usize * 8;
+            let flen = fp.m.payload_len as usize;
+            if start >= fstart + flen || fstart >= end {
+                continue;
+            }
+            let theirs = pay(fp);
+            // an exact duplicate is a retransmit, it doesn't count against the datagram
+            if start == fstart && plen == flen && mine == theirs {
+                return None;
+            }
+            let ostart = start.max(fstart);
+            let olen = end.min(fstart + flen) - ostart;
+            if v6 || mine[ostart - start..ostart - start + olen] != theirs[ostart - fstart..ostart - fstart + olen] {
+                drop_all = true;
+                break;
+            }
+        }
+        if drop_all {
+            self.stats.dropped_frags += 1;
+            self.frag7_remove(&key);
+            return None;
+        }
+        let e = self.frags7.get_mut(&key).unwrap();
+        if !more {
+            e.have_no_flags = true;
+        }
+        let mut ins = 0;
+        for i in (0..e.packets.len()).rev() {
+            if ip_off >= Self::frag7_info(&e.packets[i], v6).0 {
+                ins = i + 1;
+                break;
+            }
+        }
+        e.packets.insert(ins, packet);
+        self.frags7_packets += 1;
+        let my_idx = ins;
+        if e.packets.len() > FRAG7_MAX_PER_DATAGRAM {
+            self.stats.dropped_frags += 1;
+            self.frag7_remove(&key);
+            return None;
+        }
+        if !e.have_no_flags {
+            return None;
+        }
+        // any overlaps left have the same bytes, only a gap is a hole
+        let (mut off, mut payload_len) = (0u32, 0u32);
+        for fp in &e.packets {
+            let fo = Self::frag7_info(fp, v6).0 as u32;
+            if fo > off {
+                return None;
+            }
+            off = off.max(fo + fp.m.payload_len as u32 / 8);
+            payload_len = payload_len.max(fo * 8 + fp.m.payload_len as u32);
+        }
+        let cur = &e.packets[my_idx];
+        // the ip6 fragment header isn't part of the reassembled packet
+        let hdr_len = if v6 { cur.m.payload_offset as u32 - 8 } else { cur.m.payload_offset as u32 };
+        if payload_len + hdr_len > 0xffff {
+            self.stats.dropped_frags += 1;
+            self.frag7_remove(&key);
+            return None;
+        }
+        let e = self.frag7_remove(&key).unwrap();
+        let mut packet = e.packets[my_idx].clone();
+        let total = (hdr_len + payload_len) as usize;
+        let mut pkt = vec![0u8; total];
+        pkt[..hdr_len as usize].copy_from_slice(&packet.bytes(0, hdr_len as usize));
+        if let Some(np) = nxt_pos {
+            let plen6 = (hdr_len as usize - ipo - 40 + payload_len as usize) as u16;
+            pkt[ipo + 4..ipo + 6].copy_from_slice(&plen6.to_be_bytes());
+            // the upper layer protocol comes from the first fragment's fragment header (RFC 8200)
+            let first = &e.packets[0];
+            if np < pkt.len() {
+                pkt[np] = first.at(first.m.payload_offset as usize - 8);
+            }
+        } else {
+            let hl = (packet.at(ipo) & 0x0f) as u32 * 4;
+            pkt[ipo + 2..ipo + 4].copy_from_slice(&((payload_len + hl) as u16).to_be_bytes());
+            pkt[ipo + 6] = 0;
+            pkt[ipo + 7] = 0;
+        }
+        for fp in &e.packets {
+            let fo = Self::frag7_info(fp, v6).0 as usize;
+            let dst = hdr_len as usize + fo * 8;
+            let n = fp.m.payload_len as usize;
+            if dst + n <= total {
+                pkt[dst..dst + n].copy_from_slice(&pay(fp));
+            }
+        }
+        packet.m.pktlen = total as u16;
+        packet.buf = pkt;
+        packet.m.wasfrag = true;
+        packet.m.payload_offset = hdr_len as u16;
+        packet.m.payload_len = payload_len as u16;
+        Some(packet)
     }
 
     fn frag_remove(&mut self, key: &[u8; 10]) -> Option<FragEntry> {
@@ -680,6 +895,8 @@ impl Decoder {
         }
         p.m.mprotocol = MProto::None;
         let mut nxt = p.at(off + 6) as i32;
+        // offset from the ip6 header of the next header byte naming `nxt`
+        let mut nxt_pos: usize = 6;
         let mut ext = 0;
         loop {
             p.m.ip_protocol = nxt as u8;
@@ -698,11 +915,38 @@ impl Decoder {
                         return Rc::Corrupt;
                     }
                     nxt = p.at(off + ip_hdr_len as usize) as i32;
+                    nxt_pos = ip_hdr_len as usize;
                     ip_hdr_len = new_hdr;
                     p.m.payload_offset = (off as i32 + ip_hdr_len) as u16;
                     p.m.payload_len = (ip_len + 40 - ip_hdr_len) as u16;
                     if (p.m.pktlen as i32) < p.m.payload_offset as i32 + p.m.payload_len as i32 {
                         return Rc::Corrupt;
+                    }
+                }
+                44 if crate::config::arkime7() => {
+                    // dev7: ip6 fragments are reassembled
+                    ext += 1;
+                    if ext > 16 || len < ip_hdr_len + 8 || ip_hdr_len + 8 > ip_len + 40 {
+                        return Rc::Corrupt;
+                    }
+                    let fh = off + ip_hdr_len as usize;
+                    let off_flags = p.be16(fh + 2);
+                    let frag_nxt_pos = off + nxt_pos;
+                    nxt = p.at(fh) as i32;
+                    nxt_pos = ip_hdr_len as usize;
+                    ip_hdr_len += 8;
+                    p.m.payload_offset = (off as i32 + ip_hdr_len) as u16;
+                    p.m.payload_len = (ip_len + 40 - ip_hdr_len) as u16;
+                    if (p.m.pktlen as i32) < p.m.payload_offset as i32 + p.m.payload_len as i32 {
+                        return Rc::Corrupt;
+                    }
+                    // an atomic fragment (offset 0, no more fragments, RFC 6946) is just the inner packet
+                    if off_flags & 0xfff9 != 0 {
+                        if self.cfg.disable_ip6_defrag {
+                            return Rc::UnknownIp;
+                        }
+                        self.frag_nxt_pos = Some(frag_nxt_pos);
+                        return Rc::Frag;
                     }
                 }
                 44 => return Rc::UnknownIp,
