@@ -164,7 +164,10 @@ cargo test --release            # all pass (213 lib tests + integration tests; t
   `viewer-scale.sh parliament` (filtered-alias prefix for a Parliament-only viewer) and `noLockPcap=true`
   (retention). Verified by `nodes_ux.py --nodes 3000 --scale` (`bench/viewer-3000-nodes-scale.log`, all PASS:
   Total/Average/fleet = ES sums of 345 k/717 k per-interface points; 12 concurrent ark-ingest writers sum to
-  the packets read); remaining limits under Known gaps.
+  the packets read). All 3000 nodes in stock Parliament and a retention value for every node:
+  `viewer-scale.sh groups auto` -> 4 group viewers (`bench/viewer-3000-nodes-groups.log`, all PASS: groups
+  partition the 3001 stats docs, every row has retention, Parliament counts 151 current + 2850 outOfDate =
+  3001 nodes with the exact deltaBPS sum; group APIs 35-133 ms); cost under Known gaps.
 
 ## Phase 8 — WISE, rules, field ops, custom fields: done
 - `src/rules.rs` (all `when` types incl. `everyPacket`, BPF via dlopened libpcap + Rust cBPF VM, reload every
@@ -309,9 +312,12 @@ Inputs
 - NetFlow v9 over TCP is not framed (not standardised; IPFIX only). Encrypted nfcapd files do not exist (no
   nfdump version implements it).
 Viewer at thousands of nodes (stock viewer, no code change; docs/DEPLOY.md §4)
-- Hard limits in the viewer code: `/api/parliament` reads at most 1000 `stats` docs (`size: 1000`) and the
-  Capture Stats retention column covers at most 1000 nodes (files terms agg `size: 1000`); Parliament is
-  served by a second viewer on a filtered `stats` alias (the `fleet` pseudo-node), not per interface.
+- `/api/parliament` (`size: 1000`) and the Capture Stats retention column (files terms agg `size: 1000`) are
+  per-viewer limits in the viewer code; solved config-only by node-group viewers (`viewer-scale.sh groups`:
+  filtered aliases per group of <= 1000 nodes, one stock viewer each, one Parliament cluster each; helm
+  `viewer.nodeGroups.count`). Cost: one extra viewer process per 1000 nodes, N Parliament clusters, retention
+  spread over N Capture Stats pages, and a re-run of `groups` after adding interfaces (new nodes are invisible
+  to the group viewers until then). Needs Parliament >= Arkime 6.9.0 (older ones stall on thousands of issues).
 - With `dstatsNode` the per-interface Capture Graphs rows are flat (per-interface rates in Grafana).
 Project infrastructure
 - `.github/workflows/ci.yml` has been run job by job with nektos/act 0.2.97 (all six jobs pass, docs/CI.md),
