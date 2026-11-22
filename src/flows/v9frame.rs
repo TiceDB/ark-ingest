@@ -161,6 +161,9 @@ impl V9Framer {
     /// Walk the FlowSets of an unframeable packet from `o` to the next plausible header.
     fn skip(&mut self, b: &[u8], h: Hdr, mut o: usize) -> V9 {
         loop {
+            if o > b.len() {
+                return V9::Need; // the FlowSet walked over ends beyond the data so far
+            }
             if o > 20 {
                 match plausible_after(&b[o..], Some(h)) {
                     Some(true) => {
@@ -223,6 +226,8 @@ mod tests {
         assert_eq!(f.frame(&pkt(3, &[(256, data.clone()), (256, data)], 3)), V9::Packet(20 + 24));
         assert_eq!(f.frame(&[0, 9, 0, 1, 0, 0]), V9::Need);
         assert_eq!(f.frame(&pkt(4, &[(256, vec![1, 2])], 1)[..23]), V9::Need);
+        // an unframeable packet whose FlowSet ends beyond the data so far
+        assert_eq!(f.frame(&pkt(4, &[(300, vec![0; 8])], 1)[..26]), V9::Need);
         let mut bad = pkt(4, &[(256, vec![])], 1);
         bad[22..24].copy_from_slice(&[0, 2]);
         assert_eq!(f.frame(&bad), V9::Bad);
