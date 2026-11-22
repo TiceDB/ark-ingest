@@ -134,8 +134,8 @@ fn run(
     crate::engine::init_globals(&cfg)?;
     let wise = crate::wise::client().ok_or("WISE is not enabled in this config (plugins=wise.so)")?.clone();
     let es = Arc::new(EsClient::new(&cfg, EsOptions::from_config(&cfg))?);
-    if es.pg.is_some() {
-        return Err("the worker needs an Elasticsearch cluster db, not a Postgres dbUrl".into());
+    if es.docs.is_some() {
+        return Err("re-enrich updates Elasticsearch session documents: sessionsDbUrl must be Elasticsearch".into());
     }
     es.check_db()?;
     let existing = es.load_fields()?;

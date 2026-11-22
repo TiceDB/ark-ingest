@@ -40,11 +40,24 @@ pub struct Input {
     pub bytes: u64,
     pub last_ts: Option<(i64, i64)>,
     pub dups: u64,
+    /// Arkime 7 multi-section pcapng in place: start offset of each section (`reader::NgSection`);
+    /// a record at or past start k belongs to file index `idx + k`. Empty otherwise.
+    pub section_starts: Vec<u64>,
+    /// Per section: records taken and the last record time (the per-section files doc close update).
+    pub sections: Vec<(u64, Option<(i64, i64)>)>,
 }
 
 impl Input {
     /// Open `path` (plain, gzip or zstd by magic) and skip the first `skip` records (resume).
-    pub fn open(path: &str, file_id: i64, idx: u32, skip: u64, read_truncated: bool, keep_oversize: bool) -> io::Result<Input> {
+    pub fn open(
+        path: &str,
+        file_id: i64,
+        idx: u32,
+        skip: u64,
+        read_truncated: bool,
+        keep_oversize: bool,
+        section_starts: Vec<u64>,
+    ) -> io::Result<Input> {
         let mut f = File::open(path)?;
         let mut magic = [0u8; 4];
         let n = f.read(&mut magic)?;
@@ -61,14 +74,24 @@ impl Input {
         let mut reader = PcapReader::new(r);
         reader.read_truncated_packets = read_truncated;
         reader.keep_oversize = keep_oversize;
-        let mut inp = Input { file_id, idx, path: path.to_string(), reader, hash, next: None, records: 0, bytes: 0, last_ts: None, dups: 0 };
+        let sections = vec![(0, None); section_starts.len()];
+        let mut inp = Input {
+            file_id,
+            idx,
+            path: path.to_string(),
+            reader,
+            hash,
+            next: None,
+            records: 0,
+            bytes: 0,
+            last_ts: None,
+            dups: 0,
+            section_starts,
+            sections,
+        };
         while inp.records < skip {
             match inp.reader.next_record() {
-                Some(r) => {
-                    inp.records += 1;
-                    inp.bytes += r.data.len() as u64;
-                    inp.last_ts = Some((r.ts_sec, r.ts_usec));
-                }
+                Some(r) => inp.count(&r),
                 None => break,
             }
         }
@@ -76,11 +99,30 @@ impl Input {
         Ok(inp)
     }
 
-    fn take(&mut self) -> Option<Record> {
-        let r = self.next.take()?;
+    fn count(&mut self, r: &Record) {
         self.records += 1;
         self.bytes += r.data.len() as u64;
         self.last_ts = Some((r.ts_sec, r.ts_usec));
+        if !self.section_starts.is_empty() {
+            let k = self.section(r.pos);
+            self.sections[k].0 += 1;
+            self.sections[k].1 = Some((r.ts_sec, r.ts_usec));
+        }
+    }
+
+    /// The section of a record at file offset `pos` (0 without sections).
+    pub fn section(&self, pos: u64) -> usize {
+        self.section_starts.partition_point(|&s| s <= pos).saturating_sub(1)
+    }
+
+    /// The engine file index of a record at file offset `pos`.
+    pub fn file_idx(&self, pos: u64) -> u32 {
+        self.idx + self.section(pos) as u32
+    }
+
+    fn take(&mut self) -> Option<Record> {
+        let r = self.next.take()?;
+        self.count(&r);
         self.next = self.reader.next_record();
         Some(r)
     }

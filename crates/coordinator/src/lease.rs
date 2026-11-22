@@ -655,8 +655,9 @@ pub struct FileResult {
     pub packets: Option<i64>,
     pub arkime_file_num: Option<i64>,
     pub error: Option<String>,
-    /// Partition leases: sessions counters of the in-place files doc (`{"num", "started", "present"}`),
-    /// summed over the partitions into the files doc when the batch is merged.
+    /// Partition leases: sessions counters of the in-place files doc (`{"num", "started", "present"}`,
+    /// or an array of them: one per section of an Arkime 7 multi-section pcapng), summed over the
+    /// partitions into the files docs when the batch is merged.
     pub files_doc: Option<Value>,
 }
 
@@ -688,6 +689,10 @@ pub struct CompleteRequest {
     pub wise_retry: Vec<crate::reenrich::WiseRetryItem>,
     /// Partition index of a partition lease.
     pub partition: Option<i32>,
+    /// The worker's cluster db: `elasticsearch` (default; the coordinator writes the merged files doc
+    /// counters) or `postgres` (the worker that completes the last partition writes them).
+    #[serde(default)]
+    pub cluster_db: Option<String>,
 }
 
 /// Packets invariant (PLAN §8.1): packets_read == packets_in_sessions + Σ discards.packets.
@@ -916,9 +921,16 @@ async fn complete_partition(
     tx.commit().await?;
     inc(&st.metrics.completes);
     tracing::info!(stream, generation = p.batch_gen, partitions = nparts, files = updated, returned, state = %merged.state, "partitioned batch completed");
-    // in-place files docs: sessions counters summed over the partitions (best effort)
-    for f in &merged.files {
-        let Some(fd) = &f.files_doc else { continue };
+    // in-place files docs: sessions counters summed over the partitions (best effort); with a
+    // Postgres cluster db the completing worker writes them (returned as files_docs)
+    let docs: Vec<Value> = merged
+        .files
+        .iter()
+        .filter_map(|f| f.files_doc.as_ref())
+        .flat_map(|fd| if let Some(a) = fd.as_array() { a.clone() } else { vec![fd.clone()] })
+        .collect();
+    let pg_cluster = parts.iter().any(|p| p.cluster_db.as_deref() == Some("postgres"));
+    for fd in docs.iter().filter(|_| !pg_cluster) {
         let (Some(num), Some(a), Some(b)) = (fd["num"].as_i64(), fd["started"].as_i64(), fd["present"].as_i64()) else { continue };
         let path = format!("{}files/_update/{}-{num}", st.cfg.elasticsearch.prefix, node);
         let body = json!({"doc": {"sessionsStarted": a, "sessionsPresent": b}});
@@ -926,7 +938,8 @@ async fn complete_partition(
             tracing::warn!(stream, num, "files doc session counters: {e}");
         }
     }
-    Ok(json!({"ok": true, "partition": part, "partitions_pending": 0, "files_updated": updated, "files_returned": returned, "state": merged.state}))
+    Ok(json!({"ok": true, "partition": part, "partitions_pending": 0, "files_updated": updated, "files_returned": returned, "state": merged.state,
+              "files_docs": docs}))
 }
 
 /// Merge the partition results of one batch (PLAN §8.1 accounting: `packets_read` once, sessions and
@@ -949,8 +962,17 @@ pub fn merge_partitions(parts: &[CompleteRequest]) -> CompleteRequest {
         let errors: Vec<String> = all.iter().filter_map(|x| x.error.clone()).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
         let mut files_doc = None;
         if let Some(fd) = all.iter().find_map(|x| x.files_doc.as_ref()) {
-            let sum = |k: &str| all.iter().filter_map(|x| x.files_doc.as_ref()?.get(k)?.as_i64()).sum::<i64>();
-            files_doc = Some(json!({"num": fd["num"], "started": sum("started"), "present": sum("present")}));
+            // one doc, or one per pcapng section (matched by position)
+            let list = |v: &Value| -> Vec<Value> { if let Some(a) = v.as_array() { a.clone() } else { vec![v.clone()] } };
+            let summed: Vec<Value> = list(fd)
+                .iter()
+                .enumerate()
+                .map(|(i, d)| {
+                    let sum = |k: &str| all.iter().filter_map(|x| list(x.files_doc.as_ref()?).get(i)?.get(k)?.as_i64()).sum::<i64>();
+                    json!({"num": d["num"], "started": sum("started"), "present": sum("present")})
+                })
+                .collect();
+            files_doc = Some(if fd.is_array() { Value::from(summed) } else { summed[0].clone() });
         }
         files.push(FileResult {
             file_id: f.file_id,
@@ -975,6 +997,7 @@ pub fn merge_partitions(parts: &[CompleteRequest]) -> CompleteRequest {
         deadletters: vec![],
         wise_retry: vec![],
         partition: None,
+        cluster_db: parts.iter().find_map(|p| p.cluster_db.clone()),
     }
 }
 

@@ -644,6 +644,52 @@ impl EsClient {
         Ok(())
     }
 
+    /// Create the files doc `<node>-<num>` unless it exists (worker leases: a replay keeps it).
+    pub fn create_files_doc_new(&self, num: u32, body: &[u8]) -> Result<(), String> {
+        let id = format!("{}-{num}", self.opt.node);
+        if let Some(pg) = &self.pg {
+            return pg.insert_new("files", &id, &String::from_utf8_lossy(body)).map_err(|e| format!("create files doc {id}: {e}"));
+        }
+        let key = format!("/{}files/_create/{}?refresh=true", self.p(), path_enc(&id));
+        let r = self.craw("PUT", &key, body)?;
+        if !status_ok(&r) && r.status != 409 {
+            return Err(format!("couldn't create files doc {id}: HTTP {} {}", r.status, r.body));
+        }
+        Ok(())
+    }
+
+    /// A files doc by id (`<node>-<num>`), None when missing.
+    pub fn get_files_doc(&self, id: &str) -> Result<Option<Value>, String> {
+        if let Some(pg) = &self.pg {
+            return pg.get("files", id)?.map(|d| serde_json::from_str(&d).map_err(|e| format!("files doc {id}: {e}"))).transpose();
+        }
+        let r = self.req("GET", &format!("/{}files/_doc/{}", self.p(), path_enc(id)), None)?;
+        if r.status == 404 || r.body["found"] == json!(false) {
+            return Ok(None);
+        }
+        if !status_ok(&r) {
+            return Err(format!("files doc {id}: HTTP {} {}", r.status, r.body));
+        }
+        Ok(Some(r.body["_source"].clone()))
+    }
+
+    /// Delete a files doc by id (missing is fine).
+    pub fn delete_files_doc(&self, id: &str) -> Result<(), String> {
+        if let Some(pg) = &self.pg {
+            return pg.delete("files", id);
+        }
+        let r = self.craw("DELETE", &format!("/{}files/_doc/{}?refresh=true", self.p(), path_enc(id)), b"")?;
+        if !status_ok(&r) && r.status != 404 {
+            return Err(format!("deleting files doc {id}: HTTP {}", r.status));
+        }
+        Ok(())
+    }
+
+    /// Set the sessions counters of a files doc (partitioned leases: summed over the partitions).
+    pub fn set_files_doc_sessions(&self, num: u32, started: i64, present: i64) -> Result<(), String> {
+        self.update_files_doc(num, &json!({"doc": {"sessionsStarted": started, "sessionsPresent": present}}))
+    }
+
     /// `_update` of a files doc (close-time update), retried a few times: it is the marker that the
     /// file is complete.
     pub fn update_files_doc(&self, num: u32, body: &Value) -> Result<(), String> {
