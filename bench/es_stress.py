@@ -13,6 +13,7 @@ Scenarios (fault applied while each tool runs):
   restart    `docker restart` of ES N s into the run (connection refused for ~20-40 s)
   toxi       toxiproxy in front of ES: 2 s (+-1 s) latency all run, connection resets 30% for 10 s, 20 s blackhole
   watermark  disk flood-stage watermark forced -> index.blocks.read_only_allow_delete on every index for 30 s
+  writeblock index.blocks.write on the sessions indices for 30 s (item 403 FORBIDDEN, as ES 7 / OpenSearch flood stage)
   mapping    an extra template maps one field so that a known subset of docs is rejected (400 mapper_parsing)
 
   es_stress.py scenario NAME [--tools arkime,ours] [--workloads scan,mixed] [--out F]
@@ -158,9 +159,9 @@ def db_init(prefix):
 class Fault(threading.Thread):
     """Runs the scenario's fault timeline while the tool runs. `events` records what happened when."""
 
-    def __init__(self, scenario, proc, t0):
+    def __init__(self, scenario, proc, t0, prefix):
         super().__init__(daemon=True)
-        self.scenario, self.proc, self.t0 = scenario, proc, t0
+        self.scenario, self.proc, self.t0, self.prefix = scenario, proc, t0, prefix
         self.events = []
         self.stop = threading.Event()
 
@@ -230,6 +231,17 @@ class Fault(threading.Thread):
         self.heal()
         self.ev('watermark released, block removed')
 
+    def f_writeblock(self):
+        """index.blocks.write on the sessions indices: item 403 FORBIDDEN/8 cluster_block_exception, the status
+        ES 7 and OpenSearch also use for the flood-stage block."""
+        if not self.sleep(8):
+            return self.ev('tool finished before the block')
+        s, b = http('PUT', f'{es_url()}/{self.prefix}_sessions3-*/_settings', {'index.blocks.write': True})
+        self.ev(f'index.blocks.write=true on {self.prefix}_sessions3-* (HTTP {s})')
+        time.sleep(30)
+        s, b = http('PUT', f'{es_url()}/{self.prefix}_sessions3-*/_settings', {'index.blocks.write': None})
+        self.ev(f'write block removed (HTTP {s})')
+
     @staticmethod
     def heal():
         wm = {f'cluster.routing.allocation.disk.watermark.{k}': None for k in ('low', 'high', 'flood_stage')}
@@ -297,7 +309,7 @@ def run_one(scenario, tool, workload, prefix, ingest_url, out):
     logf = open(f'{rundir}/stderr.log', 'w')
     t0 = time.time()
     p = subprocess.Popen(cmd, cwd=f'{ARKIME}/tests', stdout=logf, stderr=subprocess.STDOUT)
-    f = Fault(scenario, p, t0)
+    f = Fault(scenario, p, t0, prefix)
     f.start()
     rc = p.wait()
     wall = time.time() - t0
@@ -306,6 +318,8 @@ def run_one(scenario, tool, workload, prefix, ingest_url, out):
     logf.close()
     if scenario == 'watermark':
         Fault.heal()
+    if scenario == 'writeblock':
+        http('PUT', f'{es_url()}/{prefix}_sessions3-*/_settings', {'index.blocks.write': None})
     if scenario == 'toxi':
         for n in ('lat', 'reset', 'reset_up', 'hole', 'hole_up'):
             untoxic(n)
@@ -355,6 +369,8 @@ def run_one(scenario, tool, workload, prefix, ingest_url, out):
 def scenario(a):
     name = a.name
     tools, workloads = a.tools.split(','), a.workloads.split(',')
+    if name == 'starved16':  # an ark-ingest option; upstream's run is the `starved` one
+        tools = [t for t in tools if t == 'ours']
     os.makedirs(LOGDIR, exist_ok=True)
     es_up(starved=name.startswith('starved'))
     try:
@@ -374,21 +390,40 @@ def scenario(a):
 
 
 def table(a):
-    rows = [json.loads(ln) for ln in open(a.file) if ln.strip()]
-    print('| scenario | workload | tool | expected | indexed | lost | dup ids | dead-lettered | exit | retries | wall s |')
-    print('|---|---|---|---|---|---|---|---|---|---|---|')
-    for r in rows:
-        retries = r.get('ours_retries') if r['tool'] == 'ours' else f"{r['log_bulk_issue']} bulk issues"
-        print(f"| {r['scenario']} | {r['workload']} | {'ark-ingest' if r['tool'] == 'ours' else 'upstream'} | "
-              f"{r['expected']:,} | {r['indexed']:,} | {r['lost']:,} | {r['duplicates']} | {r['deadletter_docs']:,} | "
-              f"{r['rc']} | {retries} | {r['wall_s']} |")
+    """Markdown table; the latest row per (scenario, tool, workload). `same ids` compares ark-ingest's sorted _id set
+    (+ dead-lettered ids) with its baseline run (ids are deterministic); upstream's ids are random per run."""
+    rows = {}
+    for ln in open(a.file):
+        if ln.strip():
+            r = json.loads(ln)
+            rows[(r['scenario'], r['tool'], r['workload'])] = r
+    ref = {w: r['ids_sha'] for (sc, t, w), r in rows.items() if sc == 'baseline' and t == 'ours'}
+    print('| scenario | pcap | tool | expected | indexed | lost | dup | dead-lettered | exit | retries / bulk errors | same ids | wall s |')
+    print('|---|---|---|---|---|---|---|---|---|---|---|---|')
+    for r in rows.values():
+        ours = r['tool'] == 'ours'
+        if ours:
+            retries = f"{r.get('ours_retries')} retries, {r.get('ours_docs_dup')} 409"
+            sha = r.get('ids_plus_deadletter_sha', r['ids_sha'])
+            same = 'yes' if ref.get(r['workload']) == sha else ('?' if r['workload'] not in ref else 'NO')
+        else:
+            retries = f"{r['log_bulk_issue']} 'Bulk issue' logs" + (f", {r['log_forbidden']} FORBIDDEN" if r['log_forbidden'] else '')
+            same = 'n/a'
+        lost = r['lost']
+        if r.get('lost_unaccounted') is not None and r['deadletter_docs']:
+            lost = f"{lost:,} ({r['lost_unaccounted']:,} unaccounted)"
+        else:
+            lost = f'{lost:,}'
+        print(f"| {r['scenario']} | {r['workload']} | {'ark-ingest' if ours else 'upstream'} | {r['expected']:,} | "
+              f"{r['indexed']:,} | {lost} | {r['duplicates']} | {r['deadletter_docs']:,} | {r['rc']} | {retries} | "
+              f"{same} | {r['wall_s']} |")
 
 
 def main():
     ap = argparse.ArgumentParser()
     sp = ap.add_subparsers(dest='cmd', required=True)
     s = sp.add_parser('scenario')
-    s.add_argument('name', choices=['baseline', 'starved', 'starved16', 'restart', 'toxi', 'watermark', 'mapping'])
+    s.add_argument('name', choices=['baseline', 'starved', 'starved16', 'restart', 'toxi', 'watermark', 'writeblock', 'mapping'])
     s.add_argument('--tools', default='arkime,ours')
     s.add_argument('--workloads', default='scan,mixed')
     s.add_argument('--out', default=f'{HERE}/es-stress-results.jsonl')
