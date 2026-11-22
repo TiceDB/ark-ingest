@@ -408,6 +408,52 @@ impl PcapReader {
     }
 }
 
+/// Arkime 7 files-doc `interfaceOffsets`: file offsets of the pcapng Interface Description Blocks
+/// of the first section that precede its first packet block (what dev7 capture knows when it creates
+/// the files doc at the first packet). None for classic pcap or an unreadable file.
+pub fn pcapng_interface_offsets(path: &str) -> Option<Vec<u64>> {
+    let mut r = open_input(path).ok()?;
+    let mut h = [0u8; 12];
+    if read_full(&mut r, &mut h).ok()? < 12 || h[0..4] != [0x0a, 0x0d, 0x0d, 0x0a] {
+        return None;
+    }
+    let swap = match u32::from_le_bytes([h[8], h[9], h[10], h[11]]) {
+        0x1A2B3C4D => false,
+        0x4D3C2B1A => true,
+        _ => return None,
+    };
+    let mut pos = 0u64;
+    let mut tl = rd32(&h[4..8], swap) as u64;
+    let mut offs = Vec::new();
+    let mut buf = vec![0u8; 8];
+    loop {
+        if tl < 12 || tl > i32::MAX as u64 {
+            break;
+        }
+        // skip the rest of the current block (its first `consumed` bytes are read)
+        let consumed = if pos == 0 { 12 } else { 8 };
+        let rest = tl - consumed;
+        if io::copy(&mut (&mut r).take(rest), &mut io::sink()).ok()? < rest {
+            break;
+        }
+        pos += tl;
+        if read_full(&mut r, &mut buf).ok()? < 8 {
+            break;
+        }
+        let btype = rd32(&buf[0..4], swap);
+        tl = rd32(&buf[4..8], swap) as u64;
+        match btype {
+            1 => offs.push(pos),
+            2 | 3 | 6 | 0x0A0D0D0A => break,
+            _ => {}
+        }
+        if offs.len() >= 256 {
+            break;
+        }
+    }
+    Some(offs)
+}
+
 #[inline]
 fn rd32(b: &[u8], swap: bool) -> u32 {
     let v = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
@@ -471,6 +517,35 @@ mod tests {
         let (v, st) = all(b);
         assert_eq!(v.len(), 1);
         assert_eq!(st.truncated_tail_bytes, 18);
+    }
+
+    #[test]
+    fn pcapng_interface_offsets_before_first_packet() {
+        let blk = |t: u32, body: &[u8]| {
+            let pad = (4 - body.len() % 4) % 4;
+            let l = (12 + body.len() + pad) as u32;
+            let mut o = t.to_le_bytes().to_vec();
+            o.extend_from_slice(&l.to_le_bytes());
+            o.extend_from_slice(body);
+            o.extend(std::iter::repeat_n(0u8, pad));
+            o.extend_from_slice(&l.to_le_bytes());
+            o
+        };
+        let mut shb = 0x1a2b3c4du32.to_le_bytes().to_vec();
+        shb.extend_from_slice(&[1, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
+        let mut f = blk(0x0a0d0d0a, &shb);
+        f.extend(blk(1, &[1, 0, 0, 0, 0, 0, 4, 0]));
+        f.extend(blk(1, &[101, 0, 0, 0, 0, 0, 4, 0]));
+        f.extend(blk(6, &[0u8; 24]));
+        f.extend(blk(1, &[1, 0, 0, 0, 0, 0, 4, 0]));
+        let dir = std::env::temp_dir().join(format!("ark-ifo-{}", std::process::id()));
+        std::fs::write(&dir, &f).unwrap();
+        let p = dir.to_str().unwrap();
+        // dev7 writer-inplace: IDB offsets known at the first packet (SHB is 28 bytes, IDBs 20)
+        assert_eq!(pcapng_interface_offsets(p), Some(vec![28, 48]));
+        std::fs::write(&dir, pcap(false, false, &[(b"abcd", 1, 0)])).unwrap();
+        assert_eq!(pcapng_interface_offsets(p), None);
+        let _ = std::fs::remove_file(&dir);
     }
 
     #[test]

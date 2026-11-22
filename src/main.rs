@@ -224,7 +224,7 @@ fn run_output(cfg: Config, files: &[String], mode: Mode, stats_json: Option<&str
     let es: Option<Arc<EsClient>> = if mode == Mode::Es {
         let c = EsClient::new(&cfg, opt.clone()).unwrap_or_else(|e| die(e));
         let ver = c.check_db().unwrap_or_else(|e| die(e));
-        eprintln!("INFO - {} database version {ver}", c.opt.url);
+        eprintln!("INFO - {} database version {ver}, sessions output {}", c.opt.url, c.doc_output());
         c.seed_sequence().unwrap_or_else(|e| die(e));
         let existing = c.load_fields().unwrap_or_else(|e| die(e));
         field::set_preloaded(existing);
@@ -294,6 +294,9 @@ fn run_output(cfg: Config, files: &[String], mode: Mode, stats_json: Option<&str
             }
             t.files[idx].name = abs.clone();
             t.files[idx].size = size;
+            if es.as_ref().is_some_and(|c| c.arkime7_files()) {
+                t.files[idx].interface_offsets = ark_ingest::reader::pcapng_interface_offsets(&abs);
+            }
         }
         storage.set_input(idx as u32, writer::sniff_input(&abs));
         let res = match &mut es_sink {
@@ -348,16 +351,17 @@ fn run_output(cfg: Config, files: &[String], mode: Mode, stats_json: Option<&str
     }
 
     // ---- drain: every doc acknowledged (or dead-lettered) before the final stats/refresh
+    let sink_out = es.as_ref().map(|c| c.doc_output());
     let sink_stats = if let Some(c) = &es {
-        c.sink.flush();
-        while c.sink.pending_total() > 0 {
+        c.flush_docs();
+        while c.pending_docs() > 0 {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         if let Some(st) = stats {
             st.finish();
         }
         c.refresh();
-        Some(c.sink.stats())
+        Some(c.doc_stats())
     } else {
         None
     };
@@ -368,7 +372,7 @@ fn run_output(cfg: Config, files: &[String], mode: Mode, stats_json: Option<&str
     if let Some(c) = es {
         match Arc::try_unwrap(c) {
             Ok(c) => {
-                let _ = c.sink.finish();
+                let _ = c.finish();
             }
             Err(_) => eprintln!("WARNING - ES client still referenced at exit"),
         }
@@ -415,7 +419,11 @@ fn run_output(cfg: Config, files: &[String], mode: Mode, stats_json: Option<&str
         Some(s) => (s.docs_ok, s.dup, s.dead_lettered),
         None => (0, 0, 0),
     };
-    let mode_s = if mode == Mode::Es { "es" } else { "dryrun" };
+    let mode_s = match (&mode, &sink_out) {
+        (Mode::Es, Some(o)) => *o,
+        (Mode::Es, None) => "es",
+        _ => "dryrun",
+    };
     let disc_s: Vec<String> = discards.iter().map(|(k, v)| format!("{k}={v}")).collect();
     eprintln!(
         "ark-ingest: mode={mode_s} files={} packets_read={} packets_in_sessions={} discards={{{}}} balanced={} docs_built={} docs_ok={} docs_dup={} docs_dead_lettered={} elapsed={:.2}s",

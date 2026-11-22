@@ -32,6 +32,7 @@ pub mod rules;
 pub mod sctp;
 pub mod session;
 pub mod shard;
+pub mod sink;
 pub mod spill;
 pub mod tcp;
 pub mod wise;
