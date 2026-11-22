@@ -69,6 +69,9 @@ pub struct CertsInfo {
     alt_email: Vec<CStr>,
     alt_uri: Vec<CStr>,
     alt_ip: Vec<CStr>,
+    /// ja4plus (`tls_process_certificate_wInfo` -> `certsinfo_update_extra`): ja4x, ja4x_r
+    #[serde(default)]
+    extra: Vec<(String, String)>,
 }
 
 /// dev7: big CA certs have a few hundred alt names, subjects a handful of names
@@ -171,6 +174,9 @@ impl CertsInfo {
         let v = na.wrapping_sub(nb);
         out.extend_from_slice(format!("\"validDays\":{},", v / 86400).as_bytes());
         out.extend_from_slice(format!("\"validSeconds\":{}", v).as_bytes());
+        for (k, v) in &self.extra {
+            out.extend_from_slice(format!(",\"{k}\":\"{v}\"").as_bytes());
+        }
         out.push(b'}');
     }
 }
@@ -581,6 +587,14 @@ fn process_single_cert(s: &mut Session, data: &[u8]) -> Result<(), u32> {
     }
     if ci.is_ca {
         s.add_tag("cert:certificate-authority");
+    }
+    if let Some(j) = super::ja4plus::on()
+        && let Some((x, xr)) = super::ja4plus::ja4x_compute(data)
+    {
+        ci.extra.push(("ja4x".into(), x));
+        if j.raw {
+            ci.extra.push(("ja4x_r".into(), xr));
+        }
     }
     let len = (data.len() as u32).wrapping_mul(3).wrapping_add(if v7 { 600 } else { 300 });
     // dev7: once the cert is in the session cert.alt rules can read back all its names
