@@ -310,7 +310,7 @@ fn register_parser_buf(session: u64, cb: &Bound<'_, PyAny>) -> PyResult<()> {
 }
 
 fn with_pb<R>(pb: u64, f: impl FnOnce(&mut ParserBuf) -> R) -> PyResult<R> {
-    let p = CTX.lock().unwrap().pbs.iter().rev().find(|(x, _)| *x == pb).map(|x| x.1);
+    let p = with_ctx(|c| c.pbs.iter().rev().find(|(x, _)| *x == pb).map(|x| x.1));
     match p {
         Some(p) => Ok(f(unsafe { &mut *p })),
         None => Err(invalid_handle()),
@@ -486,9 +486,10 @@ fn get(py: Python<'_>, session: u64, field: &Bound<'_, PyAny>) -> PyResult<Py<Py
 #[pyfunction]
 fn set_attr(session: u64, key: &str, value: &Bound<'_, PyAny>) -> PyResult<()> {
     let v = value.clone().unbind();
-    with_session(session, |s| {
-        sess_state(s).attrs.insert(key.to_string(), v);
-    })
+    // the replaced value is dropped after the session lookup: its __del__ may call back into this module
+    let old = with_session(session, |s| sess_state(s).attrs.insert(key.to_string(), v))?;
+    drop(old);
+    Ok(())
 }
 
 #[pyfunction]
@@ -528,11 +529,10 @@ fn fill_arkime_session(m: &Bound<'_, PyModule>) -> PyResult<()> {
 // ---------------------------------------------------------------------------------------------------------
 
 fn with_pkt<R>(h: u64, f: impl FnOnce(&mut PktCtx) -> R) -> PyResult<R> {
-    let mut c = CTX.lock().unwrap();
-    match c.pkts.iter_mut().rev().find(|x| x.handle == h) {
+    with_ctx(|c| match c.pkts.iter_mut().rev().find(|x| x.handle == h) {
         Some(pc) => Ok(f(pc)),
         None => Err(invalid_handle()),
-    }
+    })
 }
 
 #[pyfunction]

@@ -7,6 +7,7 @@ import arkime_packet
 resField = arkime.field_define("pyhazard.result", "kind:termfield;db:pyhazard.result;count:true")
 kept = []
 stale = []
+current = [None]
 
 
 def note(session, what):
@@ -54,6 +55,16 @@ def keeping_parser(session, data, length, which):
             note(session, "stale-rejected")
     if not stale:
         stale.append(session)
+    # the latest handle any callback published: with several shards (per-shard / free-threaded) it may be a
+    # session another thread is processing right now; only that thread may use it
+    other = current[0]
+    current[0] = session
+    if other is not None and other != session:
+        try:
+            arkime_session.add_tag(other, "foreign")
+            note(session, "foreign-accepted")
+        except ValueError:
+            note(session, "foreign-rejected")
     # unknown field expression: -1 / False instead of exiting
     note(session, "unknown-pos-%d" % arkime.field_get("no.such.field"))
     note(session, "unknown-add-%s" % arkime_session.add_string(session, "no.such.field", "v"))

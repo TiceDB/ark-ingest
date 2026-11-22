@@ -265,6 +265,11 @@ so `field_define` and classifier registration go to the normal registry/tables (
 Engine hooks (all optional, absent = zero cost): `parsers::SessionHooks` (pre_save / save / hold for `incref` /
 free) called from `shard.rs`/`db.rs`, and `decode::PacketHooks` (ethertype / IP protocol overrides). Per-session
 Python state lives in `Session::ext`. `alloc.rs` counts the Python heap.
+Modes: `single` (one interpreter, one shard), `per-shard` (a sub-interpreter with its own GIL per shard thread),
+`free-threaded` (one interpreter without GIL on a `Py_GIL_DISABLED` build, callbacks of all shards
+concurrent). Handles given to Python resolve through a thread-local context (`CTX`): only the thread whose
+callback owns the pointer behind a handle can use it; held (`incref`) sessions are in a global map and are
+released on the thread (per-shard: interpreter slot) that held them.
 
 ## Running parity
 

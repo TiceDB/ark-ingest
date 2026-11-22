@@ -237,6 +237,7 @@ const KNOWN_KEYS: &[&str] = &[
     "maxReqBody",
     "enablePacketDedup",
     "ja4Raw",
+    "ja4plus",
     "parseDNSRecordAll",
     "saveUnknownPackets",
     "rotateIndex",
