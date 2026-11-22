@@ -2,15 +2,18 @@
 
 Two additions to the pcap path:
 
-* **Flow sources** (`src/flows`): NetFlow v5, NetFlow v9, IPFIX, sFlow v5 and nfdump `nfcapd` files become
+* **Flow sources** (`src/flows`): NetFlow v1/v5/v7/v9, IPFIX (UDP, TCP, SCTP), sFlow v5 and nfdump `nfcapd`
+  files (nfdump 1.6 and 1.7 layouts, all compressions, both byte orders) become
   packet-less Arkime `sessions3` documents (the shape `contrib/netflow2arkime.pl` writes: `fileId:[]`,
   `packetPos:[]`, tag `netflow`).
-* **Spooler** (`ark-spool`, `crates/spooler`): live streams (PCAP-over-IP, TZSP, raw flow export UDP) are
+* **Spooler** (`ark-spool`, `crates/spooler`): live streams (PCAP-over-IP, TZSP, raw flow export UDP,
+  IPFIX over TCP/SCTP) are
   written to rolling, atomically published pcap files and optionally registered with the coordinator,
   so overload becomes disk usage instead of drops.
 
 ```
  exporters --UDP--> ark-spool (flow,IF,...) --> DIR/IF/*.pcap --> ark-ingest --flows auto -r ...
+ exporters -TCP/SCTP-> ark-spool (flow-tcp/flow-sctp) --> DIR/IF/*.pcap --> ark-ingest --flows auto -r ...
  tcpdump -w - | nc -> ark-spool (poip-*)   --> DIR/IF/*.pcap --> ark-ingest -r ... (normal pcap mode)
  nfcapd ----------------------------------------> nfcapd.*   --> ark-ingest --flows auto -r ...
  pcap with export traffic --------------------------------------> ark-ingest -o flowCollectorPorts=2055 -r ...
@@ -20,24 +23,27 @@ Two additions to the pcap path:
 
 ### CLI
 ```
-ark-ingest --flows <netflow|v5|v9|ipfix|sflow|nfcapd|auto>[,..] -c arkime.ini -n NODE [--tests|--dryrun] -r FILE ...
+ark-ingest --flows <netflow|v1|v5|v7|v9|ipfix|sflow|nfcapd|auto>[,..] -c arkime.ini -n NODE [--tests|--dryrun] -r FILE ...
 ```
-Each `-r` is either an **nfcapd file** (detected by magic `0xA50C`) or a **pcap/pcapng** containing export
-datagrams; the UDP payloads sent to a collector port are decoded (IPv4/IPv6, VLAN, tunnels and IP
-fragments are handled by the regular packet decoder). Output modes are the same as pcap mode (ES with
+Each `-r` is either an **nfcapd file** (detected by magic `0xA50C` in either byte order) or a
+**pcap/pcapng** containing export traffic: UDP datagrams sent to a collector port are decoded, and TCP
+and SCTP connections to a collector port are reassembled (IPFIX over TCP/SCTP, NetFlow v9 over SCTP, see
+below); IPv4/IPv6, VLAN, tunnels and IP fragments are handled by the regular packet decoder. With several
+`-r` files in one run, TCP/SCTP state continues across files (spool series). Output modes are the same as pcap mode (ES with
 `create` + deterministic ids, `--dryrun`, `--tests`); a final `ark-ingest flows:` line and `--stats-json`
 give exact counters (datagrams, unknown/malformed datagrams, records, records without IPs, options
 records, templates, records whose template never arrived, sFlow samples/counter samples, merges, docs,
-docs ok/dup/dead-lettered).
+TCP connections / SCTP associations, stream messages, resyncs and skipped stream bytes, sFlow unknown
+records/samples, docs ok/dup/dead-lettered).
 
 **Pcap mode auto-detect**: with `flowCollectorPorts` configured, normal pcap ingestion *also* decodes UDP
-datagrams to those ports as flow exports (the export traffic still becomes its regular UDP session, so
+datagrams (and TCP/SCTP streams) to those ports as flow exports (the export traffic still becomes its regular UDP session, so
 packet accounting is unchanged). Without the key nothing changes (corpus parity stays 100%).
 
 ### Config keys (`[default]` or node section)
 | key | default | meaning |
 |---|---|---|
-| `flowCollectorPorts` | `2055;2056;4739;6343;9995;9996` in `--flows` mode, unset (= off) in pcap mode | UDP destination ports carrying exports; `any` = every UDP datagram whose header parses |
+| `flowCollectorPorts` | `2055;2056;4739;6343;9995;9996` in `--flows` mode, unset (= off) in pcap mode | UDP/TCP/SCTP destination ports carrying exports; `any` = every UDP datagram whose header parses and every TCP/SCTP stream (a TCP stream without a plausible IPFIX header in its first 64 KiB is ignored) |
 | `flowFormats` | all | restrict formats (`--flows X` sets it) |
 | `flowCombine` | `true` | merge a unidirectional record with its reverse record into one session |
 | `flowCombineTimeout` | `30` s | how long a record waits for its reverse (collector clock = receive time of the datagram, i.e. pcap time; deterministic) |
@@ -49,8 +55,9 @@ packet accounting is unchanged). Without the key nothing changes (corpus parity 
 | `flowTags` | — | extra tags; `flowExporterTag` (default true) adds `exporter-<ip>` |
 
 ### Decoders
-* **NetFlow v5**: 48-byte records; times from `First`/`Last` relative to `SysUptime` (32-bit wrap safe)
-  and the header's `unix_secs`+`unix_nsecs`; sampling interval from the header.
+* **NetFlow v1/v5/v7**: fixed records (v1: 16-byte header, 48-byte records, flags at offset 40; v5: 24/48;
+  v7 (Catalyst): 24/52); times from `First`/`Last` relative to `SysUptime` (32-bit wrap safe) and the
+  header's `unix_secs`+`unix_nsecs`; sampling interval and engine type/id from the v5 header. Tag `netflow`.
 * **NetFlow v9** (RFC 3954) and **IPFIX** (RFC 7011): template and options-template sets per
   (exporter address, source id / observation domain, version); template withdrawal; variable-length
   fields (1- and 3-byte length forms); enterprise elements skipped safely, except RFC 5103 reverse elements
@@ -60,16 +67,46 @@ packet accounting is unchanged). Without the key nothing changes (corpus parity 
   NTP), 158/159 (delta µs), 21/22 relative to the v9 header uptime or IPFIX `systemInitTimeMilliseconds`
   (IE 160, from options data or the record). Addresses IE 8/12/27/28, ports 7/11, protocol 4, TCP flags 6,
   ICMP 32/139/176–179, MACs 56/80(/57), VLAN 58/243, counters 1/2 (fallback 85/86, 23/24).
+* **Transport** (`src/flows/stream.rs`): UDP datagrams are messages. **TCP** (IPFIX, RFC 7011 §10.4):
+  segments are ordered by sequence number (overlaps and retransmissions trimmed, out-of-order data
+  buffered up to 4 MiB per connection; a hole that never fills is skipped, counted, and the framing is
+  re-synchronised on the next plausible IPFIX header — also used for connections picked up mid-stream),
+  then split by the message length field. **SCTP** (IPFIX RFC 7011 §10.2, NetFlow v9 RFC 3954): one message
+  per user message on any stream, fragmented user messages (B/E flags, consecutive TSNs per stream)
+  reassembled, retransmitted TSNs ignored, bundled chunks handled. **Template lifetime** = transport
+  session: templates are keyed by (exporter, domain, version, session); a SYN / INIT starts a new session,
+  FIN/RST / SHUTDOWN/ABORT end it and drop its templates (data sets still waiting for a template are
+  counted as `no_template`). Templates are kept per SCTP association, not per stream, so exporters that
+  send templates on stream 0 and data on other streams work. Only the exporter→collector direction is
+  read (packets to a collector port).
 * **sFlow v5**: flow samples and expanded flow samples. Raw packet header records (Ethernet, IPv4, IPv6)
-  are decoded with the regular packet decoder (header padded to the original frame length, defrag off);
-  sampled IPv4/IPv6 records and extended switch (VLAN) records are used too. Samples are aggregated per
+  are decoded with the regular packet decoder (header padded to the original frame length, defrag off;
+  a header whose tunnel payload does not decode falls back to the outer IP header); sampled
+  Ethernet/IPv4/IPv6 records are used too. Extended flow records: switch → VLAN, user (1004) → `user`,
+  url (1005) → `http.host` (lower case) / `http.uri` (host + path), VNI egress/ingress (1029/1030) → `vni`;
+  router, gateway (AS path, communities), MPLS (+ tunnel, VC, FEC, LVP FEC), NAT, NAT port, VLAN tunnel,
+  L2/IPv4/IPv6 tunnel egress/ingress, decapsulation records are validated and skipped (no Arkime field;
+  malformed ones count as `sflow_undecodable`); 802.11, queue, ACL, function, transit and host-sflow
+  socket/application records (formats 1013–1019, 1031–1042, 2100–2103, 2200–2210) are skipped by length.
+  Records of any other format (non-zero enterprise) are skipped and counted (`sflow_unknown_records`);
+  so are enterprise sample types (`sflow_unknown_samples`). Counter samples, including host-sflow
+  structures, are counted (`sflow_counters`) and ignored. Samples are aggregated per
   (agent, sub-agent, protocol, endpoints, VLAN) and scaled: packets += sampling rate, bytes += (frame
   length − stripped) × rate; flags/MACs from the samples. Counter samples are counted and ignored.
-* **nfcapd** (native, `src/flows/nfcapd.rs`): nfdump ≥ 1.7 file layout 2 with V3 records
-  (elements generic flow, IPv4, IPv6, counters (out packets/bytes → reverse), VLAN) and exporter-info
-  records; block compression none, LZ4 and ZSTD. Not supported (clear error, nothing ingested):
-  layout 1 (nfdump 1.6 files: `nfdump -r old -w new` with nfdump 1.7 converts), LZO and BZ2 compression
-  (`nfdump -r F -z=zstd -w G`), encrypted files, big-endian writer hosts.
+* **nfcapd** (native, `src/flows/nfcapd.rs`):
+  * layout 2 (nfdump ≥ 1.7): V3 records (elements generic flow, IPv4, IPv6, counters (out packets/bytes →
+    reverse), VLAN, MAC) and exporter-info records; the per-block "stored uncompressed" flag is honoured;
+  * layout 1 (nfdump 1.5/1.6): common records (type 10) decoded through their extension maps (type 2;
+    all 1.6 extension sizes are known: interfaces, AS, next hops, VLAN, out counters, aggregated flows,
+    MACs, MPLS, router IP/ID, BGP adjacency, received time, NSEL/NEL, latency, port blocks), 32/64-bit
+    counters, IPv4/IPv6, exporter-info records;
+  * block compression none, LZO1X (`src/flows/lzo.rs`, bounds-checked port of `lzo1x_decompress_safe`),
+    BZ2 (`src/flows/bz2.rs`, pure Rust, CRC-checked), LZ4, ZSTD;
+  * byte order: nfdump writes host byte order; files from big-endian hosts (magic `0x0CA5` on disk) are
+    read like little-endian ones (nfdump itself refuses them: "bad magic");
+  * encryption: the layout 2 header has an `encryption` byte, but no nfdump version implements
+    encryption — nfdump only writes 0 and refuses other values ("Can not handle encrypted files"); such
+    files are refused here too. The former "encrypted files" gap was not a real format.
 
 ### Documents
 Like `db.rs` session documents, minus everything that needs packets:
@@ -80,7 +117,8 @@ as `syn-ack`), `icmp` {`type`, `code`} (ICMP ports are 0 like Arkime's icmp sess
 `node`, `packetPos:[]`, `fileId:[]` (`packetLen:[]` with `enablePacketLen`), `protocol`
 (`tcp`/`udp`/`icmp`/`sctp`/`esp`/`gre`/`protoN`), `tags` (`netflow`; IPFIX adds `ipfix`, nfcapd adds
 `nfcapd`; sFlow is `sflow`; plus `exporter-<ip>`, `sampled`). No `client`/`server`/`totDataBytes`
-(flows carry no payload byte counts). Index: `<prefix>sessions3-<rotateIndex suffix of lastPacket>`.
+(flows carry no payload byte counts). sFlow extended user/url/VNI records add `user`, `http.host`/`http.uri`
+and `vni` (with their `*Cnt` fields). Index: `<prefix>sessions3-<rotateIndex suffix of lastPacket>`.
 **Id**: `<suffix>-` + base64url(blake3(node, format, exporter, domain, 5-tuple, first/last ms, counters))[..24]
 — re-ingesting a file or a duplicated export datagram yields `create` conflicts (counted as dup), not copies.
 
@@ -136,6 +174,7 @@ legacy field names leave the packets/bytes columns empty.
 ark-spool --dir DIR --input KIND,IFACE,ADDR:PORT [--input ...]
   KIND: poip-server (accept PCAP-over-IP streams) | poip-client (connect to a PCAP-over-IP server)
         tzsp (UDP TZSP) | flow (raw NetFlow/IPFIX/sFlow UDP)
+        flow-tcp (IPFIX over TCP) | flow-sctp (IPFIX / NetFlow v9 over SCTP, kernel SCTP socket)
   [--rotate-secs 60] [--rotate-mb 1024] [--min-free-mb 1024] [--coordinator http://host:port]
   [--done-marker] [--discard-tmp] [--no-fsync] [--udp-rcvbuf-mb 32] [--max-conns 64]
   [--metrics ADDR:PORT] [--stats-json PATH]
@@ -147,6 +186,18 @@ ark-spool --dir DIR --input KIND,IFACE,ADDR:PORT [--input ...]
 * TZSP: the encapsulated frame with the receive time, linktype from the TZSP encapsulation.
 * Flow UDP: each datagram written as an IPv4/IPv6+UDP packet (linktype RAW) from the exporter
   address/port to the listener, so `ark-ingest --flows` sees the exporter (template streams, tags).
+* Flow TCP/SCTP (`crates/spooler/src/flowstream.rs`): one file series per connection (like
+  `poip-server`, `--max-conns`), written as synthetic packets that `ark-ingest` reassembles like captured
+  export traffic: TCP = SYN, one segment per IPFIX message (the spooler frames the stream; a non-IPFIX
+  stream is closed and written with RST; messages > 65000 bytes span two segments), FIN; SCTP (one-to-one
+  `SOCK_STREAM` socket, stream id from `SCTP_RCVINFO`, partial deliveries joined until `MSG_EOR`) = INIT,
+  one DATA chunk per message with its stream id (fragmented above 65000 bytes), SHUTDOWN. Exporters send
+  templates only once per TCP/SCTP session, so every file after the first starts with a **template
+  replay**: one IPFIX message per observation domain with all live templates and options templates
+  (withdrawals applied) and the last options data set of each options template (sampling,
+  systemInitTimeMilliseconds). Each spooled file can therefore be ingested on its own; ingesting the
+  series in one run gives the same result (re-sent templates are harmless).
+  If SCTP is not available in the kernel (`modprobe sctp`), `flow-sctp` fails at startup with the error.
 * Files: written as `.pcap.tmp`, rotated by size or age (also while idle), then flushed, fsynced,
   renamed, directory fsynced; optional `.pcap.done` sidecar; optional `POST /v1/files`
   `{interface, path, first_ts, last_ts, final:true, meta}` to the coordinator, retried with backoff
@@ -178,7 +229,30 @@ bench pcap + arkime_synthetic.pcap + bigendian.pcap):
   spooled file: 619 docs = 207 + 206 + 206 (same as from the generator pcaps).
 
 ### Flow tests
-`tests/flows/flowgen.py OUT` (pcaps + truth), `verify.py truth.json tests.json KIND` (every flow once,
-exact counters and times), `make-nfcapd.sh OUT` (nfcapd files via a local nfcapd, compressions none/lz4/
-zstd/lzo), `replay_udp.py`, `compare_perl.py`. All of NetFlow v5/v9, IPFIX, sFlow and nfcapd
-(none/LZ4/ZSTD) verify with 0 problems; LZO is rejected with the recompress hint.
+`tests/flows/run.sh OUT [NFDUMP16_BINDIR [S390X_ROOT]]` runs everything below and prints `ALL PASS`.
+* `flowgen.py OUT` (pcaps + truth): NetFlow v1/v5/v7/v9, IPFIX over UDP, over TCP (segments cutting
+  messages anywhere, a reordered pair, a retransmission, then a second connection on the same 4-tuple
+  whose data set refers to the first connection's template → must stay undecoded) and over SCTP
+  (templates on stream 0, data on streams 1–3, bundling, a message fragmented over three chunks, a
+  retransmitted chunk), sFlow with extended/enterprise records, host-sflow counters and enterprise samples.
+  `verify.py truth.json tests.json KIND [stdout]`: every flow once with exact counters and times, sFlow
+  `user`/`http`/`vni` values, and the counters (unknown records/samples, TCP sessions, `no_template`).
+  Results 2026-11-22: v1 205/205, v5 205/205, v7 205/205, v9 207/207, IPFIX 206/206, IPFIX-TCP
+  206/206, IPFIX-SCTP 206/206, sFlow 206/206, 0 problems each.
+* `make-nfcapd.sh OUT [NFDUMP16_BINDIR [S390X_ROOT]]`: the v1/v5/v7/v9/IPFIX exports replayed into real
+  collectors — nfcapd 1.7.6 (layout 2), nfcapd 1.6.25 built from source (layout 1, `-T all` extensions)
+  and the Ubuntu s390x nfdump 1.7.6 package under `qemu-s390x` (big-endian files) — and rewritten by the
+  same nfdump in every compression it has (1.7: none/LZO/BZ2/LZ4/ZSTD, 1.6: none/LZO/BZ2/LZ4); nfdump's
+  own record dump of each file (`-o fmt:` times, endpoints, in/out counters, exporter, flags, VLAN) is
+  the reference. `verify_nfdump.py`: ark-ingest's documents (`flowCombine=false`) equal nfdump's records
+  as a multiset — 14/14 files, 1668/1668 records each, 0 problems.
+* `spool_stream_test.sh OUT`: IPFIX over TCP (sent in 333-byte pieces) and SCTP (stream ids 0–3) into
+  `ark-spool` with ~8 kB rotation (6 files per connection); all files in one run verify 206/206, and each
+  file ingested alone decodes all its records (334 total = one run, `no_template=0`) thanks to the
+  template replay.
+* `cargo test --test flows`: nfcapd fixtures (`tests/flows/data`: 1.6 LZO/BZ2, 1.7 LZO, big-endian BZ2)
+  decode to the identical 1668 records; truncated/bit-flipped copies of them and of the flow-export fuzz
+  seeds (`tests/fuzz-regressions/flow_export/seed-*`: v1, v7, sFlow enterprise, IPFIX over TCP/SCTP) never
+  panic. The cargo-fuzz target `flow_export` takes TCP/SCTP packets (items with length bit 15 set) and
+  nfcapd files (input starting with the magic) as well as datagrams.
+* `replay_udp.py`, `send_stream.py` (TCP/SCTP sender), `compare_perl.py`.

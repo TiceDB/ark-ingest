@@ -30,8 +30,9 @@ impl Template {
     }
 }
 
-/// Template stream: exporter + observation domain (IPFIX) / source id (v9) + version.
-type StreamKey = ([u8; 16], u32, u16);
+/// Template stream: exporter + observation domain (IPFIX) / source id (v9) + version + transport
+/// session (0 = UDP; TCP connection / SCTP association otherwise, see [`super::stream`]).
+type StreamKey = ([u8; 16], u32, u16, u64);
 
 #[derive(Default)]
 struct StreamState {
@@ -51,6 +52,7 @@ struct Hdr {
     /// v9 sysUptime ms (None for IPFIX).
     uptime_ms: Option<u32>,
     domain: u32,
+    session: u64,
 }
 
 pub struct NetflowDecoder {
@@ -95,34 +97,66 @@ impl NetflowDecoder {
         n
     }
 
-    pub fn datagram(&mut self, exporter: [u8; 16], p: &[u8], _recv_ms: i64, out: &mut Vec<FlowRecord>, st: &mut FlowStats) -> bool {
+    pub fn datagram(&mut self, exporter: [u8; 16], p: &[u8], recv_ms: i64, out: &mut Vec<FlowRecord>, st: &mut FlowStats) -> bool {
+        self.message(exporter, 0, p, recv_ms, out, st)
+    }
+
+    /// One export message of transport `session` (0 = UDP datagram).
+    pub fn message(&mut self, exporter: [u8; 16], session: u64, p: &[u8], _recv_ms: i64, out: &mut Vec<FlowRecord>, st: &mut FlowStats) -> bool {
         match be16(p, 0) {
-            5 => self.v5(exporter, p, out),
-            9 => self.v9(exporter, p, out, st),
-            10 => self.ipfix(exporter, p, out, st),
+            1 | 5 | 7 => self.v1_5_7(exporter, p, out),
+            9 => self.v9(exporter, session, p, out, st),
+            10 => self.ipfix(exporter, session, p, out, st),
             _ => false,
         }
     }
 
-    fn v5(&mut self, exporter: [u8; 16], p: &[u8], out: &mut Vec<FlowRecord>) -> bool {
+    /// A TCP connection / SCTP association ended: its templates (and data sets still waiting for a
+    /// template, counted as `no_template`) are dropped.
+    pub fn end_session(&mut self, exporter: [u8; 16], session: u64, st: &mut FlowStats) {
+        let gone: Vec<StreamKey> = self.streams.keys().filter(|k| k.0 == exporter && k.3 == session).copied().collect();
+        for k in gone {
+            let s = self.streams.remove(&k).unwrap();
+            for v in s.orphans.values() {
+                st.records_no_template += v.len() as u64;
+                self.orphan_bytes -= v.iter().map(|(b, _)| b.len()).sum::<usize>();
+            }
+        }
+    }
+
+    /// NetFlow v1 (16-byte header, 48-byte records), v5 (24/48) and v7 (24/52, Catalyst): fixed records
+    /// with times relative to `SysUptime`. Only v5 carries a sampling interval and engine type/id.
+    fn v1_5_7(&mut self, exporter: [u8; 16], p: &[u8], out: &mut Vec<FlowRecord>) -> bool {
+        let ver = be16(p, 0);
+        let (kind, hlen, rlen, flags_at) = match ver {
+            1 => (FlowKind::NetflowV1, 16, 48, 40),
+            5 => (FlowKind::NetflowV5, 24, 48, 37),
+            _ => (FlowKind::NetflowV7, 24, 52, 37),
+        };
+        if p.len() < hlen {
+            return false;
+        }
         let count = be16(p, 2) as usize;
         let uptime = be32(p, 4);
         let export_ms = be32(p, 8) as i64 * 1000 + be32(p, 12) as i64 / 1_000_000;
-        let engine = ((p[20] as u32) << 8) | p[21] as u32;
-        let samp = (be16(p, 22) & 0x3fff) as u32;
-        let samp = if self.opt.scale_sampling && samp > 1 { samp } else { 1 };
+        let (engine, samp) = if ver == 5 {
+            let samp = (be16(p, 22) & 0x3fff) as u32;
+            (((p[20] as u32) << 8) | p[21] as u32, if self.opt.scale_sampling && samp > 1 { samp } else { 1 })
+        } else {
+            (0, 1)
+        };
         let mut ok = true;
         for i in 0..count {
-            let o = 24 + i * 48;
-            if o + 48 > p.len() {
+            let o = hlen + i * rlen;
+            if o + rlen > p.len() {
                 ok = false;
                 break;
             }
-            let r = &p[o..o + 48];
+            let r = &p[o..o + rlen];
             let first = be32(r, 24);
             let last = be32(r, 28);
             let mut f = FlowRecord {
-                kind: Some(FlowKind::NetflowV5),
+                kind: Some(kind),
                 exporter,
                 domain: engine,
                 src: v4(r[0..4].try_into().unwrap()),
@@ -133,7 +167,7 @@ impl NetflowDecoder {
                 last_ms: export_ms - uptime.wrapping_sub(last) as i32 as i64,
                 sport: be16(r, 32),
                 dport: be16(r, 34),
-                tcp_flags: r[37],
+                tcp_flags: r[flags_at],
                 proto: r[38],
                 sampling: samp,
                 ..Default::default()
@@ -146,29 +180,29 @@ impl NetflowDecoder {
         ok
     }
 
-    fn v9(&mut self, exporter: [u8; 16], p: &[u8], out: &mut Vec<FlowRecord>, st: &mut FlowStats) -> bool {
+    fn v9(&mut self, exporter: [u8; 16], session: u64, p: &[u8], out: &mut Vec<FlowRecord>, st: &mut FlowStats) -> bool {
         let uptime = be32(p, 4);
         let export_ms = be32(p, 8) as i64 * 1000;
         let domain = be32(p, 16);
-        let hdr = Hdr { kind: FlowKind::NetflowV9, export_ms, uptime_ms: Some(uptime), domain };
+        let hdr = Hdr { kind: FlowKind::NetflowV9, export_ms, uptime_ms: Some(uptime), domain, session };
         self.sets(exporter, &p[20..], hdr, 9, out, st)
     }
 
-    fn ipfix(&mut self, exporter: [u8; 16], p: &[u8], out: &mut Vec<FlowRecord>, st: &mut FlowStats) -> bool {
+    fn ipfix(&mut self, exporter: [u8; 16], session: u64, p: &[u8], out: &mut Vec<FlowRecord>, st: &mut FlowStats) -> bool {
         let len = (be16(p, 2) as usize).min(p.len());
         if len < 16 {
             return false;
         }
         let export_ms = be32(p, 4) as i64 * 1000;
         let domain = be32(p, 12);
-        let hdr = Hdr { kind: FlowKind::Ipfix, export_ms, uptime_ms: None, domain };
+        let hdr = Hdr { kind: FlowKind::Ipfix, export_ms, uptime_ms: None, domain, session };
         let ok = self.sets(exporter, &p[16..len], hdr, 10, out, st);
         ok && len == p.len()
     }
 
     /// Walk the FlowSets / Sets of a v9 or IPFIX message.
     fn sets(&mut self, exporter: [u8; 16], mut b: &[u8], hdr: Hdr, ver: u16, out: &mut Vec<FlowRecord>, st: &mut FlowStats) -> bool {
-        let key: StreamKey = (exporter, hdr.domain, ver);
+        let key: StreamKey = (exporter, hdr.domain, ver, hdr.session);
         let (tpl_id, opt_id) = if ver == 9 { (0u16, 1u16) } else { (2, 3) };
         let mut ok = true;
         while b.len() >= 4 {
@@ -537,6 +571,43 @@ mod tests {
         assert_eq!(out[0].first_ms, 1_700_000_000_000 - 10_000);
         assert_eq!(out[0].last_ms, 1_700_000_000_000 - 500);
         assert_eq!((out[0].packets, out[0].bytes, out[0].sport, out[0].dport, out[0].tcp_flags), (7, 700, 1234, 80, 0x12));
+    }
+
+    #[test]
+    fn v1_and_v7_layouts() {
+        // v1: 16-byte header, flags at 40; v7: 24-byte header, 52-byte records, flags at 37
+        for (ver, hlen, rlen, fl) in [(1u8, 16usize, 48usize, 40usize), (7, 24, 52, 37)] {
+            let mut p = vec![0u8; hlen + 2 * rlen];
+            p[1] = ver;
+            p[3] = 2;
+            p[4..8].copy_from_slice(&100_000u32.to_be_bytes());
+            p[8..12].copy_from_slice(&1_700_000_000u32.to_be_bytes());
+            p[12..16].copy_from_slice(&250_000_000u32.to_be_bytes());
+            for k in 0..2 {
+                let r = &mut p[hlen + k * rlen..];
+                r[0..4].copy_from_slice(&[10, 0, 0, 1 + k as u8]);
+                r[4..8].copy_from_slice(&[10, 0, 0, 9]);
+                r[16..20].copy_from_slice(&3u32.to_be_bytes());
+                r[20..24].copy_from_slice(&300u32.to_be_bytes());
+                r[24..28].copy_from_slice(&99_000u32.to_be_bytes());
+                r[28..32].copy_from_slice(&100_000u32.to_be_bytes());
+                r[32..34].copy_from_slice(&5000u16.to_be_bytes());
+                r[34..36].copy_from_slice(&443u16.to_be_bytes());
+                r[fl] = 0x1b;
+                r[38] = 6;
+            }
+            let mut d = NetflowDecoder::new(opt());
+            let mut out = Vec::new();
+            assert!(d.datagram([0; 16], &p, 0, &mut out, &mut FlowStats::default()));
+            assert_eq!(out.len(), 2);
+            assert_eq!(out[1].src, v4([10, 0, 0, 2]));
+            assert_eq!((out[1].first_ms, out[1].last_ms), (1_700_000_000_250 - 1000, 1_700_000_000_250));
+            assert_eq!((out[1].packets, out[1].bytes, out[1].dport, out[1].tcp_flags), (3, 300, 443, 0x1b));
+            // truncated: the complete first record is kept, the datagram counts as malformed
+            out.clear();
+            assert!(!d.datagram([0; 16], &p[..hlen + rlen + 10], 0, &mut out, &mut FlowStats::default()));
+            assert_eq!(out.len(), 1);
+        }
     }
 
     fn ipfix_msg(sets: &[(u16, Vec<u8>)]) -> Vec<u8> {

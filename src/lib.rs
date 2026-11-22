@@ -11,6 +11,7 @@ pub mod config;
 pub mod corefields;
 pub mod db;
 pub mod decode;
+pub mod dedup;
 pub mod engine;
 pub mod esout;
 pub mod field;

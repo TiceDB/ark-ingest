@@ -145,6 +145,7 @@ fn merge_into(f: &mut FlowRecord, r: &FlowRecord) {
     if f.dst_mac.is_none() {
         f.dst_mac = r.src_mac;
     }
+    super::merge_extra(&mut f.extra, &r.extra);
 }
 
 #[cfg(test)]

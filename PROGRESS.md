@@ -9,8 +9,9 @@ One command re-checks all offline parity (builds the release binary if missing, 
 scripts/all-oracles.sh          # ALL PASS on edbd401
   corpus       198/198 files   905/905 sessions   54176/54176 values
   rules        198/198 files   880/880 sessions   58561/58561 values
-  python        28/28 files                        4140/4140 values
-  filenameops    6/6 files                          959/959 values
+  python        35/35 files                        4657/4657 values  (also PYOPTS="-o pythonMode=per-shard -o packetThreads=2|4")
+  filenameops   12/12 files                         1926/1926 values
+  magic        219/219 files                       93006/93006 values (magicMode=libmagic|libmagicnotext|both)
 cargo test --release            # all pass (194 lib tests + integration tests)
 (cd crates/coordinator && cargo test --release)   # all pass (needs Postgres; ES for delete tests: ARKCOORD_TEST_ES)
 ```
@@ -64,6 +65,19 @@ cargo test --release            # all pass (194 lib tests + integration tests)
   e2e `e2e/run-e2e.sh ... ingest-ark.sh` vs `e2e/baselines/upstream-sample10.json`: 19/19 sessions, 0 hard,
   0 soft differences; rewrite modes (zstd, both aes DEK variants, `auto`) vs `baselines/upstream-rewrite12.json`:
   0 hard (soft: rewritten file names only). Re-ingest: 19/19 duplicates, doc count unchanged.
+- Storage options (`src/writer.rs`, `crates/arkime-pcap`): `simpleEncoding=xor-2048`, `simpleShortHeader`,
+  `localPcapIndex` (index files + `[-file, offset, len]` triples), `simpleMaxQ` as a bounded disk queue
+  (back-pressure, no drops), several `pcapDir` entries with `pcapDirAlgorithm` round-robin / max-free-percent /
+  max-free-bytes. Packet dedup (`src/dedup.rs`, `enablePacketDedup`, off by default, packet-time window).
+  Verified by: `oracle/storage/compare-upstream.sh` (upstream `capture --copy` of arkime_synthetic.pcap, 9 option
+  sets: xor-2048 none/zstd/gzip, short header none/zstd/aes+gzip, localPcapIndex none/zstd/short+xor+zstd):
+  all files byte-identical, 1781/1781 positions and all 282 sessions' packetPos / local index bytes identical;
+  crate `viewer_compat` (stock pcap.js + db.js fixPacketPos incl. localIndex: 13 file modes, all packets);
+  e2e rewrite runs vs `baselines/upstream-rewrite12.json` with two pcapDirs: xor+zstd+short+localIndex
+  (round-robin), xor+none+localIndex+simpleMaxQ=50 (max-free-percent), aes-gcm+gzip+short (max-free-bytes):
+  22/22 sessions, 0 hard differences each; `oracle/dedup/run.sh`: 8 pcaps with every packet duplicated (half
+  with TTL-1) 17/17 sessions, 1038/1038 values identical to upstream; replayed 1 h later in packet time:
+  identical to a run without dedup (upstream drops the replay: 6 sessions fewer).
 
 ## Phase 3 — Protocol parsers: done
 - All 58 parser modules in `src/parsers/` (http/http2/websocket/socks, tls/certs/dtls/quic/ssh/openvpn,
@@ -76,12 +90,14 @@ cargo test --release            # all pass (194 lib tests + integration tests)
   369164 sessions identical; mixed split into 7 chunks identical to unsplit. Remaining upstream differences are
   upstream nondeterminism (`process_commands` skipped under queue back-up), identical with that switched off.
 
-## Phase 4 — Python host: done (`pythonMode=single`)
+## Phase 4 — Python host: done (`pythonMode=single`, `per-shard`; `free-threaded` on a free-threaded build)
 - `src/python` (cargo feature `python`, default on): modules `arkime`, `arkime_session`, `arkime_packet`
   (API 608), scripts from `parsersDir`/`plugins=`, heap accounting; per-session state pickled into spill
   records and checkpoints (unpicklable state pinned and counted).
 - Verified by: `oracle/python/run.sh compare` (Arkime's `tests/plugins/python*.py` + `oracle/python/plugins`,
-  `oracle/python/python.ini` disables only `arp.so`): 28/28 files, 4140/4140 values; `cargo test --release
+  `oracle/python/python.ini` disables only `arp.so`): 35/35 files, 4657/4657 values in `single` and in
+  `per-shard` with packetThreads 1, 2, 4 (`PYOPTS=...`; incl. `pygetters`: parser getter fields by name and
+  Arkime position, `arkime_packet.get` reader/writer positions); `cargo test --release
   --test python_host` (python.t assertions + hazard script); `--test ckpt_python` (11 pcaps split in 4 with
   checkpoints, also with spill-force, = unsplit).
 - Overhead (bench/RESULTS.md §4, mixed): +1.6% wall, +8 MB RSS (upstream +1.8%, +14 MB).
@@ -142,14 +158,20 @@ cargo test --release            # all pass (194 lib tests + integration tests)
   dropping a dedicated group 0.2 s; expunge of the shared index 603 s (docs/DELETION.md).
 
 ## Phase 10 — Improvements and inputs: partly done
-- Flow sources (`src/flows`, `ark-ingest --flows netflow|ipfix|sflow|nfcapd|auto`): NetFlow v5/v9, IPFIX
-  (options, varlen, biflow), sFlow v5, nfcapd (nfdump 1.7 layout 2, none/LZ4/ZSTD) -> packet-less sessions,
+- Flow sources (`src/flows`, `ark-ingest --flows netflow|ipfix|sflow|nfcapd|auto`): NetFlow v1/v5/v7/v9,
+  IPFIX (options, varlen, biflow; UDP, TCP and SCTP transport with per-session templates), sFlow v5 (incl.
+  extended user/url/VNI/router/gateway/MPLS/NAT records; unknown enterprise records counted), nfcapd (nfdump
+  1.6 layout 1 and 1.7 layout 2, none/LZO/BZ2/LZ4/ZSTD, both byte orders) -> packet-less sessions,
   bidirectional merge, deterministic ids (docs/INPUTS.md).
-- Spooler `crates/spooler` (`ark-spool`): PCAP-over-IP server/client, TZSP, flow UDP -> rolling atomic pcaps,
-  disk-full back-pressure, kill -9 safe, coordinator registration.
-- Verified by: `tests/flows/verify.py` (generated v5/v9/IPFIX/sFlow/nfcapd data verify exactly),
-  `tests/flows/compare_perl.py` (vs contrib/netflow2arkime.pl), `tests/spool/spool_test.py` (all pass); stock
-  viewer list/detail/spiview/connections/unique/tags pass on flow docs.
+- Spooler `crates/spooler` (`ark-spool`): PCAP-over-IP server/client, TZSP, flow UDP, IPFIX over TCP/SCTP
+  (template replay per file) -> rolling atomic pcaps, disk-full back-pressure, kill -9 safe, coordinator
+  registration.
+- Verified by: `tests/flows/run.sh` (all pass: generated v1/v5/v7/v9/IPFIX-UDP/TCP/SCTP/sFlow data verify
+  exactly; nfcapd files written by real nfdump 1.6.25, 1.7.6 and 1.7.6 on big-endian s390x (qemu) in every
+  compression equal nfdump's own record dump, 14/14 files x 1668 records; IPFIX over TCP/SCTP through
+  ark-spool), `cargo test --test flows` (fixtures, garbled inputs), `tests/flows/compare_perl.py`
+  (vs contrib/netflow2arkime.pl), `tests/spool/spool_test.py`; stock viewer list/detail/spiview/
+  connections/unique/tags pass on flow docs.
 - Not done in this phase: see below (hash-partitioned single streams, Kafka/other sinks, Arkime 7 schema).
 
 ## Benchmark (bench/RESULTS.md, bench/NOTES.md)
@@ -160,27 +182,25 @@ indexed exactly the expected docs. With `compressESLevel=6` mixed sends 51.9 MB 
 
 ## Known gaps / future work
 Inputs
-- nfcapd: layout 1 (nfdump 1.6), LZO and BZ2 block compression, encrypted files, big-endian writers.
-- sFlow enterprise (non-standard) records; NetFlow v1/v7; IPFIX over TCP/SCTP (UDP and files only).
+- sFlow extended router/gateway/MPLS/NAT data and NetFlow/IPFIX fields beyond the session fields (next hops,
+  AS paths, post-NAT addresses) have no Arkime field and are not stored. NetFlow v9 over TCP is not framed
+  (not standardised; IPFIX only). Encrypted nfcapd files do not exist (no nfdump version implements it).
 Storage / rewrite
-- writer-simple options `simpleEncoding=xor-2048`, `simpleShortHeader`, `localPcapIndex`, `simpleMaxQ`.
-- Only the first `pcapDir` entry is used for rewritten files.
 - Partially rewritten output files after a crash are not cleaned up (files doc without `finishTimestamp`).
 - No mid-file progress checkpoints while an input is being rewritten (crash replays the input; exact positions
   on replay need `packetThreads=1`).
-- Packet dedup (`enablePacketDedup`) not implemented.
 Parsers / fields
 - ja4plus-only named functions (`tls_process_certificate_wInfo`: ja4x/ja4s), `ssh_counting200`,
   `dtls_process_server_hello` (no open-source provider).
-- libmagic modes (`magicMode=both|libmagic|libmagicnotext`) fall back to the built-in sniffer.
-- `filenameOps` regex: no look-around / back-references (Rust `regex`).
 Python
-- Only `pythonMode=single`; per-shard sub-interpreters / free-threaded modes not implemented.
-- Getter fields of other parsers (`dns.host`, `cert.alt`, ...) and `arkime_packet.get` writer/reader positions.
+- `pythonMode=free-threaded` is implemented but untested: no free-threaded CPython (python3.14t) package in apt
+  on the dev box; a GIL build refuses the mode with an error.
 Engine / scaling
 - Hash-partitioned processing of one huge stream across several workers.
-- `timeoutMode=exact` vs `arkime` with more than one shard: Arkime's per-packet sweep caps cannot be reproduced
-  with N > 1 (output differs from upstream when many sessions expire in the same second, e.g. mixed.pcap).
+- `timeoutMode=arkime` with more than one shard: Arkime's per-packet sweep caps are not reproduced across shards
+  (output differs from upstream when many sessions expire in the same second: corpus with `-o packetThreads=2`
+  or `4` = 197/198 files, only `arkime_synthetic` differs; mixed.pcap); why, and what an exact implementation
+  would need: DEVIATIONS.md, "Timeout sweep caps with several shards".
 - Throughput penalty of heavy spilling (mixed at a 50% cgroup limit: 8.5x wall time; RSS pressure overshoots
   because of malloc fragmentation).
 Outputs / targets
