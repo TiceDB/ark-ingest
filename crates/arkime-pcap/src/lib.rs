@@ -21,4 +21,6 @@ pub use crypto::{DekEncoding, EncryptionInfo, Kek, KeyMaterial};
 pub use filesdoc::{FileDocParams, arkime_file_name, files_close_update, files_doc, files_doc_id};
 pub use packetpos::{PacketPosEncoder, PacketPosError, PacketPosMode, decode_packet_pos};
 pub use reader::PcapReader;
-pub use writer::{Compression, DEFAULT_BLOCK_SIZE, Encryption, FileMeta, FileStats, MAX_RECORD_CAPLEN, PacketWrite, PcapWriter, WriterOptions};
+pub use writer::{
+    Compression, DEFAULT_BLOCK_SIZE, Encryption, FileMeta, FileStats, MAX_RECORD_CAPLEN, PacketWrite, PcapWriter, WriterOptions, WriterState,
+};

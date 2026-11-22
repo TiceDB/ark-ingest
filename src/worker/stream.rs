@@ -19,6 +19,7 @@ use super::input::{DedupState, Input, Merge};
 use super::metrics::Metrics;
 use crate::config::Config;
 use crate::db::{Doc, DocCtx, IdMode};
+use crate::engine::partition_of;
 use crate::engine::{DocSink, Engine};
 use crate::esout::FilesTable;
 use crate::esout::{self, EsClient, EsOptions, InputFile, LiveCounters, StatsThread};
@@ -111,6 +112,10 @@ pub struct WState {
     pub group: Option<GroupProg>,
     /// `lateFilePolicy=reparse-window` windows to request after the complete: (from s, to s).
     pub late_windows: Vec<(f64, f64)>,
+    /// Hash partition (index, count) the sessions of this checkpoint belong to (None = all).
+    pub partition: Option<(u32, u32)>,
+    /// Rewritten outputs open at the checkpoint (mid-file progress checkpoints).
+    pub outputs: writer::StorageSnap,
 }
 
 /// Counter snapshot for per-file / per-group accounting (PLAN §8.1).
@@ -127,6 +132,8 @@ pub struct AccSnap {
     pub docs: u64,
     pub tail_bytes: u64,
     pub oversize: u64,
+    /// Decoded packets of other partitions' sessions.
+    pub skipped: u64,
 }
 
 const RC_NAMES: [&str; 11] = [
@@ -159,12 +166,44 @@ fn snap(e: &mut Engine, sink: &mut dyn DocSink) -> AccSnap {
         docs: t.saved,
         tail_bytes: e.totals.truncated_tail_bytes,
         oversize: e.totals.skipped_oversize,
+        skipped: e.part_skipped,
     }
 }
 
 /// Accounting record of the packets fed between two snapshots (balanced by construction:
-/// packets_read == packets_in_sessions + Σ discards).
-fn accounting(a: &AccSnap, b: &AccSnap, dups: u64) -> Value {
+/// packets_read == packets_in_sessions + Σ discards). Partition leases: partition 0 accounts the
+/// packets that make no session and the others' sessions as `other_partition`; every other partition
+/// accounts everything that is not its sessions as `other_partition` (the coordinator sums the
+/// partitions and drops `other_partition`).
+fn accounting(a: &AccSnap, b: &AccSnap, dups: u64, part: Option<(u32, u32)>) -> Value {
+    let skipped = b.skipped - a.skipped;
+    if let Some((pi, _)) = part.filter(|p| p.1 > 1 && p.0 != 0) {
+        let fed = b.fed - a.fed;
+        let emitted_mine = (b.emitted - a.emitted) - skipped;
+        let ins = b.in_sessions - a.in_sessions;
+        let mut disc = serde_json::Map::new();
+        let (ds, dr) = (b.dont_save - a.dont_save, b.drop_rule - a.drop_rule);
+        for (k, n) in [("dont_save_spi", ds), ("drop_by_rule", dr)] {
+            if n > 0 {
+                disc.insert(k.into(), n.into());
+            }
+        }
+        let no_session = emitted_mine as i64 - ins as i64 - (ds + dr) as i64;
+        if no_session != 0 {
+            disc.insert("no_session".into(), no_session.into());
+        }
+        disc.insert("other_partition".into(), (fed as i64 + dups as i64 - emitted_mine as i64).into());
+        return json!({
+            "packets_read": fed + dups,
+            "bytes_read": b.bytes - a.bytes,
+            "packets_in_sessions": ins,
+            "discards": disc,
+            "truncated_file_tail_bytes": b.tail_bytes - a.tail_bytes,
+            "skipped_oversize": b.oversize - a.oversize,
+            "docs": {"emitted": b.docs - a.docs},
+            "partition": pi,
+        });
+    }
     let fed = b.fed - a.fed;
     let mut disc = serde_json::Map::new();
     let mut decode = 0u64;
@@ -193,7 +232,10 @@ fn accounting(a: &AccSnap, b: &AccSnap, dups: u64) -> Value {
             disc.insert(k.into(), n.into());
         }
     }
-    let no_session = emitted as i64 - ins as i64 - ruled as i64;
+    let no_session = emitted as i64 - skipped as i64 - ins as i64 - ruled as i64;
+    if skipped > 0 {
+        disc.insert("other_partition".into(), skipped.into());
+    }
     if no_session != 0 {
         disc.insert("no_session".into(), no_session.into());
     }
@@ -366,8 +408,14 @@ struct Run<'a> {
     engine: Option<Engine>,
     files: Arc<Mutex<FilesTable>>,
     storage: Option<Storage>,
-    /// input idx -> ledger file number for its first rewritten output
-    nums: Arc<Mutex<HashMap<u32, u32>>>,
+    /// input idx -> (ledger file id, keyed numbers of its rewritten outputs known so far)
+    alloc: Arc<Mutex<HashMap<u32, (i64, HashMap<String, i64>)>>>,
+    /// Hash partition (index, count) of a partition lease.
+    part: Option<(u32, u32)>,
+    /// `partition` field of coordinator calls.
+    part_idx: Option<i32>,
+    /// stream (+ `#<partition>`): key of per-lease process state
+    lease_key: String,
     st: WState,
     ckdir: CkDir,
     ck_seq: u32,
@@ -430,6 +478,13 @@ impl<'a> Run<'a> {
         let sink = WSink { es: es.clone(), action, fenced: fenced.clone(), drafts: HashMap::new(), deletes: vec![], emitted: 0, wise_failed: vec![] };
         let live = Arc::new(LiveCounters::default());
         let dead0 = es.sink.stats().dead_lettered;
+        let part = lease.partition.map(|p| (p.index.max(0) as u32, p.count.max(1) as u32));
+        let mut ckdir = CkDir::new(&ctx.ckpt_root, &lease.stream);
+        let mut lease_key = lease.stream.clone();
+        if let Some((i, k)) = part {
+            ckdir.stream_dir = format!("{}/p{i}of{k}", ckdir.stream_dir);
+            lease_key = format!("{}#{i}", lease.stream);
+        }
         let mut r = Run {
             ctx,
             lease,
@@ -440,13 +495,16 @@ impl<'a> Run<'a> {
             engine: None,
             files: Arc::default(),
             storage: None,
-            nums: Arc::default(),
+            alloc: Arc::default(),
+            part,
+            part_idx: lease.partition.map(|p| p.index),
+            lease_key,
             st: WState {
                 lease_kind: lease.kind.clone(),
                 reparse_job: lease.reparse.as_ref().and_then(|r| r["job_id"].as_i64()),
                 ..Default::default()
             },
-            ckdir: CkDir::new(&ctx.ckpt_root, &lease.stream),
+            ckdir,
             ck_seq: 0,
             base_ref: None,
             last_ck: Instant::now(),
@@ -468,15 +526,49 @@ impl<'a> Run<'a> {
         Ok(r)
     }
 
-    fn new_engine(&self, cfg: Config) -> Result<(Engine, Storage), String> {
+    fn new_engine(&self, mut cfg: Config) -> Result<(Engine, Storage), String> {
         if cfg.raw.str("idMode", Some("deterministic")).as_deref() != Some("deterministic") {
             eprintln!("WARNING - the worker always uses idMode=deterministic (replays must reproduce document ids)");
         }
+        if self.part.is_some_and(|p| p.1 > 1) && !cfg.timeout_exact {
+            // partitions see only their sessions: the stream clock must be the broadcast one
+            if matches!(cfg.raw.str("timeoutMode", None).as_deref(), Some("arkime" | "parity")) {
+                eprintln!("WARNING - {}: timeoutMode=arkime with a partitioned stream: using exact", self.lease.stream);
+            }
+            cfg.timeout_exact = true;
+        }
         let node = cfg.node_name.clone();
         let storage = Storage::new(&cfg, self.files.clone(), Some(self.es.clone()))?;
-        let nums = self.nums.clone();
-        storage.set_num_allocator(Box::new(move |idx| nums.lock().unwrap().remove(&idx)));
+        storage.set_resumable(true);
+        let (alloc, coord, es, fenced) = (self.alloc.clone(), self.ctx.coord.clone(), self.es.clone(), self.fenced.clone());
+        let (stream, generation, part_idx) = (self.lease.stream.clone(), self.lease.generation, self.part_idx);
+        let pfx = self.part.map(|(i, k)| format!("p{i}of{k}.")).unwrap_or_default();
+        storage.set_num_allocator(Box::new(move |idx, key| {
+            let k = format!("{pfx}{key}");
+            let (fid, known) = match alloc.lock().unwrap().get(&idx) {
+                Some((f, m)) => (*f, m.get(&k).copied()),
+                None => return Ok(None),
+            };
+            if let Some(n) = known {
+                return Ok(Some(n as u32));
+            }
+            let n = es.next_file_num()?;
+            match coord.file_num(&stream, generation, part_idx, fid, Some(&k), n as i64) {
+                Ok(v) => {
+                    if let Some(e) = alloc.lock().unwrap().get_mut(&idx) {
+                        e.1.insert(k, v);
+                    }
+                    Ok(Some(v as u32))
+                }
+                Err(CoordError::Stale(m)) => {
+                    fenced.store(true, Relaxed);
+                    Err(format!("lease fenced: {m}"))
+                }
+                Err(e) => Err(format!("recording file number: {e}")),
+            }
+        }));
         let mut e = Engine::new(cfg)?;
+        e.partition = self.part.filter(|p| p.1 > 1);
         e.keep_oversize = storage.keeps_oversize();
         let st = storage.clone();
         let wf: crate::engine::WriterFactory = Arc::new(move || Box::new(st.clone()));
@@ -520,11 +612,26 @@ impl<'a> Run<'a> {
             self.base_ref = Some(href.clone());
         }
         let t0 = Instant::now();
+        // a partition starting from a whole-stream checkpoint keeps only its sessions
+        let mine = self.part.filter(|p| p.1 > 1);
+        let split = match (h.worker.partition, mine) {
+            (a, b) if a == b => None,
+            (None, Some(p)) => Some(p),
+            (a, b) => return Err(format!("checkpoint {href} is of partition {a:?}, the lease is {b:?}")),
+        };
         let e = self.engine.as_mut().unwrap();
         e.ckpt_restore(&mut self.sink, &h.engine);
-        let mut iter = PartsIter::new(&self.ckdir, &href, &h.parts)?;
+        let iter = PartsIter::new(&self.ckdir, &href, &h.parts)?;
+        let mut iter = iter.filter(move |r| match (r, split) {
+            (Ok(r), Some((i, k))) => partition_of(&r.fp, k) == i,
+            _ => true,
+        });
         let n = e.ckpt_import_sessions(&mut self.sink, &mut iter)?;
         let mut w = h.worker;
+        w.partition = mine;
+        if progress && !w.outputs.outputs.is_empty() {
+            self.storage.as_ref().unwrap().restore(&w.outputs)?;
+        }
         self.files.lock().unwrap().files = std::mem::take(&mut w.files).into_iter().map(WFile::into_input).collect();
         self.sink.drafts = w.drafts.iter().map(|(h, i, d)| (h.clone(), (i.clone(), d.clone()))).collect();
         if !progress {
@@ -532,6 +639,7 @@ impl<'a> Run<'a> {
             w.group = None;
             w.late_windows.clear();
         }
+        w.outputs = Default::default();
         w.lease_kind = self.lease.kind.clone();
         w.reparse_job = self.st.reparse_job;
         self.st = w;
@@ -619,6 +727,8 @@ impl<'a> Run<'a> {
             pinfo.push(PartInfo { name: format!("{}.p{k}", path.file_name().unwrap().to_string_lossy()), sessions: n });
         }
         let mut w = self.st.clone();
+        w.partition = self.part.filter(|p| p.1 > 1);
+        w.outputs = self.storage.as_ref().unwrap().snapshot()?;
         w.files = self.files.lock().unwrap().files.iter().map(WFile::from_input).collect();
         w.drafts = self.sink.drafts.iter().map(|(h, (i, d))| (h.clone(), i.clone(), d.clone())).collect();
         w.drafts.sort();
@@ -709,6 +819,7 @@ impl<'a> Run<'a> {
 
     fn go(&mut self) -> Result<Outcome, Stop> {
         let resuming = self.restore().map_err(Stop::Error)?;
+        self.cleanup_partial_outputs().map_err(Stop::Error)?;
         self.admits0 = self.e().over_budget_admits;
         if let Some(rp) = self.lease.reparse.clone()
             && rp["first_batch"].as_bool() == Some(true)
@@ -717,7 +828,10 @@ impl<'a> Run<'a> {
         {
             self.reparse_delete(&rp).map_err(Stop::Error)?;
         }
-        self.stats = StatsThread::start(self.es.clone(), self.live.clone()).ok();
+        // one stats writer per node: partition 0 (its packet counts cover the whole input)
+        if self.part.is_none_or(|p| p.0 == 0) {
+            self.stats = StatsThread::start(self.es.clone(), self.live.clone()).ok();
+        }
         self.ctx.metrics.set_lease_state(&self.lease.stream, Some("processing"));
         let groups: Vec<Vec<LeaseFile>> = groups(&self.lease.files).into_iter().map(|g| g.into_iter().cloned().collect()).collect();
         for g in &groups {
@@ -728,6 +842,58 @@ impl<'a> Run<'a> {
             self.group(g)?;
         }
         self.finish_batch()
+    }
+
+    /// Crash cleanup of rewritten outputs (PLAN §4.13): every output number recorded for this lease's
+    /// files (and this partition) whose files doc has no `finishTimestamp` and that the restored
+    /// checkpoint does not continue was being written when a previous holder died. Its pcap file and
+    /// files doc are removed; the replay recreates it under the same number with identical content.
+    /// Outputs the checkpoint continues were truncated to their checkpointed length by `restore`.
+    fn cleanup_partial_outputs(&mut self) -> Result<(), String> {
+        let pfx = self.part.map(|(i, k)| format!("p{i}of{k}.")).unwrap_or_else(|| "o".into());
+        let resumed: HashSet<u32> = self.storage.as_ref().unwrap().open_nums().into_iter().collect();
+        let mut nums: Vec<u32> = vec![];
+        for f in &self.lease.files {
+            for (k, n) in &f.nums {
+                if k.starts_with(&pfx) && !resumed.contains(&(*n as u32)) {
+                    nums.push(*n as u32);
+                }
+            }
+        }
+        if nums.is_empty() {
+            return Ok(());
+        }
+        let node = self.es.opt.node.clone();
+        let ids: Vec<String> = nums.iter().map(|n| format!("{node}-{n}")).collect();
+        let r = self
+            .es
+            .sink
+            .request_json("POST", &format!("/{}files/_mget", self.es.opt.prefix), Some(&json!({"ids": ids})))
+            .map_err(|e| format!("files _mget: {e}"))?;
+        if !(200..300).contains(&r.status) {
+            return Err(format!("files _mget: HTTP {} {}", r.status, r.body));
+        }
+        for d in r.body["docs"].as_array().into_iter().flatten() {
+            let src = &d["_source"];
+            if d["found"] != json!(true) || !src["finishTimestamp"].is_null() || src["node"] != json!(node) {
+                continue;
+            }
+            let (Some(id), Some(name)) = (d["_id"].as_str(), src["name"].as_str()) else { continue };
+            match std::fs::remove_file(name) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("removing partial output {name}: {e}")),
+            }
+            let dr = self.es.sink.request_raw("DELETE", &format!("/{}files/_doc/{}?refresh=true", self.es.opt.prefix, enc(id)), b"");
+            match dr {
+                Ok(x) if (200..300).contains(&x.status) || x.status == 404 => {}
+                Ok(x) => return Err(format!("deleting files doc {id}: HTTP {}", x.status)),
+                Err(e) => return Err(format!("deleting files doc {id}: {e}")),
+            }
+            self.ctx.metrics.event("arkworker_partial_outputs_removed_total", "");
+            eprintln!("INFO - {}: removed partial rewritten output {name} ({id}) of an earlier attempt", self.lease.stream);
+        }
+        Ok(())
     }
 
     /// Re-parse: delete the documents of this node in the job's time range first (PLAN §4.8.4).
@@ -757,7 +923,7 @@ impl<'a> Run<'a> {
             return Ok(n as u32);
         }
         let n = self.es.next_file_num().map_err(Stop::Error)?;
-        match self.ctx.coord.file_num(&self.lease.stream, self.lease.generation, f.file_id, n as i64) {
+        match self.ctx.coord.file_num(&self.lease.stream, self.lease.generation, self.part_idx, f.file_id, None, n as i64) {
             Ok(v) => Ok(v as u32),
             Err(CoordError::Stale(_)) => {
                 self.fenced.store(true, Relaxed);
@@ -817,10 +983,10 @@ impl<'a> Run<'a> {
         let mut inputs = vec![];
         let storage = self.storage.clone().unwrap();
         for f in g {
-            let num = self.file_num(f)?;
             let (idx, skip) = match (resume, prog.get(&f.file_id)) {
                 (true, Some(p)) => {
                     let info = writer::sniff_input(&f.path);
+                    self.alloc.lock().unwrap().insert(p.idx, (f.file_id, f.nums.clone()));
                     storage.set_input(p.idx, info);
                     (p.idx, p.records)
                 }
@@ -830,6 +996,11 @@ impl<'a> Run<'a> {
                     let e = self.engine.as_mut().unwrap();
                     let idx = e.provenance.read().unwrap().len() as u32;
                     e.add_provenance(prov);
+                    self.alloc.lock().unwrap().insert(idx, (f.file_id, f.nums.clone()));
+                    let info = writer::sniff_input(&f.path);
+                    let rewritten = storage.set_input(idx, info);
+                    // rewritten inputs: every output gets a keyed number (the allocator), no files doc
+                    let num = if rewritten { 0 } else { self.file_num(f)? };
                     {
                         let mut t = self.files.lock().unwrap();
                         if t.files.len() <= idx as usize {
@@ -837,11 +1008,7 @@ impl<'a> Run<'a> {
                         }
                         t.files[idx as usize] = InputFile { name: f.path.clone(), size, num, ..Default::default() };
                     }
-                    let info = writer::sniff_input(&f.path);
-                    if storage.set_input(idx, info) {
-                        // rewritten: the ledger number goes to its first output file
-                        self.files.lock().unwrap().files[idx as usize].num = 0;
-                    } else if !self.fenced.load(Relaxed) {
+                    if !rewritten && !self.fenced.load(Relaxed) {
                         // in place: the files doc names the input; created before any session refers to it
                         let first = f.first_ts.unwrap_or(0);
                         create_files_doc(&self.es, num, &f.path, size, first.div_euclid(1_000_000_000), first.rem_euclid(1_000_000_000) / 1000)
@@ -850,7 +1017,6 @@ impl<'a> Run<'a> {
                     (idx, 0)
                 }
             };
-            self.nums.lock().unwrap().insert(idx, num);
             let e = self.engine.as_ref().unwrap();
             e.set_input_name(idx, &f.path);
             let inp = Input::open(&f.path, f.file_id, idx, skip, e.cfg.read_truncated_packets, e.keep_oversize)
@@ -888,7 +1054,8 @@ impl<'a> Run<'a> {
                 if self.in_late {
                     continue;
                 }
-                let rewriting = merge.inputs.iter().any(|i| storage.input_rewritten(i.idx));
+                // gzip outputs can't be checkpointed mid-file: release and replay the inputs instead
+                let rewriting = !storage.resumable_outputs() && merge.inputs.iter().any(|i| storage.input_rewritten(i.idx));
                 if rewriting && (self.ctx.shutdown.load(Relaxed) || self.budget_stuck()) {
                     // a partially rewritten input cannot be resumed: release without a new checkpoint
                     // (the next holder replays from the last one)
@@ -944,7 +1111,7 @@ impl<'a> Run<'a> {
         }
         let outputs = storage.closed();
         let dups: u64 = merge.inputs.iter().map(|i| i.dups).sum();
-        let group_acc = accounting(&acc_start, &acc_end, dups);
+        let group_acc = accounting(&acc_start, &acc_end, dups, self.part);
         for inp in &merge.inputs {
             let st = inp.reader_stats().clone();
             let b3 = inp.blake3_full().ok();
@@ -959,8 +1126,11 @@ impl<'a> Run<'a> {
                        "overlap_group": merge.inputs.iter().map(|i| i.file_id).collect::<Vec<_>>(), "group": group_acc})
             };
             let wf = self.files.lock().unwrap().files.get(inp.idx as usize).cloned().unwrap_or_default();
-            if wf.num != 0
-                && wf.num != u32::MAX
+            let inplace = wf.num != 0 && wf.num != u32::MAX;
+            // partitions: partition 0 closes the shared in-place files doc; the coordinator sums
+            // the sessions counters of all partitions into it
+            if inplace
+                && self.part.is_none_or(|p| p.0 == 0)
                 && !self.fenced.load(Relaxed)
                 && let Err(e) = self.es.update_file(&wf, std::fs::metadata(&inp.path).map(|m| m.len()).unwrap_or(0), inp.records, inp.last_ts)
             {
@@ -985,6 +1155,9 @@ impl<'a> Run<'a> {
                                  "packets": inp.records, "arkime_file_num": ledger_num});
             if let Some(x) = finish_err.get(&inp.idx) {
                 res["error"] = x.clone().into();
+            }
+            if inplace && self.part.is_some_and(|p| p.1 > 1) {
+                res["files_doc"] = json!({"num": wf.num, "started": wf.sessions_started, "present": wf.sessions_present});
             }
             if let Some(t) = last_ts {
                 res["last_ts"] = t.into();
@@ -1011,7 +1184,7 @@ impl<'a> Run<'a> {
         let r = self.write_checkpoint(CkKind::Progress).map_err(Stop::Error)?;
         self.wait_acks()?;
         self.flush_wise_retry()?;
-        match self.ctx.coord.heartbeat(&self.lease.stream, self.lease.generation, Some(&r)) {
+        match self.ctx.coord.heartbeat(&self.lease.stream, self.lease.generation, self.part_idx, Some(&r)) {
             Ok(()) => eprintln!("INFO - {}: progress checkpoint {r} recorded", self.lease.stream),
             Err(CoordError::Stale(_)) => {
                 self.fenced.store(true, Relaxed);
@@ -1042,7 +1215,7 @@ impl<'a> Run<'a> {
     /// Stuck at 100 % of the budget with nothing spillable (the engine admitted input over budget).
     fn budget_stuck(&self) -> bool {
         let e = self.engine.as_ref().unwrap();
-        e.over_budget_admits > self.admits0 && !self.ctx.budget_released.lock().unwrap().contains(&self.lease.stream)
+        e.over_budget_admits > self.admits0 && !self.ctx.budget_released.lock().unwrap().contains(&self.lease_key)
     }
 
     /// SIGTERM / budget: stop input, checkpoint, release the lease with the checkpoint.
@@ -1052,10 +1225,10 @@ impl<'a> Run<'a> {
         self.wait_acks()?;
         self.flush_wise_retry()?;
         if reason == "budget_exhausted" {
-            self.ctx.budget_released.lock().unwrap().insert(self.lease.stream.clone());
+            self.ctx.budget_released.lock().unwrap().insert(self.lease_key.clone());
         }
         let wm = self.watermark();
-        match self.ctx.coord.release(&self.lease.stream, self.lease.generation, reason, Some(&r), wm) {
+        match self.ctx.coord.release(&self.lease.stream, self.lease.generation, self.part_idx, reason, Some(&r), wm) {
             Ok(v) => {
                 eprintln!("INFO - {}: lease released ({reason}): {v}", self.lease.stream);
                 self.ctx.metrics.event("arkworker_lease_events_total", &format!("event=\"released_{reason}\""));
@@ -1068,9 +1241,9 @@ impl<'a> Run<'a> {
 
     fn release_only(&mut self, reason: &str) -> Stop {
         if reason == "budget_exhausted" {
-            self.ctx.budget_released.lock().unwrap().insert(self.lease.stream.clone());
+            self.ctx.budget_released.lock().unwrap().insert(self.lease_key.clone());
         }
-        match self.ctx.coord.release(&self.lease.stream, self.lease.generation, reason, None, None) {
+        match self.ctx.coord.release(&self.lease.stream, self.lease.generation, self.part_idx, reason, None, None) {
             Ok(_) => Stop::Done(Outcome::Released(reason.into())),
             Err(CoordError::Stale(_)) => Stop::Fenced,
             Err(e) => Stop::Error(e.to_string()),
@@ -1185,9 +1358,12 @@ impl<'a> Run<'a> {
             "gen": self.lease.generation, "worker_id": self.ctx.coord.worker_id, "files": files,
             "checkpoint_ref": ck_ref, "watermark": self.watermark(), "state": state, "deadletters": deadletters,
             "wise_retry": std::mem::take(&mut self.sink.wise_failed),
+            "partition": self.part_idx,
         });
+        let merged;
         match self.ctx.coord.complete(&self.lease.stream, &body) {
             Ok(v) => {
+                merged = self.part_idx.is_some() && v["partitions_pending"].as_i64() == Some(0);
                 eprintln!(
                     "INFO - {}: batch complete ({} files, state {state}, {} docs emitted): {v}",
                     self.lease.stream,
@@ -1206,6 +1382,16 @@ impl<'a> Run<'a> {
         if self.lease.kind != "reparse" {
             let keep: Vec<&str> = ck_ref.iter().map(|s| s.as_str()).collect();
             self.ckdir.cleanup(&keep);
+            let top = CkDir::new(&self.ctx.ckpt_root, &self.lease.stream);
+            if merged {
+                // the whole-stream checkpoint the partitions started from is no longer referenced
+                top.cleanup(&[]);
+            } else if self.part.is_none() {
+                top.cleanup_partitions();
+            }
+        }
+        if self.part.is_some_and(|p| p.0 != 0) {
+            self.st.late_windows.clear(); // partition 0 asks for the re-parse windows
         }
         for (from, to) in std::mem::take(&mut self.st.late_windows) {
             match self.ctx.coord.reparse(&self.lease.interface, from, to, "late file (lateFilePolicy=reparse-window)") {
@@ -1277,7 +1463,7 @@ pub struct Heartbeat {
 }
 
 impl Heartbeat {
-    pub fn start(coord: Coordinator, stream: String, generation: i64, every: Duration, fenced: Arc<AtomicBool>) -> Heartbeat {
+    pub fn start(coord: Coordinator, stream: String, generation: i64, part: Option<i32>, every: Duration, fenced: Arc<AtomicBool>) -> Heartbeat {
         let stop = Arc::new(AtomicBool::new(false));
         let s2 = stop.clone();
         let h = std::thread::Builder::new()
@@ -1290,7 +1476,7 @@ impl Heartbeat {
                         continue;
                     }
                     next = Instant::now() + every;
-                    match coord.heartbeat(&stream, generation, None) {
+                    match coord.heartbeat(&stream, generation, part, None) {
                         Ok(()) => {}
                         Err(CoordError::Stale(m)) => {
                             eprintln!("ERROR - {stream}: lease lost ({m}); stopping all writes");
@@ -1321,8 +1507,9 @@ pub fn run_lease(ctx: &Ctx, lease: Lease) -> Outcome {
     m.event("arkworker_lease_events_total", "event=\"granted\"");
     m.set_lease_state(&lease.stream, Some("starting"));
     eprintln!(
-        "INFO - lease {} gen {} kind {} files {} checkpoint {:?} finalize {}",
+        "INFO - lease {}{} gen {} kind {} files {} checkpoint {:?} finalize {}",
         lease.stream,
+        lease.partition.map(|p| format!(" partition {}/{}", p.index, p.count)).unwrap_or_default(),
         lease.generation,
         lease.kind,
         lease.files.len(),
@@ -1331,7 +1518,8 @@ pub fn run_lease(ctx: &Ctx, lease: Lease) -> Outcome {
     );
     let fenced = Arc::new(AtomicBool::new(false));
     let every = Duration::from_secs((lease.ttl_seconds as u64 / 6).clamp(1, 10));
-    let hb = Heartbeat::start(ctx.coord.clone(), lease.stream.clone(), lease.generation, every, fenced.clone());
+    let part = lease.partition.map(|p| p.index);
+    let hb = Heartbeat::start(ctx.coord.clone(), lease.stream.clone(), lease.generation, part, every, fenced.clone());
     let res = match Run::new(ctx, &lease, fenced.clone()) {
         Ok(mut run) => {
             let r = run.go();
@@ -1360,7 +1548,7 @@ pub fn run_lease(ctx: &Ctx, lease: Lease) -> Outcome {
         Err(Stop::Error(e)) => {
             eprintln!("ERROR - {}: {e}", lease.stream);
             m.event("arkworker_lease_events_total", "event=\"error\"");
-            let _ = ctx.coord.release(&lease.stream, lease.generation, "error", None, None);
+            let _ = ctx.coord.release(&lease.stream, lease.generation, part, "error", None, None);
             Outcome::Released(format!("error: {e}"))
         }
     };
