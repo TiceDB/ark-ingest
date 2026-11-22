@@ -419,7 +419,12 @@ pub struct Config {
     /// `timeoutMode=exact`: stream-wide clock (last packet second, broadcast to every shard on
     /// change), uncapped timeout sweeps, no maxStreams eviction -> output independent of the shard count.
     /// `timeoutMode=arkime`: per-shard last-packet clock, 10/50-per-packet sweep caps, maxStreams.
+    /// `timeoutMode=arkime-strict`: Arkime's single packet thread reproduced with any shard count: the
+    /// dispatcher owns global idle/closing/mid-save/timer queues and sends the sweep decisions to the
+    /// shards (`src/engine/strict.rs`); maxStreams is not divided by `packetThreads`.
     pub timeout_exact: bool,
+    /// `timeoutMode=arkime-strict` (only acts with more than one shard).
+    pub timeout_strict: bool,
     /// `memoryBudget`: bytes, `NNN[kmg]` or `NN%` of the cgroup limit / host RAM (default 80%).
     pub memory_budget: String,
     /// `spillDir`: directory for per-shard spill files (default /var/tmp; must not be a tmpfs).
@@ -642,8 +647,11 @@ impl Config {
         )?;
 
         let packet_threads = raw.int("packetThreads", 1, 1, 64).max(1);
+        let timeout_mode = raw.str("timeoutMode", Some("auto")).unwrap_or_default();
+        let timeout_strict = timeout_mode == "arkime-strict";
         let max_streams_cfg = raw.int("maxStreams", 1_500_000, 1, 16_777_215);
-        let per = max_streams_cfg / packet_threads;
+        // arkime-strict: one global set of queues (like upstream with packetThreads=1)
+        let per = max_streams_cfg / if timeout_strict { 1 } else { packet_threads };
         let max_streams = [
             64u32.max((per as f64 * 1.25) as u32),
             64u32.max(per / 20),
@@ -721,12 +729,13 @@ impl Config {
             tcp_save_timeout: raw.int("tcpSaveTimeout", 60 * 8, 10, 60 * 120),
             max_streams,
             packet_threads: packet_threads as usize,
-            timeout_exact: match raw.str("timeoutMode", Some("auto")).unwrap_or_default().as_str() {
-                "arkime" | "parity" => false,
+            timeout_exact: match timeout_mode.as_str() {
+                "arkime" | "parity" | "arkime-strict" => false,
                 "exact" => true,
                 "auto" => packet_threads > 1,
-                o => return Err(format!("timeoutMode must be exact or arkime, not '{o}'")),
+                o => return Err(format!("timeoutMode must be exact, arkime or arkime-strict, not '{o}'")),
             },
+            timeout_strict,
             memory_budget: raw.str("memoryBudget", Some("80%")).unwrap_or_default(),
             // /tmp is often a tmpfs (RAM): default to /var/tmp, which is disk-backed on common systems
             spill_dir: raw.str("spillDir", None).unwrap_or_else(|| {

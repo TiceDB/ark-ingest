@@ -460,6 +460,9 @@ fn run_output(cfg: Config, files: &[String], mode: Mode, stats_json: Option<&str
         _ => "dryrun",
     };
     let disc_s: Vec<String> = discards.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    if let Some((b, c, n)) = engine.strict_stats() {
+        eprintln!("INFO - timeoutMode=arkime-strict: {b} barriers for {n} packets ({:.2}%), {c} sweep commands", 100.0 * b as f64 / n.max(1) as f64);
+    }
     eprintln!(
         "ark-ingest: mode={mode_s} files={} packets_read={} packets_in_sessions={} discards={{{}}} balanced={} docs_built={} docs_ok={} docs_dup={} docs_dead_lettered={} elapsed={:.2}s",
         files.len(),

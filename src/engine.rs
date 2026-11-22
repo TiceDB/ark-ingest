@@ -14,10 +14,11 @@ use crate::mem;
 use crate::packet::Packet;
 use crate::parsers::{self, Classifiers, ParserInit};
 use crate::reader::PcapReader;
-use crate::shard::{PcapWriter, Shard, ShardLive, ShardTotals};
+use crate::shard::{PcapWriter, QEv, Shard, ShardLive, ShardTotals, SweepCmd};
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 
 mod ckpt;
+pub mod strict;
 pub use ckpt::EngineState;
 
 /// Receives finished session documents.
@@ -176,12 +177,16 @@ pub enum Msg {
     Call(Box<dyn FnOnce(&mut Shard) -> Box<dyn FnOnce() + Send> + Send>),
     /// Barrier (`Engine::sync`): answer `Out::Synced` once everything before it is processed.
     Sync,
+    /// Timeout decision of the dispatcher (`timeoutMode=arkime-strict`).
+    Cmd(SweepCmd),
 }
 
 enum Out {
     Docs(Vec<Doc>),
     Done,
     Synced,
+    /// `timeoutMode=arkime-strict`: shard, last packet processed, queue events since the last ack.
+    Acks(usize, u64, Vec<(u64, QEv)>),
 }
 
 struct Worker {
@@ -253,6 +258,9 @@ pub struct Engine {
     pub partition: Option<(u32, u32)>,
     /// Decoded packets skipped because their session belongs to another partition.
     pub part_skipped: u64,
+    /// `timeoutMode=arkime-strict` with shard threads: the global session queues.
+    strict: Option<Box<strict::Strict>>,
+    strict_out: Vec<(usize, SweepCmd)>,
 }
 
 /// Partition of a session fingerprint (see `Engine::partition`).
@@ -284,6 +292,9 @@ fn shard_main(k: usize, cfg: Arc<Config>, rx: Receiver<Vec<Msg>>, out: Sender<Ou
         w.set_shard(k);
     }
     sh.doc_ctx = ctx.for_shard(k);
+    // arkime-strict: every timeout is decided by the dispatcher
+    sh.strict = sh.cfg_timeout_strict();
+    let mut acked = 0u64;
     let send = |out: &Sender<Out>, docs: &mut Vec<Doc>| {
         if !docs.is_empty() {
             let _ = out.send(Out::Docs(std::mem::take(docs)));
@@ -312,6 +323,7 @@ fn shard_main(k: usize, cfg: Arc<Config>, rx: Receiver<Vec<Msg>>, out: Sender<Ou
                     send(&out, &mut sh.docs);
                     let _ = out.send(Out::Synced);
                 }
+                Msg::Cmd(c) => sh.strict_cmd(c),
                 Msg::Flush => {
                     sh.flush_with(|d| send(&out, d));
                     sh.publish();
@@ -322,8 +334,13 @@ fn shard_main(k: usize, cfg: Arc<Config>, rx: Receiver<Vec<Msg>>, out: Sender<Ou
             }
         }
         send(&out, &mut sh.docs);
+        if sh.strict && (sh.last_seq != acked || !sh.qlog.is_empty()) {
+            acked = sh.last_seq;
+            let _ = out.send(Out::Acks(k, acked, std::mem::take(&mut sh.qlog)));
+        }
     }
 }
+
 
 impl Engine {
     pub fn new(mut cfg: Config) -> Result<Engine, String> {
@@ -337,6 +354,7 @@ impl Engine {
                     return Err(format!("hashPartition {v}: need 0 <= i < k"));
                 }
                 cfg.timeout_exact = true;
+                cfg.timeout_strict = false;
                 (k > 1).then_some((i, k))
             }
             _ => None,
@@ -394,6 +412,8 @@ impl Engine {
             tap: None,
             partition,
             part_skipped: 0,
+            strict: None,
+            strict_out: Vec::new(),
         };
         if n == 1 {
             let mut sh = Box::new(Shard::new(cfg));
@@ -461,6 +481,47 @@ impl Engine {
             self.workers.push(Worker { tx, batch: Vec::with_capacity(BATCH), join: Some(join) });
         }
         self.out_rx = Some(orx);
+        if self.cfg.timeout_strict {
+            self.strict = Some(Box::new(strict::Strict::new(&self.cfg, self.nshards, self.seq, self.wm)));
+        }
+    }
+
+    /// `timeoutMode=arkime-strict`: run the sweeps / replays possible now and queue their commands.
+    fn strict_pump(&mut self) {
+        let Some(st) = self.strict.as_mut() else { return };
+        st.advance(&mut self.strict_out);
+        for (k, c) in self.strict_out.drain(..) {
+            self.workers[k].batch.push(Msg::Cmd(c));
+        }
+    }
+
+    /// `timeoutMode=arkime-strict`: wait for the shards until the sweep before packet `target` ran
+    /// (`all`: and every packet up to `target` is replayed).
+    fn strict_resolve(&mut self, target: u64, all: bool, sink: &mut dyn DocSink) {
+        loop {
+            self.strict_pump();
+            let Some(st) = self.strict.as_ref() else { return };
+            if st.swept() >= target && (!all || st.applied() >= target) {
+                return;
+            }
+            for k in 0..self.workers.len() {
+                self.send(k, sink);
+            }
+            let o = self.out_rx.as_ref().unwrap().recv().expect("shard output channel");
+            self.handle_out(o, sink);
+        }
+    }
+
+    /// Everything dispatched is replayed and its sweeps ran (no-op unless arkime-strict).
+    fn strict_settle(&mut self, sink: &mut dyn DocSink) {
+        if self.strict.is_some() {
+            self.strict_resolve(self.seq, true, sink);
+        }
+    }
+
+    /// `timeoutMode=arkime-strict` counters: (barriers, sweep commands, packets dispatched).
+    pub fn strict_stats(&self) -> Option<(u64, u64, u64)> {
+        self.strict.as_ref().map(|s| (s.barriers, s.commands, self.seq))
     }
 
     fn handle_out(&mut self, o: Out, sink: &mut dyn DocSink) -> bool {
@@ -478,6 +539,13 @@ impl Engine {
                 self.synced += 1;
                 false
             }
+            Out::Acks(k, upto, evs) => {
+                if let Some(st) = self.strict.as_mut() {
+                    st.on_acks(k, upto, evs);
+                }
+                self.strict_pump();
+                false
+            }
         }
     }
 
@@ -487,6 +555,7 @@ impl Engine {
         if self.workers.is_empty() {
             return;
         }
+        self.strict_settle(sink);
         self.synced = 0;
         for k in 0..self.workers.len() {
             self.workers[k].batch.push(Msg::Sync);
@@ -600,6 +669,8 @@ impl Engine {
 
     /// Feed one raw record.
     pub fn packet(&mut self, p: Packet, sink: &mut dyn DocSink) {
+        // before the sequence number advances (arkime-strict starts its queues at the current one)
+        self.start_workers();
         self.admit(sink);
         self.decoder.batch(p, &mut self.pending);
         let pend = std::mem::take(&mut self.pending);
@@ -661,6 +732,17 @@ impl Engine {
             self.start_workers();
             let fp = fp.unwrap_or_else(|| self.fp_of(&p));
             let k = (fp[1] % self.nshards as u64) as usize;
+            if self.strict.is_some() {
+                let (seq, ts, mp) = (p.seq, p.ts_sec, p.m.mprotocol);
+                let e = self.strict.as_mut().unwrap().register(seq, ts, k, fp);
+                self.strict_pump();
+                let st = self.strict.as_mut().unwrap();
+                if st.might_touch(e, mp, seq) {
+                    st.barriers += 1;
+                    self.strict_resolve(seq, false, sink);
+                }
+                self.strict.as_mut().unwrap().forwarded(e, ts);
+            }
             self.workers[k].batch.push(Msg::Pkt(p, wprev, w));
             if tick {
                 for x in self.workers.iter_mut() {
@@ -751,6 +833,7 @@ impl Engine {
             sh.publish();
             self.drain_inline(sink);
         } else if !self.workers.is_empty() {
+            self.strict_settle(sink);
             for k in 0..self.workers.len() {
                 self.workers[k].batch.push(Msg::Flush);
                 self.send(k, sink);

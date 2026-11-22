@@ -179,6 +179,42 @@ pub struct ShardTotals {
     pub spill_restores: u64,
 }
 
+/// Session-queue change made by a shard while it processed one packet (`timeoutMode=arkime-strict`):
+/// the dispatcher replays them in packet order on its global copy of the queues (`engine/strict.rs`).
+#[derive(Clone, Copy, Debug)]
+pub enum QEv {
+    /// A session was created (fingerprint, mprotocol, creation order).
+    Create([u64; 2], MProto, u64),
+    /// A session was saved and freed (its list removals come first).
+    Free([u64; 2]),
+    Push(QList, [u64; 2]),
+    Remove(QList, [u64; 2]),
+    SaveTime([u64; 2], i64),
+    LastSec([u64; 2], i64),
+    /// Timer queue `q` (re)armed: expire, uw (removed first when present, i.e. moved to the end).
+    PqSet([u64; 2], u16, i64, u64),
+    PqDel([u64; 2], u16),
+}
+
+/// The session queues mirrored by the dispatcher.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QList {
+    Proto(MProto),
+    Closing,
+    Tcp,
+}
+
+/// Timeout sweep decision of the dispatcher (`timeoutMode=arkime-strict`), run by the owning shard.
+#[derive(Clone, Copy, Debug)]
+pub enum SweepCmd {
+    /// `arkime_session_save` (idle, closing or maxStreams).
+    Save([u64; 2]),
+    /// `arkime_session_mid_save` at the given clock (long-open TCP queue).
+    MidSave([u64; 2], i64),
+    /// `arkime_pq_run` fired timer `q` of the session with `uw`.
+    PqFire([u64; 2], u16, u64),
+}
+
 /// Where a session body lives.
 enum Body {
     Free,
@@ -337,6 +373,15 @@ pub struct Shard {
     wise_ticks: u32,
     /// `wiseMaxParked`: documents held for WISE before the packet loop blocks (back-pressure)
     max_parked: usize,
+    /// `timeoutMode=arkime-strict` with several shards: the dispatcher decides every timeout; this shard
+    /// only logs its queue changes (`qlog`, per packet sequence number) and runs `SweepCmd`s.
+    pub strict: bool,
+    qlog_on: bool,
+    cur_seq: u64,
+    /// Queue events not yet sent to the dispatcher.
+    pub qlog: Vec<(u64, QEv)>,
+    /// Sequence number of the last packet processed.
+    pub last_seq: u64,
 }
 
 /// (size of the resident slot stub, size of a session body) in bytes.
@@ -381,7 +426,17 @@ impl Shard {
             parked: HashMap::new(),
             wise_ticks: 0,
             max_parked,
+            strict: false,
+            qlog_on: false,
+            cur_seq: 0,
+            qlog: Vec::new(),
+            last_seq: 0,
         }
+    }
+
+    /// `timeoutMode=arkime-strict` is configured.
+    pub fn cfg_timeout_strict(&self) -> bool {
+        self.cfg.timeout_strict
     }
 
     /// Documents currently held for WISE answers.
@@ -660,7 +715,42 @@ impl Shard {
         }
     }
 
+    #[inline]
+    fn qev(&mut self, e: impl FnOnce(&Self) -> QEv) {
+        if self.qlog_on {
+            let e = e(self);
+            self.qlog.push((self.cur_seq, e));
+        }
+    }
+
+    fn qev_list(&mut self, l: ListRef, i: u32, push: bool) {
+        let ql = match l {
+            ListRef::Proto(m) => QList::Proto(m),
+            ListRef::Closing => QList::Closing,
+            ListRef::Tcp => QList::Tcp,
+            ListRef::Res => return,
+        };
+        self.qev(|sh| {
+            let fp = sh.slab.get(i).fp;
+            if push { QEv::Push(ql, fp) } else { QEv::Remove(ql, fp) }
+        });
+    }
+
+    fn set_save_time(&mut self, i: u32, t: i64) {
+        self.slab.get_mut(i).save_time = t;
+        self.qev(|sh| QEv::SaveTime(sh.slab.get(i).fp, t));
+    }
+
+    fn set_last_sec(&mut self, i: u32, t: i64) {
+        let st = self.slab.get_mut(i);
+        if st.last_sec != t {
+            st.last_sec = t;
+            self.qev(|sh| QEv::LastSec(sh.slab.get(i).fp, t));
+        }
+    }
+
     fn push_tail(&mut self, l: ListRef, i: u32) {
+        self.qev_list(l, i, true);
         let k = l.kind();
         let tail = self.list_mut(l).tail;
         {
@@ -686,6 +776,7 @@ impl Shard {
     }
 
     fn remove(&mut self, l: ListRef, i: u32) {
+        self.qev_list(l, i, false);
         let k = l.kind();
         let (prev, next) = {
             let (p, n) = self.links(i, k);
@@ -754,6 +845,7 @@ impl Shard {
         let slab = &self.slab;
         self.table.insert_unique(fp[0], i, |&j| slab.get(j).fp[0]);
         self.ses_counts[mp.ses() as usize] += 1;
+        self.qev(|_| QEv::Create(fp, mp, created));
         self.push_tail(ListRef::Proto(mp), i);
         self.push_tail(ListRef::Res, i);
         (i, true)
@@ -769,9 +861,8 @@ impl Shard {
         let s = self.s(i);
         s.closing_q = true;
         let save_time = s.last_packet.sec + cto;
-        let st = self.slab.get_mut(i);
-        st.set(F_CLOSING, true);
-        st.save_time = save_time;
+        self.slab.get_mut(i).set(F_CLOSING, true);
+        self.set_save_time(i, save_time);
         self.remove(ListRef::Proto(m), i);
         self.push_tail(ListRef::Closing, i);
         if self.slab.get(i).has(F_IN_TCPQ) {
@@ -796,10 +887,12 @@ impl Shard {
                         }
                         map.insert(i, (expire, uw));
                         self.slab.get_mut(i).set(F_IN_PQ, true);
+                        self.qev(|sh| QEv::PqSet(sh.slab.get(i).fp, q as u16, expire, uw));
                     }
                     None => {
                         if map.shift_remove(&i).is_some() {
                             self.pq_entries -= 1;
+                            self.qev(|sh| QEv::PqDel(sh.slab.get(i).fp, q as u16));
                         }
                     }
                 }
@@ -818,7 +911,7 @@ impl Shard {
         let s = self.s(i);
         s.tcp.segs.shrink();
         let last = s.last_packet.sec;
-        self.slab.get_mut(i).last_sec = last;
+        self.set_last_sec(i, last);
     }
 
     /// `arkime_session_save`
@@ -840,12 +933,14 @@ impl Shard {
             self.remove(ListRef::Tcp, i);
         }
         if self.slab.get(i).has(F_IN_PQ) {
-            for map in self.pqs.iter_mut() {
-                if map.shift_remove(&i).is_some() {
+            for q in 0..self.pqs.len() {
+                if self.pqs[q].shift_remove(&i).is_some() {
                     self.pq_entries -= 1;
+                    self.qev(|_| QEv::PqDel(fp, q as u16));
                 }
             }
         }
+        self.qev(|_| QEv::Free(fp));
         let body = std::mem::replace(&mut self.slab.get_mut(i).body, Body::Free);
         let mp = self.slab.get(i).mprotocol;
         self.ses_counts[mp.ses() as usize] -= 1;
@@ -940,7 +1035,7 @@ impl Shard {
         }
         let closing = self.slab.get(i).has(F_CLOSING);
         if !closing {
-            self.slab.get_mut(i).save_time = tv_sec + cfg.tcp_save_timeout as i64;
+            self.set_save_time(i, tv_sec + cfg.tcp_save_timeout as i64);
         }
         let s = self.s(i);
         s.bytes = [0; 2];
@@ -951,27 +1046,27 @@ impl Shard {
             tcp::mid_save(s);
         }
         let last = s.last_packet.sec;
-        self.slab.get_mut(i).last_sec = last;
+        self.set_last_sec(i, last);
     }
 
     fn timeout(&self, m: MProto) -> i64 {
-        let c = &self.cfg;
-        (match m {
-            MProto::Tcp => c.tcp_timeout,
-            MProto::Udp => c.udp_timeout,
-            MProto::Icmp | MProto::Icmpv6 => c.icmp_timeout,
-            MProto::Sctp => c.sctp_timeout,
-            MProto::Esp => c.esp_timeout,
-            MProto::Dhcp | MProto::Dhcpv6 => c.dhcp_timeout,
-            MProto::CorruptEther | MProto::CorruptIp | MProto::UnknownEther | MProto::UnknownIp => 60,
-            _ => 600,
-        }) as i64
+        mproto_timeout(&self.cfg, m)
     }
 
     /// A packet in stream order. `wprev`/`w`: the stream watermark (max packet second) before and after
     /// this packet (only used in exact timeout mode).
     pub fn on_packet(&mut self, p: Packet, wprev: i64, w: i64) {
-        if self.cfg.timeout_exact {
+        if self.strict {
+            // the dispatcher ran the timeout sweep for this packet (SweepCmd messages before it)
+            self.cur_seq = p.seq;
+            self.last_seq = p.seq;
+            self.qlog_on = true;
+            if self.wise.is_some() {
+                self.wise_poll();
+            }
+            self.save_released(false);
+            self.last_packet_secs = p.ts_sec;
+        } else if self.cfg.timeout_exact {
             self.last_packet_secs = wprev;
             self.process_commands();
             self.last_packet_secs = w;
@@ -980,6 +1075,7 @@ impl Shard {
             self.last_packet_secs = p.ts_sec;
         }
         let i = self.process_packet(p);
+        self.qlog_on = false;
         if self.cfg.spill_force {
             // test mode: every session goes through the spill file between any two of its packets
             if let Some(i) = i
@@ -993,6 +1089,30 @@ impl Shard {
             self.packets_since_check = 0;
             self.maybe_spill();
             self.publish();
+        }
+    }
+
+    /// Run a timeout decision of the dispatcher (`timeoutMode=arkime-strict`). The dispatcher applied
+    /// the same change to its queues, so nothing is logged.
+    pub fn strict_cmd(&mut self, c: SweepCmd) {
+        let fp = match c {
+            SweepCmd::Save(fp) | SweepCmd::MidSave(fp, _) | SweepCmd::PqFire(fp, _, _) => fp,
+        };
+        let Some(i) = self.lookup(&fp) else {
+            eprintln!("WARNING - arkime-strict: {c:?} for a session this shard does not have");
+            return;
+        };
+        match c {
+            SweepCmd::Save(_) => self.save(i),
+            SweepCmd::MidSave(_, tv) => self.mid_save(i, tv),
+            SweepCmd::PqFire(_, q, uw) => {
+                let q = q as usize;
+                if self.pqs.get_mut(q).and_then(|m| m.shift_remove(&i)).is_some() {
+                    self.pq_entries -= 1;
+                }
+                let cb = crate::parsers::pqs()[q].1;
+                cb(self.s(i), uw);
+            }
         }
     }
 
@@ -1124,7 +1244,9 @@ impl Shard {
     fn process_packet(&mut self, mut p: Packet) -> Option<u32> {
         let cfg = self.cfg.clone();
         self.stats.packets_in += 1;
-        self.pq_run(if cfg.timeout_exact { usize::MAX } else { 10 });
+        if !self.strict {
+            self.pq_run(if cfg.timeout_exact { usize::MAX } else { 10 });
+        }
         let id = create_session_id(&cfg, &p);
         let ipo = p.m.ip_offset as usize;
         if p.m.mprotocol == MProto::Tcp && self.drop_by_rule(&p, &id) {
@@ -1138,7 +1260,7 @@ impl Shard {
             is_new = n;
             if is_new {
                 let save_time = p.ts_sec + cfg.tcp_save_timeout as i64;
-                self.slab.get_mut(i).save_time = save_time;
+                self.set_save_time(i, save_time);
                 let s = self.s(i);
                 s.first_packet = TimeVal { sec: p.ts_sec, usec: p.ts_usec };
                 s.first_file_idx = p.file_idx;
@@ -1573,6 +1695,20 @@ impl Shard {
             _ => {}
         }
     }
+}
+
+/// Idle timeout of an mprotocol's queue in seconds.
+pub(crate) fn mproto_timeout(c: &Config, m: MProto) -> i64 {
+    (match m {
+        MProto::Tcp => c.tcp_timeout,
+        MProto::Udp => c.udp_timeout,
+        MProto::Icmp | MProto::Icmpv6 => c.icmp_timeout,
+        MProto::Sctp => c.sctp_timeout,
+        MProto::Esp => c.esp_timeout,
+        MProto::Dhcp | MProto::Dhcpv6 => c.dhcp_timeout,
+        MProto::CorruptEther | MProto::CorruptIp | MProto::UnknownEther | MProto::UnknownIp => 60,
+        _ => 600,
+    }) as i64
 }
 
 #[derive(Clone, Copy)]
