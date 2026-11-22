@@ -286,6 +286,21 @@ pub enum Pressure {
     Hard,
 }
 
+static RSS_MARGIN: AtomicU64 = AtomicU64::new(0);
+
+/// `memoryRssMargin` (fraction of the budget, default 0.15): how far the process RSS may exceed the
+/// counted bytes before RSS, not the counted bytes, determines the pressure (see [`Budget::used`]).
+pub fn set_rss_margin(f: f64) {
+    RSS_MARGIN.store(f.clamp(0.0, 10.0).to_bits(), Relaxed);
+}
+
+fn rss_margin() -> f64 {
+    match RSS_MARGIN.load(Relaxed) {
+        0 => 0.15,
+        b => f64::from_bits(b),
+    }
+}
+
 /// The process-wide budget and its current use.
 pub struct Budget {
     pub limit: u64,
@@ -293,15 +308,38 @@ pub struct Budget {
     rss: AtomicU64,
     /// Heap value at the time of the last RSS sample: RSS is extrapolated by the heap delta in between.
     rss_heap: AtomicI64,
+    /// Resident memory that is not heap (data segments, thread stacks, allocator metadata), measured
+    /// when the budget is installed.
+    base: AtomicI64,
     pub spill_at: f64,
     pub block_at: f64,
 }
 
 impl Budget {
     pub fn new(limit: u64) -> Budget {
-        let b = Budget { limit, rss: AtomicU64::new(0), rss_heap: AtomicI64::new(0), spill_at: 0.70, block_at: 0.90 };
+        let b = Budget { limit, rss: AtomicU64::new(0), rss_heap: AtomicI64::new(0), base: AtomicI64::new(0), spill_at: 0.70, block_at: 0.90 };
         b.sample();
+        b.base.store((b.rss.load(Relaxed) as i64 - heap_all()).max(0), Relaxed);
         b
+    }
+
+    /// Estimated RSS now: the last sample plus heap growth since.
+    pub fn rss_estimate(&self) -> u64 {
+        let r = self.rss.load(Relaxed) as i64;
+        if enabled() { (r + heap_all() - self.rss_heap.load(Relaxed)).max(0) as u64 } else { r as u64 }
+    }
+
+    /// True when RSS (allocator fragmentation) rather than the counted bytes drives the pressure.
+    pub fn rss_bound(&self) -> bool {
+        enabled() && self.rss_estimate() as i64 - self.margin() > self.counted()
+    }
+
+    fn margin(&self) -> i64 {
+        (self.limit as f64 * rss_margin()) as i64
+    }
+
+    fn counted(&self) -> i64 {
+        heap_all() + self.base.load(Relaxed)
     }
 
     /// Refresh the RSS sample (a /proc read; call every few ms, not per packet).
@@ -310,15 +348,18 @@ impl Budget {
         self.rss.store(rss(), Relaxed);
     }
 
-    /// Estimated bytes in use: the last RSS sample plus heap growth since (when the allocator is tracked).
+    /// Bytes in use for the pressure levels. With the tracking allocator: the counted live bytes
+    /// (heap + Python heap + the non-heap baseline), unless the RSS exceeds them by more than
+    /// `memoryRssMargin` × budget (fragmentation: freed memory the allocator has not returned), then
+    /// RSS minus that margin. Counted bytes go down as soon as sessions are spilled, so spilling stops
+    /// at the target instead of chasing an RSS that frees slowly; the RSS term keeps the process
+    /// under its cgroup limit (default budget 80% of it + 15% margin = 92%). Without the tracking
+    /// allocator: RSS.
     pub fn used(&self) -> u64 {
-        let r = self.rss.load(Relaxed) as i64;
-        if enabled() {
-            let d = heap_all() - self.rss_heap.load(Relaxed);
-            (r + d).max(0) as u64
-        } else {
-            r as u64
+        if !enabled() {
+            return self.rss.load(Relaxed);
         }
+        self.counted().max(self.rss_estimate() as i64 - self.margin()).max(0) as u64
     }
 
     pub fn ratio(&self) -> f64 {
