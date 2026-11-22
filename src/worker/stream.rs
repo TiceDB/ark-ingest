@@ -480,7 +480,9 @@ impl<'a> Run<'a> {
         e.keep_oversize = storage.keeps_oversize();
         let st = storage.clone();
         let wf: crate::engine::WriterFactory = Arc::new(move || Box::new(st.clone()));
-        e.set_output(Some(wf), DocCtx::new(IdMode::Deterministic, &node, true));
+        let mut ctx = DocCtx::new(IdMode::Deterministic, &node, true);
+        ctx.packet_pos_hook = storage.packet_pos_hook();
+        e.set_output(Some(wf), ctx);
         Ok((e, storage))
     }
 

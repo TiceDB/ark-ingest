@@ -9,7 +9,7 @@ or where Arkime behaviour looks like a bug that we currently *match*.
 | `caplen != len` | process exits unless `readTruncatedPackets` | packets are always read (decoded as far as captured bytes allow); counted in reader stats |
 | Unknown magic / unsupported DLT | exits | warning, rest of that file skipped (unsupported DLT -> corrupt sessions if `saveUnknownPackets` has `corrupt`) |
 | pcapng with several IDBs | error on mixed linktypes, last IDB's tsresol for all EPBs | per-interface linktype and tsresol (identical for single-IDB files) |
-| Packet dedup (`enablePacketDedup`) | on by default, keyed by wall clock | not implemented (warning) |
+| Packet dedup (`enablePacketDedup`) | on by default; window keyed by the monotonic wall clock (an offline pcap read fast drops a flow replayed an hour later in packet time; a slow read misses duplicates) | off by default (all input is offline); same key/window/capacity, keyed by the highest packet time seen so far: identical result when duplicates are within the window in both clocks (`oracle/dedup/run.sh`), a replay 1 h later is kept; counted as discard `duplicate_dropped` |
 | Document `_id` / `rootId` | random uuid, bulk `index` | ES mode: `idMode=deterministic` (default) `<suffix>-`+base64url(blake3(node, session key, first packet ts, input-file quick fingerprint + offset, segment))[..24], bulk `create` (409 = duplicate, counted); `idMode=arkime` = random like upstream. `--tests`: stable stand-in (only visible as `rootId`) |
 | ES write failures | bulk dropped after `esMaxRetries`, files close update and stats "droppable" | es-sink retries forever (default); per-item 400s dead-lettered; exit code 4 if anything was dead-lettered; files create/update and fields bulk are synchronous and checked |
 | Fields registration | `_bulk` of docs of loaded parsers whose db field is missing | same docs, from `src/arkime_fields.tsv` (Arkime's own field docs, so unported parsers' fields exist too) + registry fields not in it; parsers in `disableParsers` skipped by field group |
@@ -30,9 +30,12 @@ or where Arkime behaviour looks like a bug that we currently *match*.
 | PCAP storage default | offline `-r`: in place (`--copy` = writer-simple) | `pcapWriteMethod=auto`: in place for uncompressed classic pcap, writer-simple rewrite for pcapng, `.gz`/`.zst` inputs and (from that record on) inputs with caplen > 65535; `inplace`/`rewrite` force one. Viewer can't read pcapng or compressed originals, so Arkime's in-place output for those is unreadable |
 | Records with caplen > 65535 | skipped | `auto`/`rewrite`: kept, decoded and stored cut to 65535, session tagged `pcap-truncated-for-viewer` (`inplace`/`--tests`: skipped like Arkime) |
 | Rewritten record header | writer-simple writes `pktlen` as caplen and orig_len | orig_len from the input record kept (lossless; caplen==len gives identical bytes) |
-| Rewrite file layout | one file per packet thread, rotates by `maxFileSizeG` / wall-clock `maxFileTimeM` | one file per (input file, linktype) (pcapng with several linktypes -> several files), rotation by `maxFileSizeG` and *packet-time* `maxFileTimeM`; `<pcapDir>/<node>/` (`rewriteNodeDir=false` = `<pcapDir>/`), first `pcapDir` entry only |
+| Rewrite file layout | one file per packet thread, rotates by `maxFileSizeG` / wall-clock `maxFileTimeM` | one file per (input file, linktype) (pcapng with several linktypes -> several files), rotation by `maxFileSizeG` and *packet-time* `maxFileTimeM`; `<pcapDir>/<node>/` (`rewriteNodeDir=false` = `<pcapDir>/`); `pcapDir` entries chosen per file by `pcapDirAlgorithm` |
 | Rewrite durability | close update "droppable", no fsync | per input: finish stream -> fsync file + dir -> files close update (retried) before the input is done; partial files = files doc without `finishTimestamp` |
-| Rewrite options not supported | `simpleEncoding=xor-2048`, `simpleShortHeader`, `localPcapIndex`, `simpleMaxQ` | rejected / ignored (`aes-256-ctr` with `simpleDEKEncoding` aes-192-cbc (default) or aes-256-gcm is supported) |
+| `simpleMaxQ` | packets are not saved while more than simpleMaxQ buffers wait for the disk thread | bounded queue of simpleMaxQ `pcapWriteSize` buffers: a full queue blocks the writer (back-pressure, input slows down), nothing is dropped |
+| `simpleShortHeader` time overflow | packet before the file's base second stored with only its usec (wrong time); maxFileTimeM by wall clock | a packet that doesn't fit the 12 bit seconds field (earlier than first-60 s, or >= 4096 s later) starts a new file; maxFileTimeM capped at 60 like Arkime but on packet time |
+| `localPcapIndex` | any writer-simple file | needs `pcapWriteMethod=rewrite` (sessions of in-place inputs can't have an index); index files in the first pcapDir's output dir (`<pcapDir>/<node>/` with `rewriteNodeDir`); appended (unbuffered) before the document is emitted, fsynced when an input finishes; a checkpoint replay appends the runs again (old bytes stay valid, unreferenced) |
+| `pcapDirAlgorithm` free-space modes | a missing pcapDir entry can't be measured and is never chosen | entries are created before measuring |
 | `everyPacket` rules | parsed, never run | run for every packet (BPF on the raw packet, ops on its session) |
 | WISE failures | request retried once, then results dropped silently | retried with backoff until `wiseMaxHold` (600 s); then the document is saved with tag `wise-failed`, recorded in the coordinator's `wise_retry` table and backfilled later by `ark-ingest reenrich` (document re-indexed with the WISE fields, tag removed; docs/DEPLOY.md §8) |
 | Field limit (WISE runtime fields) | `LOGEXIT` "Max Fields is too large" when a definition would exceed ARKIME_FIELDS_MAX (1024) | the definition is ignored with an error line (`field::RUNTIME_FIELDS_MAX`); capture keeps running |
@@ -56,6 +59,10 @@ or where Arkime behaviour looks like a bug that we currently *match*.
 * Re-decoded reassembled fragments keep tunnel/offset state from the first decode pass (we replicate by reusing `Meta`).
 * `firstPacket` < 10 s is shifted by +10 s at save time (and permanently for later segments).
 * Unregistered parsers still count towards the 31-parser limit.
+* viewer/pcap.js caches decompressed blocks by the cipher-aligned read start (256 bytes for xor-2048, 16 for
+  aes-256-ctr): two compressed blocks starting within the same window (blocks that compress below 256 bytes)
+  collide and the second is read from the first one's data. Files are byte-identical to writer-simple, so
+  Arkime's own xor-2048 + compression files have the same problem.
 * ESP sessions save only the first packet's position (`stopSaving=1`) and are tagged `truncated-pcap`.
 * `arp.so` is disabled by default, so ARP becomes `unknown-ether` sessions.
 * smb.c: SMB1 TREE_CONNECT_ANDX reads PasswordLength big-endian (`BSB_IMPORT_u16`); the field is little-endian.

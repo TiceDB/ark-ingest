@@ -1,6 +1,7 @@
 //! Rewrite pcap storage (src/writer.rs): packets read back from the rewritten files by the
 //! session's packetPos/fileId equal the input records; caplen > 65535 is cut and tagged;
-//! pcapng with two linktypes gives two files; auto keeps classic pcap in place.
+//! pcapng with two linktypes gives two files; auto keeps classic pcap in place; localPcapIndex +
+//! simpleShortHeader over two round-robin pcapDirs.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -90,7 +91,9 @@ fn run(dir: &std::path::Path, method: &str, extra: &str, inputs: &[String]) -> R
     e.keep_oversize = st.keeps_oversize();
     let st2 = st.clone();
     let wf: ark_ingest::engine::WriterFactory = Arc::new(move || Box::new(st2.clone()));
-    e.set_output(Some(wf), DocCtx::new(IdMode::Deterministic, "rw", true));
+    let mut ctx = DocCtx::new(IdMode::Deterministic, "rw", true);
+    ctx.packet_pos_hook = st.packet_pos_hook();
+    e.set_output(Some(wf), ctx);
     for _ in inputs {
         e.add_provenance([7u8; 32]);
     }
@@ -125,7 +128,7 @@ fn meta_of(name: &str, _cfg: &str) -> FileMeta {
     } else {
         None
     };
-    FileMeta { compression, uncompressed_bits: compression.map(|_| 16), encryption: None }
+    FileMeta { compression, uncompressed_bits: compression.map(|_| 16), encryption: None, short_header: name.ends_with(".arkime") }
 }
 
 /// (fileNum, pos) for every packet of a session doc (gapPacketPos=false in compare.ini).
@@ -242,5 +245,48 @@ fn pcapng_two_linktypes_and_zst_input() {
         .collect();
     lts.sort();
     assert_eq!(lts, [228, 239]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn local_index_short_header_round_robin() {
+    let dir = std::env::temp_dir().join(format!("ark-rw-li-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut inputs = Vec::new();
+    let mut all = Vec::new();
+    for k in 0..3u32 {
+        let recs: Vec<_> = (0..40u32).map(|i| (1_700_000_000 + k * 100_000 + i, udp(50 + (i as usize * 37) % 900), 0)).collect();
+        let recs: Vec<_> = recs.into_iter().map(|(t, d, _)| (t, d.clone(), d.len() as u32)).collect();
+        let f = dir.join(format!("in{k}.pcap"));
+        std::fs::write(&f, pcap(1, &recs)).unwrap();
+        inputs.push(f.to_string_lossy().into_owned());
+        all.extend(recs);
+    }
+    let dirs = format!("{};{}", dir.join("a").display(), dir.join("b").display());
+    let r = run(std::path::Path::new(&dirs), "rewrite", "localPcapIndex=true\nsimpleShortHeader=true\nsimpleCompression=none", &inputs);
+    let names: Vec<&str> = r.closed.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names.len(), 3);
+    assert!(names[0].contains("/a/rw/") && names[1].contains("/b/rw/") && names[2].contains("/a/rw/"), "{names:?}");
+    assert!(names.iter().all(|n| n.ends_with(".arkime")));
+    let mut checked = 0;
+    for d in &r.docs {
+        let pp: Vec<i64> = d["packetPos"].as_array().unwrap().iter().map(|x| x.as_i64().unwrap()).collect();
+        assert_eq!(pp.len() % 3, 0, "{pp:?}");
+        let mut n = 0;
+        for t in pp.chunks(3) {
+            let num = (-t[0]) as u32;
+            let idx = std::fs::read(dir.join("a/rw").join(format!("rw-{num}.index"))).unwrap();
+            for pos in arkime_pcap::decode_local_index(&idx[t[1] as usize..(t[1] + t[2]) as usize]) {
+                let rec = read_back(&r, num, pos);
+                let ts = u32::from_ne_bytes(rec[0..4].try_into().unwrap());
+                assert!(all.iter().any(|(t, data, _)| *t == ts && rec[16..] == data[..]));
+                n += 1;
+            }
+        }
+        assert_eq!(n, d["network"]["packets"].as_u64().unwrap());
+        checked += n;
+    }
+    assert_eq!(checked, 120);
     let _ = std::fs::remove_dir_all(&dir);
 }

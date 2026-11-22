@@ -229,6 +229,10 @@ pub enum IdMode {
 /// Input-file provenance table shared by the dispatcher (appends) and the shards (reads).
 pub type Provenance = std::sync::Arc<std::sync::RwLock<Vec<[u8; 32]>>>;
 
+/// Rewrites a session's raw `packetPos` (markers + absolute positions) before it is stored
+/// (`localPcapIndex`: index-file triples, written raw like Arkime with gapPacketPos off).
+pub type PacketPosHook = std::sync::Arc<dyn Fn(&[i64]) -> Vec<i64> + Send + Sync>;
+
 /// Per-shard document context: id generation and save accounting.
 #[derive(Default)]
 pub struct DocCtx {
@@ -247,6 +251,8 @@ pub struct DocCtx {
     /// Documents built and their JSON bytes (`totalSessions`, `totalSessionBytes`).
     pub saved: u64,
     pub saved_bytes: u64,
+    /// `localPcapIndex` (`Storage::packet_pos_hook`).
+    pub packet_pos_hook: Option<PacketPosHook>,
 }
 
 impl DocCtx {
@@ -280,6 +286,7 @@ impl DocCtx {
             pid: self.pid,
             saved: 0,
             saved_bytes: 0,
+            packet_pos_hook: self.packet_pos_hook.clone(),
         }
     }
 
@@ -488,9 +495,12 @@ pub fn save_session(cfg: &Config, ctx: &mut DocCtx, s: &mut Session, final_: boo
     if let RootId::Id(r) = &s.root_id {
         w!(out, "\"rootId\":\"{r}\",");
     }
-    let (file_pos, file_len, file_num) = s.pos.decode(cfg.enable_packet_len);
+    let (mut file_pos, file_len, file_num) = s.pos.decode(cfg.enable_packet_len);
+    if let Some(h) = &ctx.packet_pos_hook {
+        file_pos = h(&file_pos);
+    }
     push(&mut out, "\"packetPos\":[");
-    if cfg.gap_packet_pos {
+    if cfg.gap_packet_pos && ctx.packet_pos_hook.is_none() {
         let (mut last, mut lastgap) = (0i64, 0i64);
         // The viewer does not reset its last gap on a file marker, so the first value after a
         // marker must never be the "same gap" 0 (cannot happen for real offsets, which are >= 24).
