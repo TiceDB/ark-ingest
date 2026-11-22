@@ -79,6 +79,9 @@ pub fn init_globals(cfg: &Config) -> Result<(), String> {
         return Ok(());
     }
     let mut reg = FieldRegistry::new();
+    if !cfg.parser_enabled("arp") {
+        reg.no_count_groups.push("arp".into()); // arp fields are core here but come from arp.so in Arkime
+    }
     let core = corefields::define_pre_parsers(&mut reg);
     let mut cls = Classifiers::default();
     #[cfg(feature = "python")]
@@ -98,6 +101,13 @@ pub fn init_globals(cfg: &Config) -> Result<(), String> {
         crate::python::load_plugins(&mut ctx);
     }
     reg.finalize();
+    if std::env::var_os("ARK_DEBUG_INTERNALS").is_some() {
+        for p in (0..1024).rev() {
+            if let Some(e) = reg.internal_exp(p) {
+                eprintln!("internal {p} {e}");
+            }
+        }
+    }
     field::install(reg);
     parsers::install(cls);
     #[cfg(feature = "python")]
@@ -301,8 +311,12 @@ impl Engine {
         let limit = mem::resolve_budget(&cfg.memory_budget);
         mem::install_budget(limit);
         let mut n = cfg.packet_threads.max(1);
-        if n > 1 && !cfg.raw.boolean("disablePython", true) {
-            eprintln!("WARNING - Python parsers run with packetThreads=1 (pythonMode=single)");
+        #[cfg(feature = "python")]
+        let python_one_shard = crate::python::enabled() && !crate::python::allows_shards();
+        #[cfg(not(feature = "python"))]
+        let python_one_shard = false;
+        if n > 1 && python_one_shard {
+            eprintln!("WARNING - Python parsers run with packetThreads=1 (pythonMode=single; use pythonMode=per-shard)");
             n = 1;
         }
         let cfg = Arc::new(cfg);
