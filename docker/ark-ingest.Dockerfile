@@ -35,7 +35,7 @@ RUN --mount=type=cache,id=ark-cargo-registry,target=/usr/local/cargo/registry \
 
 FROM debian:${DEBIAN}-slim AS runtime
 RUN apt-get update \
- && apt-get install -y --no-install-recommends tini ca-certificates gettext-base libpython3.11 python3 \
+ && apt-get install -y --no-install-recommends tini ca-certificates gettext-base libpython3.11 python3 libmagic1 \
  && rm -rf /var/lib/apt/lists/* \
  && groupadd -g 10001 ark && useradd -u 10001 -g ark -d /home/ark -m -s /usr/sbin/nologin ark \
  && mkdir -p /spill /data /etc/ark-ingest && chown ark:ark /spill
