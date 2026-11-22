@@ -219,8 +219,8 @@ interval = one day of ~5-minute hourly batches, 240 of the 600 s interval = 10 d
 | Capture Graphs (200 nodes/page → 200 `/api/dstats` calls, 6 in parallel) | 5.7 s per page; one node 50 ms. Cost grows with the page size, not with the fleet |
 | `/api/dstats` **Total / Average** (per-node dstats, before the fixes below) | **fails** in the stock viewer at any node count: it asks for `size=100000` and `dstats` keeps ES's default `max_result_window` 10000 (viewer log `search_phase_execution_exception`, empty graph). With the window raised to 100000 it answers in 6.6 s but sums only 100 000 of the 348 k docs of the day (29 % of the true total) — wrong numbers |
 | ES Nodes `/api/esstats` | 24 ms (independent of capture nodes) |
-| Parliament `/api/parliament` | lists only 1000 nodes (`size: 1000`); fixed below with a Parliament viewer on the `fleet` pseudo-node |
-| Capture Stats "retention" column | 0 for every node with the default `noLockPcap=false` (in-place files are locked, the viewer aggregates `locked: 0` only); 1000 nodes with `noLockPcap=true` |
+| Parliament `/api/parliament` | lists only 1000 nodes (`size: 1000`); fixed below with one viewer per node group (all nodes) or a Parliament viewer on the `fleet` pseudo-node (fleet total only) |
+| Capture Stats "retention" column | 0 for every node with the default `noLockPcap=false` (in-place files are locked, the viewer aggregates `locked: 0` only); 1000 nodes with `noLockPcap=true`; all nodes with node-group viewers (below) |
 | Sessions `/api/sessions` (24 h, 50 rows / one node / `node == if-ux00*`) | 50 / 47 / 63 ms — node count does not matter; spiview `node` 48 ms |
 
 Why each one fails (stock viewer source, `viewer/apiStats.js`) and what fixes it without a viewer code
@@ -231,8 +231,65 @@ ES (`bench/viewer-3000-nodes-scale.log`: every check PASS):
 |---|---|---|---|
 | Total/Average graph empty | `getDetailedStats`: `nodeName` Total/Average → no node filter, `size = 100000`, no sort; ES rejects `from+size` above `index.max_result_window` (default 10000) | `scripts/viewer-scale.sh dstats`: `max_result_window=100000` on `<prefix>dstats` + legacy template `<prefix>dstats_scale` (`<prefix>dstats_v*`) so `db.pl recreate-dstats`/upgrade keep it | request answers (30–60 ms) |
 | Total/Average sums 29 % | the 100000 hits are an arbitrary subset of the `interval` docs in the window: 3000 nodes × 120 slots/day = 348 k docs at 60 s (10 days at 600 s: 717 k); the viewer then sums `data[node][pos]` over the hits it got | ark-ingest `dstatsNode=fleet`: dstats go to one pseudo-node; every writer adds its deltas by a scripted upsert (`src/esout.rs` `AGG_SCRIPT`, painless, longs) into `fleet-<slot>-<iv>` with `currentTime` aligned to the interval (writes at aligned boundaries, flushed at exit). At most 1440 docs per interval whatever the node count, so the 100000 cap never truncates | Total = Average = `fleet` = ES sum of the per-interface data, exactly (deltaPackets and deltaBytes, 60 s/24 h over 345 k interface points, 600 s/10 d over 717 k); 12 concurrent real ark-ingest processes: fleet sum = packets read |
-| Parliament lists 1000 nodes | `getParliament`: `size: 1000` on `<prefix>stats`, no paging; ES never returns more hits than `size`, so >1000 stats docs **cannot** all be listed by a stock viewer | a second stock viewer for Parliament only, `prefix=<pp>` + `usersPrefix=<prefix>` + `usersElasticsearch=<same ES>` (usersPrefix is ignored without it, `viewer/db.js`), no `cronQueries`; `scripts/viewer-scale.sh parliament <pp> fleet` makes `<pp>stats` a filtered alias of `<prefix>stats` (the `fleet` doc ark-ingest also upserts; or `--filter JSON`, at most 1000 docs), aliases `dstats/sequence/fields`, an empty `<pp>files_v30` with the files mapping and `<pp>queries`, and `<pp>sessions3_template` with `molochDbVersion` (what the viewer checks at start). Point Parliament's cluster `url` at it | Parliament viewer: `fleet` with the fleet rate + ES nodes; main viewer: 1000 of 3001 |
-| Retention column 0 | `getStats`: terms agg on `files.node` over `locked: 0` files with `size: 1000`, matched to the stats `_id` | ark-ingest `noLockPcap=true` (files written `locked: 0`, as Arkime's live capture writes them); `viewer-scale.sh unlock-files <node regexp>` converts existing files docs. Keep `freeSpaceG=0` on every viewer (the viewer's own expire only deletes unlocked files of nodes on its host). Above 1000 nodes only 1000 rows can have a retention value: the agg `size` is in the code (which 1000 depends on the per-shard term order) | 1000 of 3000 rows (all 200 at 200 nodes) |
+| Parliament lists 1000 nodes | `getParliament`: `size: 1000` on `<prefix>stats`, no paging; ES never returns more hits than `size`, so >1000 stats docs **cannot** all be listed by one stock viewer | **all nodes**: one stock viewer per group of ≤ 1000 nodes, one Parliament cluster each (node-group viewers, below). **Fleet total only**: a second stock viewer for Parliament only, `prefix=<pp>` + `usersPrefix=<prefix>` + `usersElasticsearch=<same ES>` (usersPrefix is ignored without it, `viewer/db.js`), no `cronQueries`; `scripts/viewer-scale.sh parliament <pp> fleet` makes `<pp>stats` a filtered alias of `<prefix>stats` (the `fleet` doc ark-ingest also upserts; or `--filter JSON`, at most 1000 docs), aliases `dstats/sequence/fields`, an empty `<pp>files_v30` with the files mapping and `<pp>queries`, and `<pp>sessions3_template` with `molochDbVersion` (what the viewer checks at start). Point Parliament's cluster `url` at it | Parliament viewer: `fleet` with the fleet rate + ES nodes; main viewer: 1000 of 3001 |
+| Retention column 0 | `getStats`: terms agg on `files.node` over `locked: 0` files with `size: 1000`, matched to the stats `_id` | ark-ingest `noLockPcap=true` (files written `locked: 0`, as Arkime's live capture writes them); `viewer-scale.sh unlock-files <node regexp>` converts existing files docs. Keep `freeSpaceG=0` on every viewer (the viewer's own expire only deletes unlocked files of nodes on its host). Above 1000 nodes one viewer can show only 1000 retention values (the agg `size` is in the code): use the node-group viewers below | one viewer: 1000 of 3000 rows (all 200 at 200 nodes); groups: every row |
+
+#### All nodes in Parliament and the retention column: node-group viewers
+
+Both remaining limits are per viewer (one `size: 1000` search each), and Parliament is a multi-cluster
+dashboard: it calls `GET <cluster url>/api/parliament` (stats, issues) and `/eshealth.json` on every cluster
+it lists, with no limit on the number of clusters, and keeps its cluster list in the `<usersPrefix>parliament`
+ES doc. So the nodes are split into groups of ≤ 1000, each group gets a stock viewer that only sees its own
+nodes, and Parliament gets one cluster per group viewer. Config only:
+
+```bash
+# groups of <= 1000 nodes (auto = smallest N that fits), aliases, Parliament clusters, viewer env files
+scripts/viewer-scale.sh --es http://es:9200 --prefix arkime_ groups auto \
+    --url 'http://arkime-viewer-vg{N}:8005' --out /etc/arkime/groups   # [--size 1000] [--parliament NAME]
+# one stock viewer per group: the main viewer's config + the generated env file
+docker run --env-file /etc/arkime/groups/viewer-vg0.env -v config.ini:/opt/arkime/etc/config.ini ... docker.sh viewer
+scripts/viewer-scale.sh --es http://es:9200 --prefix arkime_ check    # nodes per group
+```
+
+* **Membership**: every node seen in `stats` or `files` goes to group `hash(nodeName) % N` (31-polynomial
+  string hash, computed by the script), so it does not depend on ingest order; `auto` picks the smallest N
+  whose largest group has ≤ `--size` nodes (3000 nodes → 4 groups of 749–752: a hash split is not exactly
+  even, keep headroom). The script fails instead of writing a group > `--size`. Membership is written into the
+  alias filters: **re-run `groups` after adding interfaces** (idempotent, 0.6 s at 3000 nodes; e.g. hourly
+  from cron or after the coordinator adds interfaces). A node that appears between two runs is not in any
+  group viewer until the next run (the main viewer sees it at once). Changing N moves nodes between groups
+  (viewers are stateless; a shrink deletes the aliases/indices of groups ≥ N and their env files).
+* **Per group** (`<prefix>vg<i>_`): `stats` and `files` are aliases of the shared indices filtered by
+  `terms` on the group's node names (`files` also covers an empty `<prefix>vg<i>_files_v30` with the files
+  mapping, the write index: the viewer checks at start that `<prefix>files` maps to an index named
+  `<prefix>files_v30`); `dstats/sequence/fields` plain aliases; an empty `queries` index (a group viewer must
+  never run cron queries) and a `sessions3_template` with `molochDbVersion` (start check). Users, views,
+  notifiers, … come from `usersPrefix=<prefix>` (needs `usersElasticsearch`, else `viewer/db.js` ignores it).
+  Each env file sets `ARKIME__prefix=<prefix>vg<i>_`, `ARKIME__usersPrefix`, `ARKIME__usersElasticsearch`,
+  `ARKIME__cronQueries=false` on top of the main viewer config (no pcap access needed).
+* **Parliament**: the script upserts group `--title` (id `<prefix>vg`) with clusters `<prefix>vg<i>`, url =
+  `--url` with `{N}` = i, into `<prefix>parliament/<name>` (default `parliament`; other groups are kept;
+  created if Parliament never ran). Parliament re-reads it every 10 s poll. Each group viewer's Capture Stats
+  page (`<url>/stats`) is the retention view for its nodes; the main viewer keeps sessions/SPI/pcap for all.
+* **Parliament version**: use Arkime ≥ 6.9.0 (#4325). Older Parliaments (the 6.0 image here) rewrite the
+  whole issues file on every `setIssue`: with ~3000 node issues one poll took > 10 min and the API stopped
+  answering; the current one polls 4 clusters / 3001 nodes in < 1 s.
+* **Helm**: `viewer.nodeGroups.count: N` (with `viewer.enabled`) deploys `<fullname>-viewer-vg<i>`
+  Deployments + Services (same image, ConfigMap and Secret, env above, `nodeGroups.resources`); run
+  `groups N --url 'http://<fullname>-viewer-vg{N}.<namespace>.svc:8005'` with the same N.
+* **Cost**: one viewer process per 1000 nodes (~60 MB RSS idle each here, one ES search per Parliament poll
+  and per Capture Stats load) and N Parliament clusters instead of one; a per-group viewer only shows its
+  own nodes, so an operator looks at N Capture Stats pages to see every retention value.
+
+Measured by `tests/viewer_ux/nodes_ux.py --nodes 3000 --scale` (`bench/viewer-3000-nodes-groups.log`, all
+PASS; stock viewer image, stock Parliament from the Arkime checkout, node 22): `groups auto` 2.2 s (re-run
+0.6 s) → 4 groups (749/749/752/751); each group viewer `/api/parliament` lists exactly its group (35–37 ms)
+and `/api/stats` gives a retention value to every interface row (124–133 ms); the 4 groups partition all
+3001 stats docs (no node twice); Parliament's first poll after start (10.6 s) counts all of them: Σ
+`arkimeNodes` 151 = the docs updated within `outOfDate`, 2850 `outOfDate` issues = exactly the other docs,
+Σ `deltaBPS` = the sum over all 3001 docs; `/parliament/api/parliament/stats` 492 ms, `/api/issues` 49 ms.
+The main viewer still searches every node (sessions 48 h: 30000 = 10 per node, 39 ms; spiview `node`:
+3000 values, 36 ms).
 
 Worker settings (`ingestConfig.default`): `dstatsNode: fleet`, `noLockPcap: true`, optionally
 `dstatsIntervals: "600"`. With `dstatsNode` set no per-interface dstats are written (the viewer's Total
@@ -243,7 +300,7 @@ Grafana dashboard (`arkworker_*`) per interface. The stock Capture Graphs page d
 doc and never asks for `nodeName=Total` itself (only API clients do), so the `fleet` row is the fleet total
 in the UI. `stats` docs stay per interface (Capture Stats,
 `hide=old`). Postgres cluster db (`dbUrl=postgres://`): `dstatsNode` is ignored (per-node dstats).
-`viewer-scale.sh check` prints the dstats window, stats count and nodes with unlocked files.
+`viewer-scale.sh check` prints the dstats window, stats count, nodes with unlocked files and the node-group sizes.
 Recommendations otherwise unchanged: Capture Stats/Graphs with `hide=old`, page length 50–200.
 No viewer code change is needed for sessions, SPI view, pcap or ES pages.
 

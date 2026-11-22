@@ -18,6 +18,10 @@ go to a scratch <prefix>_dstatsraw index only to compute the expected sums; the 
 is built with ark-ingest's own scripted upsert (src/esout.rs AGG_SCRIPT) by 30 simulated writers of
 100 interfaces each) and `noLockPcap=true` (files locked=0). A second stock viewer with
 prefix=<prefix>_parl_ serves Parliament. Total/Average must equal the ES sums exactly.
+Then `viewer-scale.sh groups auto` (run twice: idempotent) splits the nodes into groups of <= 1000, one stock
+viewer per group (its env file) and a stock Parliament with one cluster per group viewer: every node must be
+in exactly one group, every group viewer's retention column must cover all its nodes, and Parliament must
+count every node (arkimeNodes + outOfDate issues) with the exact fleet deltaBPS.
 """
 import argparse, json, os, random, statistics, subprocess, sys, time
 import requests
@@ -27,6 +31,8 @@ REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 ARKIME = os.environ.get('ARKIME_DIR', '/home/ubuntu/arkime')
 BIN = os.environ.get('ARK_INGEST', f'{REPO}/target/release/ark-ingest')
 VIEWER_IMAGE = os.environ.get('VIEWER_IMAGE', 'arkime-viewer:latest')
+NODE = os.environ.get('NODE', '/home/ubuntu/node22/bin/node')
+AUTH = HTTPDigestAuth('admin', 'admin')
 
 
 def log(*a):
@@ -166,15 +172,17 @@ def populate(es, prefix, n, now, scale=False):
     return nodes, cnt
 
 
-def start_viewer(es, prefix, port, d, extra=''):
+def start_viewer(es, prefix, port, d, extra='', env_file=None):
     os.makedirs(d, exist_ok=True)
     with open(f'{d}/config.ini', 'w') as f:
         f.write(f'[default]\nelasticsearch={es}\nprefix={prefix}_\npcapDir=/tmp\nviewHost=0.0.0.0\nviewPort={port}\n'
                 f'isLocalViewRegExp=.*\nfreeSpaceG=0\npasswordSecret=uxtest\nserverSecret=uxtest\n{extra}')
     name = f'ark-ux-viewer-{port}'
     subprocess.run(['sudo', 'docker', 'rm', '-f', name], capture_output=True)
-    subprocess.run(['sudo', 'docker', 'run', '-d', '--name', name, '--network', 'host', '-v', f'{d}/config.ini:/opt/arkime/etc/config.ini:ro',
-                    VIEWER_IMAGE, '/opt/arkime/bin/docker.sh', 'viewer', '--add-admin'], check=True, capture_output=True)
+    subprocess.run(['sudo', 'docker', 'run', '-d', '--name', name, '--network', 'host', '-v', f'{d}/config.ini:/opt/arkime/etc/config.ini:ro']
+                   + (['--env-file', env_file] if env_file else [])
+                   + [VIEWER_IMAGE, '/opt/arkime/bin/docker.sh', 'viewer'] + ([] if env_file else ['--add-admin']),
+                   check=True, capture_output=True)
     url = f'http://127.0.0.1:{port}'
     for _ in range(120):
         try:
@@ -344,6 +352,102 @@ def measure_scale(url, purl, nodes, now):
     return res
 
 
+def start_parliament(es, prefix, port, d):
+    """stock Parliament from the Arkime checkout (ARKIME_DIR, NODE): the 6.0 image rewrites the whole issues
+    file on every setIssue (fixed in Arkime 6.9.0, #4325) and stalls for minutes with 3000 outOfDate issues.
+    Users + its config doc <prefix>parliament/parliament live in the same ES."""
+    os.makedirs(d, exist_ok=True)
+    with open(f'{d}/parliament.ini', 'w') as f:
+        f.write(f'[parliament]\nusersElasticsearch={es}\nusersPrefix={prefix}_\nauthMode=digest\npasswordSecret=uxtest\n'
+                f'port={port}\nparliamentHost=127.0.0.1\nfile={d}/parliament.json\n')
+    if os.path.exists(f'{d}/parliament.issues.json'):
+        os.remove(f'{d}/parliament.issues.json')
+    proc = subprocess.Popen([NODE, 'parliament.js', '-c', f'{d}/parliament.ini'], cwd=f'{ARKIME}/parliament',
+                            stdout=open(f'{d}/parliament.log', 'w'), stderr=subprocess.STDOUT)
+    url = f'http://127.0.0.1:{port}'
+    for _ in range(120):
+        try:
+            if requests.get(f'{url}/parliament/api/parliament', auth=AUTH, timeout=2).ok:
+                return proc, url
+        except requests.RequestException:
+            pass
+        time.sleep(1)
+    proc.kill()
+    raise RuntimeError('parliament did not start: ' + open(f'{d}/parliament.log').read()[-2000:])
+
+
+def measure_groups(es, prefix, gviewers, parl_url, nodes, outofdate):
+    """viewer-scale.sh groups: every node in exactly one group viewer (<= 1000 each), every group viewer's
+    retention column covers all its nodes, stock Parliament sees every node across the groups"""
+    res, ok = {}, True
+
+    def check(name, cond, note):
+        nonlocal ok
+        ok &= bool(cond)
+        res[name] = {'ok': bool(cond), 'note': note}
+        log(f'{"PASS" if cond else "FAIL"} {name}: {note}')
+
+    def get(u, path, params=None):
+        t0 = time.time()
+        r = requests.get(f'{u}{path}', params=params, auth=AUTH, timeout=300)
+        r.raise_for_status()
+        return r.json(), time.time() - t0
+
+    hits = requests.post(f'{es}/{prefix}_stats/_search', json={'size': 10000, '_source': ['nodeName', 'currentTime', 'deltaBytes', 'deltaMS']}).json()['hits']['hits']
+    allstats = {h['_id']: h['_source'] for h in hits}
+    seen, times = {}, {}
+    for g, url in gviewers:
+        j, t = get(url, '/api/parliament')
+        names = [x['nodeName'] for x in j['data']]
+        times[f'vg{g} /api/parliament'] = round(t, 3)
+        for nm in names:
+            seen.setdefault(nm, []).append(g)
+        check(f'vg{g} /api/parliament complete', len(names) == j['recordsTotal'] <= 1000 and len(names) > 0,
+              f'{len(names)} rows == recordsTotal {j["recordsTotal"]} <= 1000 ({t * 1000:.0f} ms)')
+        j, t = get(url, '/api/stats', {'length': 5000})
+        times[f'vg{g} /api/stats length 5000'] = round(t, 3)
+        rows = [x for x in j['data'] if x['nodeName'] in set(nodes)]
+        noret = [x['nodeName'] for x in rows if not x.get('retention')]
+        check(f'vg{g} retention column', len(rows) > 0 and not noret and len(rows) == sum(1 for nm in names if nm != 'fleet'),
+              f'{len(rows) - len(noret)} of {len(rows)} interface rows have retention > 0 (missing {noret[:3]}), {t * 1000:.0f} ms')
+    check('groups partition all stats docs', set(seen) == set(allstats) and all(len(v) == 1 for v in seen.values()),
+          f'{len(seen)} distinct nodes over {len(gviewers)} group viewers == {len(allstats)} stats docs, '
+          f'{sum(1 for v in seen.values() if len(v) > 1)} in more than one group')
+    # stock Parliament: polls every 10 s; an issue is listed from its second sighting on
+    now = time.time()
+    exp_cur = {n for n, x in allstats.items() if now - x['currentTime'] <= outofdate}
+    exp_old = set(allstats) - exp_cur
+    exp_bps = sum(int(x['deltaBytes'] * 1000.0 / x['deltaMS']) for x in allstats.values())
+    t0 = time.time()
+    while True:
+        st, ts = get(parl_url, '/parliament/api/parliament/stats')
+        iss, ti = get(parl_url, '/parliament/api/issues')
+        cl = {k: v for k, v in st['results'].items() if k.startswith(f'{prefix}_vg')}
+        old = {(i['cluster'], i['node']) for i in iss.get('issues', []) if i['type'] == 'outOfDate' and i.get('clusterId', '').startswith(f'{prefix}_vg')}
+        cur = sum(v.get('arkimeNodes', 0) for v in cl.values())
+        if (len(cl) == len(gviewers) and cur == len(exp_cur) and len(old) >= len(exp_old)) or time.time() - t0 > 120:
+            break
+        time.sleep(5)
+    res['Parliament first complete poll after start (s)'] = round(time.time() - t0, 1)
+    times['parliament /api/parliament/stats'] = round(ts, 3)
+    times['parliament /api/issues'] = round(ti, 3)
+    oldnodes = [n for _, n in old]
+    check('Parliament clusters', len(cl) == len(gviewers) and all(not v.get('statsError') and not v.get('healthError') for v in cl.values()),
+          f'{len(cl)} clusters {sorted(v["title"] for v in cl.values())}')
+    check('Parliament current nodes (arkimeNodes)', cur == len(exp_cur),
+          f'sum arkimeNodes {cur} == {len(exp_cur)} stats docs updated in the last {outofdate} s '
+          f'(per cluster {[v.get("arkimeNodes") for v in cl.values()]})')
+    check('Parliament outOfDate issues', set(oldnodes) == exp_old and len(oldnodes) == len(exp_old),
+          f'{len(oldnodes)} outOfDate issues == {len(exp_old)} older stats docs; current + outOfDate = {cur + len(oldnodes)} of {len(allstats)} nodes')
+    bps = sum(v.get('deltaBPS', 0) for v in cl.values())
+    check('Parliament deltaBPS', bps == exp_bps, f'sum over clusters {bps} == sum over all {len(allstats)} stats docs {exp_bps}')
+    for k, v in times.items():
+        log(f'  {k:40s} {v * 1000:8.0f} ms')
+    res['times'] = times
+    res['ok'] = ok
+    return res
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--es', default='http://localhost:9201')
@@ -378,6 +482,42 @@ def main():
                                        f'usersPrefix={a.prefix}_\nusersElasticsearch={a.es}\n')
             names.append(pname)
             res = measure_scale(url, purl, nodes, now)
+            # all nodes: one stock viewer per group of <= 1000 nodes + stock Parliament (docs/DEPLOY.md §4)
+            gdir = f'/var/tmp/ark-ux/{a.prefix}groups'
+            subprocess.run(['rm', '-rf', gdir])
+            t0 = time.time()
+            subprocess.run(vs + ['groups', 'auto', '--url', f'http://127.0.0.1:{a.port // 10 + 1}{{N}}', '--out', gdir], check=True)
+            res['groups script (s)'] = round(time.time() - t0, 2)
+            t0 = time.time()
+            subprocess.run(vs + ['groups', 'auto', '--url', f'http://127.0.0.1:{a.port // 10 + 1}{{N}}', '--out', gdir], check=True)
+            res['groups script re-run (s)'] = round(time.time() - t0, 2)
+            envs = sorted(f for f in os.listdir(gdir) if f.endswith('.env'))
+            assert 0 < len(envs) <= 10, envs
+            gviewers = []
+            for f in envs:
+                g = int(f[len('viewer-vg'):-len('.env')])
+                gname, gurl = start_viewer(a.es, a.prefix, (a.port // 10 + 1) * 10 + g, f'{gdir}/vg{g}', env_file=f'{gdir}/{f}')
+                names.append(gname)
+                gviewers.append((g, gurl))
+            outofdate = 1800  # synthetic "current" nodes are < 2 min old, the others >= 1 h
+            requests.post(f'{a.es}/{a.prefix}_parliament/_update/parliament?refresh=true',
+                          json={'doc': {'settings': {'general': {'outOfDate': outofdate, 'esQueryTimeout': 60}}}}).raise_for_status()
+            pproc, parl = start_parliament(a.es, a.prefix, a.port + 25, f'/var/tmp/ark-ux/{a.prefix}parliament')
+            try:
+                gres = measure_groups(a.es, a.prefix, gviewers, parl, nodes, outofdate)
+            finally:
+                pproc.send_signal(2)
+                pproc.wait(30)
+            # the main viewer still searches every node
+            t, j, _ = timed(url, '/api/sessions', {'date': 48, 'length': 50})
+            t2, j2, _ = timed(url, '/api/spiview', {'date': 48, 'spi': 'node:5000'})
+            nv = len(j2.get('spi', {}).get('node', {}).get('buckets', []))
+            sok = j.get('recordsFiltered') == 10 * len(nodes) and nv == len(nodes)
+            log(f'{"PASS" if sok else "FAIL"} main viewer sessions: recordsFiltered={j.get("recordsFiltered")} ({t * 1000:.0f} ms), '
+                f'spiview node values={nv} ({t2 * 1000:.0f} ms)')
+            gres['main viewer sessions all nodes'] = {'ok': sok, 'sessions_s': round(t, 3), 'spiview_s': round(t2, 3)}
+            res['groups'] = gres
+            res['ok'] &= gres['ok'] and sok
             res['ok'] &= check_writers(a.es, f'{a.prefix}rw', W)
         else:
             res = measure(url, nodes, now)

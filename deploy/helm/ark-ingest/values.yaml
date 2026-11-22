@@ -369,6 +369,17 @@ viewer:
     viewPort: 8005
   # -- Raw ini appended to the viewer config (e.g. [custom-views], [keks]).
   extraConfig: ""
+  # -- All nodes in Parliament and the Capture Stats retention column above 1000 nodes (docs/DEPLOY.md §4):
+  # one extra stock viewer per node group i (Deployment+Service <fullname>-viewer-vg<i>, same image,
+  # config and secret, env prefix=<prefix>vg<i>_ usersPrefix=<prefix> cronQueries=false, no shared FS).
+  # Run `scripts/viewer-scale.sh --es URL --prefix <prefix> groups <count> --url
+  # http://<fullname>-viewer-vg{N}.<namespace>.svc:<port>` to create the per-group aliases and the
+  # Parliament clusters (again after adding nodes). 0 = none.
+  nodeGroups:
+    count: 0
+    resources:
+      requests: { cpu: 50m, memory: 192Mi }
+      limits: { memory: 512Mi }
   resources:
     requests: { cpu: 100m, memory: 256Mi }
     limits: { memory: 1Gi }
