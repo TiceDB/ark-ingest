@@ -1,17 +1,21 @@
 #!/usr/bin/env python3
-"""Deterministic NetFlow v5 / v9 / IPFIX / sFlow v5 export generator for ark-ingest flow tests.
+"""Deterministic NetFlow v1 / v5 / v7 / v9 / IPFIX / sFlow v5 export generator for ark-ingest flow tests.
 
 Writes classic pcaps (Ethernet/IPv4/UDP, exporter -> collector) whose UDP payloads are export
 datagrams, plus a JSON ground truth of the flows they describe.
 
   flowgen.py OUTDIR [--flows N] [--seed S]
     OUTDIR/netflow5.pcap  exporter 192.0.2.1 -> 192.0.2.100:2055
+    OUTDIR/netflow1.pcap  exporter 192.0.2.5 -> :2055 (NetFlow v1)
+    OUTDIR/netflow7.pcap  exporter 192.0.2.6 -> :2055 (NetFlow v7, Catalyst)
     OUTDIR/netflow9.pcap  exporter 192.0.2.2 -> :2055 (templates, options template, IPv6, a data set
                           sent before its template on source id 2)
     OUTDIR/ipfix.pcap     exporter 192.0.2.3 -> :4739 (templates, options template w/ systemInitTime,
                           sysUpTime-relative times, varlen + enterprise fields, RFC 5103 biflow)
     OUTDIR/sflow.pcap     agent 192.0.2.4 -> :6343 (flow samples w/ raw Ethernet headers, expanded
-                          samples, sampled-IPv4 records, counter samples), sampling rate 100
+                          samples, sampled-IPv4/Ethernet records, extended switch/router/gateway/user/url/mpls/nat/
+                          VNI records, an unknown enterprise record, counter + host-sflow counter
+                          samples, enterprise samples), sampling rate 100
     OUTDIR/truth.json     the generated flows
 """
 import argparse
@@ -103,26 +107,39 @@ def v4_flows(flows):
     return [f for f in flows if not f['v6']]
 
 
-# ---------------------------------------------------------------------------- NetFlow v5
-def netflow5(flows, path):
+# ---------------------------------------------------------------------------- NetFlow v1 / v5 / v7
+def netflow5(flows, path, ver=5, exporter='192.0.2.1', sport=50001):
+    """v1: 16-byte header, 24 records max; v5: 24/48, 30 max; v7: 24/52 (Catalyst), 28 max."""
     pc = Pcap(path)
     up0 = 3_600_000  # router booted one hour before T0
     recs = v4_flows(flows)
     seq = 0
-    for i in range(0, len(recs), 30):
-        chunk = recs[i:i + 30]
+    per = {1: 24, 5: 30, 7: 28}[ver]
+    for i in range(0, len(recs), per):
+        chunk = recs[i:i + per]
         export_ms = max(f['last'] for f in chunk) + 1000
         uptime = up0 + export_ms - T0 * 1000
-        hdr = struct.pack('!HHIIIIBBH', 5, len(chunk), uptime, export_ms // 1000, (export_ms % 1000) * 1_000_000, seq, 0, 1, 0)
+        if ver == 1:
+            hdr = struct.pack('!HHIII', 1, len(chunk), uptime, export_ms // 1000, (export_ms % 1000) * 1_000_000)
+        elif ver == 5:
+            hdr = struct.pack('!HHIIIIBBH', 5, len(chunk), uptime, export_ms // 1000, (export_ms % 1000) * 1_000_000, seq, 0, 1, 0)
+        else:
+            hdr = struct.pack('!HHIIIII', 7, len(chunk), uptime, export_ms // 1000, (export_ms % 1000) * 1_000_000, seq, 0)
         body = b''
         for f in chunk:
             first = uptime - (export_ms - f['first'])
             last = uptime - (export_ms - f['last'])
-            body += struct.pack('!4s4s4sHHIIIIHHBBBBHHBBH', ip4(f['src']), ip4(f['dst']), ip4('192.0.2.254'), 1, 2,
-                                f['packets'], f['bytes'], first, last, f['sport'], f['dport'], 0, f['flags'],
-                                f['proto'], 0, 64512, 64513, 24, 24, 0)
+            common = struct.pack('!4s4s4sHHIIIIHH', ip4(f['src']), ip4(f['dst']), ip4('192.0.2.254'), 1, 2,
+                                 f['packets'], f['bytes'], first, last, f['sport'], f['dport'])
+            if ver == 1:
+                body += common + struct.pack('!HBBB7s', 0, f['proto'], 0, f['flags'], b'')
+            elif ver == 5:
+                body += common + struct.pack('!BBBBHHBBH', 0, f['flags'], f['proto'], 0, 64512, 64513, 24, 24, 0)
+            else:
+                body += common + struct.pack('!BBBBHHBBHI', 0, f['flags'], f['proto'], 0, 64512, 64513, 24, 24, 0,
+                                             0xc0000201)
         seq += len(chunk)
-        pc.udp(export_ms, '192.0.2.1', COLLECTOR, 50001, 2055, hdr + body)
+        pc.udp(export_ms, exporter, COLLECTOR, sport, 2055, hdr + body)
     pc.close()
 
 
@@ -286,43 +303,98 @@ def eth_frame(f):
     return frame, full
 
 
+def xdr_str(b):
+    return struct.pack('!I', len(b)) + b + b'\0' * ((4 - len(b) % 4) % 4)
+
+
+def xrec(fmt, body):
+    return struct.pack('!II', fmt, len(body)) + body
+
+
+def sflow_ext(k, f):
+    """Extended flow records for flow k (sFlow v5 + sflow.org structures) and what they should yield."""
+    recs, extra = [], {}
+    if k % 3 == 0:     # extended user
+        recs.append(xrec(1004, struct.pack('!I', 106) + xdr_str(b'user%d' % k) + struct.pack('!I', 106) + xdr_str(b'')))
+        extra['user'] = ['user%d' % k]
+    if k % 4 == 1:     # extended url (relative URL + Host)
+        recs.append(xrec(1005, struct.pack('!I', 1) + xdr_str(b'/p/%d?q=1' % k) + xdr_str(b'Host%d.Example' % k)))
+        extra['host'] = ['host%d.example' % k]
+        extra['uri'] = ['host%d.example/p/%d?q=1' % (k, k)]
+    if k % 5 == 2:     # VNI egress + ingress
+        recs.append(xrec(1029, struct.pack('!I', 5000 + k)))
+        recs.append(xrec(1030, struct.pack('!I', 5000 + k)))
+        extra['vni'] = [5000 + k]
+    if k % 7 == 0:     # router, gateway (AS path + communities), mpls, nat, nat port, decap: parsed, no field
+        recs.append(xrec(1002, struct.pack('!I4sII', 1, ip4('192.0.2.254'), 24, 16)))
+        recs.append(xrec(1003, struct.pack('!I4sIIII', 1, ip4('192.0.2.253'), 64512, 64513, 64514, 1)
+                         + struct.pack('!II', 2, 2) + struct.pack('!II', 64514, 64515)
+                         + struct.pack('!III', 2, 100, 200) + struct.pack('!I', 100)))
+        recs.append(xrec(1006, struct.pack('!I4s', 1, ip4('192.0.2.252')) + struct.pack('!III', 2, 16, 17)
+                         + struct.pack('!I', 0)))
+        recs.append(xrec(1007, struct.pack('!I4sI4s', 1, ip4('198.51.100.1'), 1, ip4('198.51.100.2'))))
+        recs.append(xrec(1020, struct.pack('!II', 1000, 2000)))
+        recs.append(xrec(1028, struct.pack('!I', 50)))
+    if k % 6 == 3:     # an enterprise record of an unknown vendor format: skipped, counted
+        recs.append(xrec((4413 << 12) | 7, b'\1\2\3\4\5\6\7\x08'))
+    return recs, extra
+
+
 def sflow(flows, path, rate=100):
     pc = Pcap(path)
     seq = 0
     samples = []  # (ts_ms, xdr sample)
     sseq = 0
+    unknown_records = 0
     for k, f in enumerate(flows):
         n = max(1, f['packets'] // 10)
+        ext, extra = sflow_ext(k, f)
+        if extra:
+            f['sflow_extra'] = extra
         for j in range(n):
             ts = f['first'] + (f['last'] - f['first']) * j // max(1, n)
             frame, full = eth_frame(f)
             hdr = frame[:128]
             sseq += 1
+            recs = []
             if k == 4 and j == 0:
-                # sampled IPv4 record (format 3) instead of a raw header
-                rec = struct.pack('!II', 3, 32) + struct.pack('!II4s4sIIII', full - 14, f['proto'], ip4(f['src']), ip4(f['dst']),
-                                                                0x08, 0, 0, 0)
+                # sampled IPv4 record (format 3) instead of a raw header, plus sampled Ethernet (format 2)
+                recs.append(struct.pack('!II', 3, 32) + struct.pack('!II4s4sIIII', full - 14, f['proto'], ip4(f['src']),
+                                                                      ip4(f['dst']), 0, 0, 0, 0))
+                recs.append(xrec(2, struct.pack('!I6sxx6sxxI', full, frame[6:12], frame[0:6], 0x0800)))
             else:
                 pad = b'\0' * ((4 - len(hdr) % 4) % 4)
                 raw = struct.pack('!IIII', 1, full + 4, 4, len(hdr)) + hdr + pad   # FCS counted, stripped=4
-                rec = struct.pack('!II', 1, len(raw)) + raw
-            sw = struct.pack('!II', 1001, 16) + struct.pack('!IIII', 0, 0, 0, 0)
+                recs.append(struct.pack('!II', 1, len(raw)) + raw)
+            recs.append(struct.pack('!II', 1001, 16) + struct.pack('!IIII', 0, 0, 0, 0))
+            recs += ext
+            unknown_records += sum(1 for r in ext if struct.unpack('!I', r[:4])[0] >> 12)
+            rb = b''.join(recs)
             if k % 2:
-                body = struct.pack('!IIIIIIIIIII', sseq, 0, 3, rate, sseq * rate, 0, 0, 1, 0, 2, 2) + rec + sw
+                body = struct.pack('!IIIIIIIIIII', sseq, 0, 3, rate, sseq * rate, 0, 0, 1, 0, 2, len(recs)) + rb
                 samples.append((ts, struct.pack('!II', 3, len(body)) + body))
             else:
-                body = struct.pack('!IIIIIIII', sseq, 3, rate, sseq * rate, 0, 1, 2, 2) + rec + sw
+                body = struct.pack('!IIIIIIII', sseq, 3, rate, sseq * rate, 0, 1, 2, len(recs)) + rb
                 samples.append((ts, struct.pack('!II', 1, len(body)) + body))
     samples.sort(key=lambda x: x[0])
+    unknown_samples = 0
     for i in range(0, len(samples), 8):
         chunk = samples[i:i + 8]
         ts = chunk[-1][0] + 50
+        # generic interface counters + a host-sflow counter sample (host cpu 2003): counted, ignored
         counters = struct.pack('!II', 2, 12 + 8 + 4) + struct.pack('!III', seq, 3, 1) + struct.pack('!II', 1, 4) + b'\0\0\0\1'
-        body = b''.join(s for _, s in chunk) + counters
-        h = struct.pack('!II4sIIII', 5, 1, ip4('192.0.2.4'), 0, seq, 3_600_000 + ts - T0 * 1000, len(chunk) + 1)
+        host = struct.pack('!III', seq, 0x02000001, 1) + struct.pack('!II', 2003, 8) + b'\0' * 8
+        counters += struct.pack('!II', 4, len(host)) + host
+        extra = []
+        if (i // 8) % 10 == 0:   # an enterprise sample type (e.g. a vendor extension): skipped, counted
+            extra.append(struct.pack('!II', (9 << 12) | 1, 8) + b'\0' * 8)
+            unknown_samples += 1
+        body = b''.join(s for _, s in chunk) + counters + b''.join(extra)
+        h = struct.pack('!II4sIIII', 5, 1, ip4('192.0.2.4'), 0, seq, 3_600_000 + ts - T0 * 1000, len(chunk) + 2 + len(extra))
         seq += 1
         pc.udp(ts, '192.0.2.4', COLLECTOR, 50004, 6343, h + body)
     pc.close()
+    return {'sflow_unknown_records': unknown_records, 'sflow_unknown_samples': unknown_samples}
 
 
 def main():
@@ -335,11 +407,13 @@ def main():
     os.makedirs(a.outdir, exist_ok=True)
     flows = make_flows(a.flows, a.seed)
     netflow5(flows, f'{a.outdir}/netflow5.pcap')
+    netflow5(flows, f'{a.outdir}/netflow1.pcap', ver=1, exporter='192.0.2.5', sport=50005)
+    netflow5(flows, f'{a.outdir}/netflow7.pcap', ver=7, exporter='192.0.2.6', sport=50006)
     orphan = netflow9(flows, f'{a.outdir}/netflow9.pcap')
     ipfix(flows, f'{a.outdir}/ipfix.pcap')
-    sflow(flows, f'{a.outdir}/sflow.pcap')
+    sfstats = sflow(flows, f'{a.outdir}/sflow.pcap')
     with open(f'{a.outdir}/truth.json', 'w') as f:
-        json.dump({'flows': flows, 'netflow9_orphans': orphan}, f, indent=0)
+        json.dump({'flows': flows, 'netflow9_orphans': orphan, 'stats': {'sflow': sfstats}}, f, indent=0)
     print(f'{len(flows)} unidirectional flows -> {a.outdir}')
 
 
