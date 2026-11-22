@@ -216,7 +216,10 @@ fn packet_process(cfg: &Config, s: &mut Session, p: &Packet) {
         return;
     }
     if s.have_tcp_session && s.tcp.flag_cnt[F::SYN_ACK] == 0 && s.tcp.tcp_seq[dir] == 0 {
-        s.add_tag("no-syn-ack");
+        // dev7: a session started by sync_no_syn didn't see a syn either
+        if !crate::config::arkime7() || s.syn_set != 0 {
+            s.add_tag("no-syn-ack");
+        }
         s.tcp.tcp_seq[dir] = seq;
     }
     if s.tcp.segs.len() as u32 > cfg.max_tcp_ooo {
@@ -293,6 +296,23 @@ fn packet_process(cfg: &Config, s: &mut Session, p: &Packet) {
             s.out_of_order |= 1 << dir;
         }
     }
+    // dev7: without a syn or syn-ack nothing drains, so only hold enough to catch a reordered handshake
+    if crate::config::arkime7() && !s.have_tcp_session && s.tcp.segs.len() as u32 > cfg.max_tcp_ooo / 8 {
+        sync_no_syn(s);
+    }
+}
+
+/// dev7 tcp_sync_no_syn: never saw the handshake, start each direction at its lowest queued seq.
+fn sync_no_syn(s: &mut Session) {
+    let mut have = 0u8;
+    for i in 0..s.tcp.segs.len() {
+        let (w, seq) = (s.tcp.segs[i].dir as usize, s.tcp.segs[i].seq);
+        if have & (1 << w) == 0 || d(s.tcp.tcp_seq[w], seq) < 0 {
+            s.tcp.tcp_seq[w] = seq;
+            have |= 1 << w;
+        }
+    }
+    s.have_tcp_session = true;
 }
 
 /// `tcp_packet_finish`: deliver in-order data to classifiers and parsers.
@@ -343,7 +363,10 @@ pub fn process(cfg: &Config, s: &mut Session, p: &Packet) {
 
 /// `tcp_session_free` (sFree): flush a lone pushed segment through the parsers.
 pub fn session_free(s: &mut Session) {
-    if s.tcp.segs.len() == 1 && s.tcp.flag_cnt[F::PSH] == 1 {
+    if crate::config::arkime7() && !s.have_tcp_session && !s.tcp.segs.is_empty() {
+        sync_no_syn(s);
+        packet_finish(s);
+    } else if s.tcp.segs.len() == 1 && s.tcp.flag_cnt[F::PSH] == 1 {
         let seg = s.tcp.segs[0].clone();
         let which = seg.dir as usize;
         classify_tcp(s, &seg.data, which);

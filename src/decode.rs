@@ -1242,6 +1242,13 @@ impl Decoder {
         if len < min {
             return Rc::Corrupt;
         }
+        // dev7: the layer 2 protocols need the src/dst MACs for the session id
+        if matches!(mp, MProto::Lldp | MProto::Xid | MProto::Esis | MProto::Isis)
+            && crate::config::arkime7()
+            && (p.m.pktlen as i32) - (p.m.ether_offset as i32) < 12
+        {
+            return Rc::Corrupt;
+        }
         p.m.payload_offset = off as u16;
         p.m.payload_len = len.max(0) as u16;
         p.m.mprotocol = mp;

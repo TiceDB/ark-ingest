@@ -731,7 +731,7 @@ impl Shard {
     }
 
     fn find_or_create(&mut self, mp: MProto, id: SessionId, created: u64) -> (u32, bool) {
-        let fp = session_fp(mp.ses(), &id);
+        let fp = session_fp(mp, &id);
         if let Some(i) = self.lookup(&fp) {
             if !self.slab.get(i).has(F_CLOSING) {
                 let m = self.slab.get(i).mprotocol;
