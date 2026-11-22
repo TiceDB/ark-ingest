@@ -24,13 +24,7 @@ pub struct Interface {
 }
 
 fn row_to_iface(r: &tokio_postgres::Row) -> Interface {
-    Interface {
-        id: r.get("id"),
-        node_name: r.get("node_name"),
-        class: r.get("class"),
-        group_no: r.get("group_no"),
-        deleting: r.get("deleting"),
-    }
+    Interface { id: r.get("id"), node_name: r.get("node_name"), class: r.get("class"), group_no: r.get("group_no"), deleting: r.get("deleting") }
 }
 
 /// Return the interface, creating it (plus its stream row and group assignment) if needed.
@@ -62,11 +56,7 @@ pub async fn ensure(tx: &Transaction<'_>, cfg: &Config, id: &str) -> Result<Inte
     )
     .await?;
     tx.execute("INSERT INTO streams (interface_id) VALUES ($1)", &[&id]).await?;
-    let group_no = if cfg.index_mode == IndexMode::Grouped {
-        Some(assign_group(tx, cfg, id, bpd, "initial").await?)
-    } else {
-        None
-    };
+    let group_no = if cfg.index_mode == IndexMode::Grouped { Some(assign_group(tx, cfg, id, bpd, "initial").await?) } else { None };
     tracing::info!(interface = id, node = %node, class = %class, ?group_no, "new interface");
     Ok(Interface { id: id.to_string(), node_name: node, class, group_no, deleting: false })
 }
@@ -86,11 +76,7 @@ async fn group_loads(tx: &Transaction<'_>, exclude: Option<&str>) -> Result<BTre
 /// Best-fit bin packing: the fullest group that still has room; else a new group; else the least
 /// loaded group when `maxGroups` is reached.
 pub fn pick_group(loads: &BTreeMap<i32, i64>, need: i64, target: i64, max_groups: u32) -> i32 {
-    let fit = loads
-        .iter()
-        .filter(|(_, l)| **l + need <= target)
-        .max_by_key(|(g, l)| (**l, -**g))
-        .map(|(g, _)| *g);
+    let fit = loads.iter().filter(|(_, l)| **l + need <= target).max_by_key(|(g, l)| (**l, -**g)).map(|(g, _)| *g);
     if let Some(g) = fit {
         return g;
     }
@@ -105,18 +91,9 @@ pub fn pick_group(loads: &BTreeMap<i32, i64>, need: i64, target: i64, max_groups
 }
 
 async fn set_group(tx: &Transaction<'_>, id: &str, group: i32, reason: &str) -> Result<()> {
-    tx.execute(
-        "UPDATE interface_groups SET valid_to = now() WHERE interface_id = $1 AND valid_to IS NULL",
-        &[&id],
-    )
-    .await?;
-    tx.execute(
-        "INSERT INTO interface_groups (interface_id, group_no, reason) VALUES ($1, $2, $3)",
-        &[&id, &group, &reason],
-    )
-    .await?;
-    tx.execute("UPDATE interfaces SET group_no = $2, updated_at = now() WHERE id = $1", &[&id, &group])
-        .await?;
+    tx.execute("UPDATE interface_groups SET valid_to = now() WHERE interface_id = $1 AND valid_to IS NULL", &[&id]).await?;
+    tx.execute("INSERT INTO interface_groups (interface_id, group_no, reason) VALUES ($1, $2, $3)", &[&id, &group, &reason]).await?;
+    tx.execute("UPDATE interfaces SET group_no = $2, updated_at = now() WHERE id = $1", &[&id, &group]).await?;
     Ok(())
 }
 
@@ -198,14 +175,9 @@ pub async fn rebalance(st: &AppState) -> Result<Vec<Value>> {
             None => unassigned.push((id, b)),
         }
     }
-    let mut loads: BTreeMap<i32, i64> =
-        members.iter().map(|(g, m)| (*g, m.iter().map(|x| x.1).sum())).collect();
-    let blocked: Vec<i32> = tx
-        .query("SELECT DISTINCT group_no FROM interfaces WHERE deleting AND group_no IS NOT NULL", &[])
-        .await?
-        .iter()
-        .map(|r| r.get(0))
-        .collect();
+    let mut loads: BTreeMap<i32, i64> = members.iter().map(|(g, m)| (*g, m.iter().map(|x| x.1).sum())).collect();
+    let blocked: Vec<i32> =
+        tx.query("SELECT DISTINCT group_no FROM interfaces WHERE deleting AND group_no IS NOT NULL", &[]).await?.iter().map(|r| r.get(0)).collect();
     let mut to_move = unassigned;
     for (g, m) in &members {
         if blocked.contains(g) {

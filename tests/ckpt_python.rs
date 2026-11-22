@@ -108,8 +108,17 @@ fn run(files: &[Vec<u8>], ck: bool, extra: &str) -> (Vec<String>, u64) {
 #[test]
 fn python_state_survives_checkpoints_and_spill() {
     let pcaps = [
-        "dns-udp", "nbns", "SNMPv2c_get_requests", "wireshark-dhcpv6", "http-301-get", "http-content-gzip", "smtp-data-250",
-        "pop3-tag", "ftp", "aerospike", "v6-http",
+        "dns-udp",
+        "nbns",
+        "SNMPv2c_get_requests",
+        "wireshark-dhcpv6",
+        "http-301-get",
+        "http-content-gzip",
+        "smtp-data-250",
+        "pop3-tag",
+        "ftp",
+        "aerospike",
+        "v6-http",
     ];
     let mut carried = 0;
     for name in pcaps {

@@ -6,16 +6,16 @@
 //! always-resident stub (fingerprint, queue links, timeout bookkeeping) plus the session body, which is
 //! either in RAM (`Box<Session>`) or spilled to the shard's spill file.
 
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use crate::config::Config;
 use crate::corefields::core;
 use crate::db::{self, Doc};
 use crate::decode::{DLT_EN10MB, DLT_ETHERNET_MPACKET};
 use crate::packet::*;
-use crate::session::{create_session_id, session_fp, RootId, Session, SessionId, TimeVal, NIL};
+use crate::session::{NIL, RootId, Session, SessionId, TimeVal, create_session_id, session_fp};
 use crate::{sctp, tcp};
 
 mod ckpt;

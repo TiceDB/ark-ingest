@@ -6,7 +6,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 
 use crate::config::{Config, KeyFile};
 use crate::fieldops::{self, FieldOps};
-use crate::geo::{geo, GeoInfo};
+use crate::geo::{GeoInfo, geo};
 use crate::iptrie::IpTrie;
 use crate::session::Session;
 
@@ -49,7 +49,8 @@ fn parse_override(entries: Vec<(String, Vec<String>)>, t: &mut IpTrie<IpInfo>) -
         for v in values {
             if let Some(a) = v.strip_prefix("asn:") {
                 // ^AS\d+ .+
-                let ok = a.starts_with("AS") && a[2..].find(' ').is_some_and(|sp| sp > 0 && a[2..2 + sp].bytes().all(|c| c.is_ascii_digit()) && a.len() > 2 + sp + 1);
+                let ok = a.starts_with("AS")
+                    && a[2..].find(' ').is_some_and(|sp| sp > 0 && a[2..2 + sp].bytes().all(|c| c.is_ascii_digit()) && a.len() > 2 + sp + 1);
                 if !ok {
                     return Err(format!("Value for override-ips doesn't match ASN format of /^AS\\d+ .+/ '{a}'"));
                 }

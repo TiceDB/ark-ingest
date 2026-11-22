@@ -114,11 +114,7 @@ fn serve(s: TcpStream, h: &Handler, reqs: &Mutex<Vec<Req>>, n: &AtomicUsize) {
         }
     };
     let mut s = s;
-    let _ = write!(
-        s,
-        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
-        text.len()
-    );
+    let _ = write!(s, "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len());
 }
 
 /// Bulk reply with one status per item.
@@ -160,13 +156,7 @@ fn cfg(url: &str, name: &str) -> EsConfig {
 }
 
 fn op(id: &str, tag: u64) -> Op {
-    Op {
-        action: Action::Create,
-        index: "idx".into(),
-        id: Some(id.into()),
-        body: format!(r#"{{"v":"{id}"}}"#).into_bytes(),
-        tag,
-    }
+    Op { action: Action::Create, index: "idx".into(), id: Some(id.into()), body: format!(r#"{{"v":"{id}"}}"#).into_bytes(), tag }
 }
 
 fn read_dead(dir: &PathBuf) -> Vec<serde_json::Value> {
@@ -246,20 +236,13 @@ fn mapping_error_goes_to_dead_letter_and_tag_acks() {
 
 #[test]
 fn whole_413_splits_in_half() {
-    let es = FakeEs::start(|req, _| {
-        if req.bulk_ids().len() > 3 { Reply::Http(413, String::new()) } else { all_ok(req) }
-    });
+    let es = FakeEs::start(|req, _| if req.bulk_ids().len() > 3 { Reply::Http(413, String::new()) } else { all_ok(req) });
     let sink = EsSink::new(cfg(&es.url, "split")).unwrap();
     for i in 0..10 {
         sink.submit(op(&i.to_string(), 0));
     }
     let st = sink.finish();
-    let mut got: Vec<String> = es
-        .reqs()
-        .iter()
-        .filter(|r| r.bulk_ids().len() <= 3)
-        .flat_map(|r| r.bulk_ids().into_iter().map(|x| x.1))
-        .collect();
+    let mut got: Vec<String> = es.reqs().iter().filter(|r| r.bulk_ids().len() <= 3).flat_map(|r| r.bulk_ids().into_iter().map(|x| x.1)).collect();
     got.sort();
     let mut want: Vec<String> = (0..10).map(|i| i.to_string()).collect();
     want.sort();
@@ -307,9 +290,7 @@ fn transport_errors_and_5xx_are_retried() {
 
 #[test]
 fn request_timeout_is_retried() {
-    let es = FakeEs::start(|req, i| {
-        if i == 0 { Reply::Delay(Duration::from_millis(1500), 200, bulk_reply(&[201])) } else { all_ok(req) }
-    });
+    let es = FakeEs::start(|req, i| if i == 0 { Reply::Delay(Duration::from_millis(1500), 200, bulk_reply(&[201])) } else { all_ok(req) });
     let c = EsConfig { request_timeout: Duration::from_millis(300), ..cfg(&es.url, "timeout") };
     let sink = EsSink::new(c).unwrap();
     sink.submit(op("x", 0));
@@ -337,12 +318,7 @@ fn bounded_retries_dead_letter() {
 #[test]
 fn back_pressure_gzip_and_ack_callback() {
     let es = FakeEs::start(|req, _| Reply::Delay(Duration::from_millis(2), 200, bulk_reply(&vec![201; req.bulk_ids().len()])));
-    let c = EsConfig {
-        bulk_target_bytes: 2000,
-        in_flight_budget_bytes: 6000,
-        max_in_flight_bulks: 3,
-        ..cfg(&es.url, "bp")
-    };
+    let c = EsConfig { bulk_target_bytes: 2000, in_flight_budget_bytes: 6000, max_in_flight_bulks: 3, ..cfg(&es.url, "bp") };
     let sink = EsSink::new(c).unwrap();
     let acked = Arc::new(Mutex::new(Vec::new()));
     let a2 = acked.clone();
@@ -392,22 +368,13 @@ fn action_lines_and_update() {
         if i == 0 { Reply::Http(200, bulk_reply(&vec![409; n])) } else { all_ok(req) }
     });
     let sink = EsSink::new(cfg(&es.url, "update")).unwrap();
-    sink.submit(Op {
-        action: Action::Update,
-        index: "we\"ird".into(),
-        id: Some("i\\d".into()),
-        body: br#"{"doc":{"a":1}}"#.to_vec(),
-        tag: 0,
-    });
+    sink.submit(Op { action: Action::Update, index: "we\"ird".into(), id: Some("i\\d".into()), body: br#"{"doc":{"a":1}}"#.to_vec(), tag: 0 });
     sink.submit(Op { action: Action::Index, index: "x".into(), id: None, body: b"{}".to_vec(), tag: 0 });
     let st = sink.finish();
     assert_eq!((st.docs_ok, st.retried_items), (1, 1)); // the index op 409 -> dead
     assert_eq!(st.dead_lettered, 1);
     let body = String::from_utf8(es.reqs()[0].body.clone()).unwrap();
-    assert_eq!(
-        body,
-        "{\"update\":{\"_id\":\"i\\\\d\",\"_index\":\"we\\\"ird\"}}\n{\"doc\":{\"a\":1}}\n{\"index\":{\"_index\":\"x\"}}\n{}\n"
-    );
+    assert_eq!(body, "{\"update\":{\"_id\":\"i\\\\d\",\"_index\":\"we\\\"ird\"}}\n{\"doc\":{\"a\":1}}\n{\"index\":{\"_index\":\"x\"}}\n{}\n");
 }
 
 #[test]

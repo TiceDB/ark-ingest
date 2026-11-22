@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use crate::field::{self, flags, FieldId, FieldType, FieldVal};
+use crate::field::{self, FieldId, FieldType, FieldVal, flags};
 use crate::packet::SesType;
 use crate::session::Session;
 
@@ -153,18 +153,8 @@ impl Internal {
     }
 }
 
-const TCPFLAG_NAMES: [(&str, usize); 10] = [
-    ("syn", 0),
-    ("syn-ack", 1),
-    ("ack", 2),
-    ("psh", 3),
-    ("rst", 5),
-    ("fin", 4),
-    ("urg", 6),
-    ("ece", 7),
-    ("cwr", 8),
-    ("ae", 9),
-];
+const TCPFLAG_NAMES: [(&str, usize); 10] =
+    [("syn", 0), ("syn-ack", 1), ("ack", 2), ("psh", 3), ("rst", 5), ("fin", 4), ("urg", 6), ("ece", 7), ("cwr", 8), ("ae", 9)];
 
 /// `arkime_field_by_exp_ignore_error` including specials, internals and `.cnt` fields.
 pub fn resolve(exp: &str) -> Option<Target> {
@@ -196,9 +186,7 @@ pub fn resolve(exp: &str) -> Option<Target> {
         "databytes.dst" => Some(Internal::DatabytesDst),
         "communityId" => Some(Internal::CommunityId),
         "ip.dst:port" | "dst.ip:port" => Some(Internal::DstIpPort),
-        _ if EXT.read().unwrap().iter().any(|x| x.0 == exp) => {
-            EXT.read().unwrap().iter().position(|x| x.0 == exp).map(|i| Internal::Ext(i as u16))
-        }
+        _ if EXT.read().unwrap().iter().any(|x| x.0 == exp) => EXT.read().unwrap().iter().position(|x| x.0 == exp).map(|i| Internal::Ext(i as u16)),
         _ => exp.strip_prefix("tcpflags.").and_then(|f| TCPFLAG_NAMES.iter().find(|x| x.0 == f)).map(|x| Internal::TcpFlag(x.1)),
     };
     if let Some(it) = it {
@@ -377,30 +365,28 @@ impl FieldOps {
         let vs = String::from_utf8_lossy(value);
         let mut op = FieldOp { target, set: SetMode::Set, int: 0, f: 0.0, s: Vec::new() };
         match target {
-            Target::Special(sp) => {
-                match sp {
-                    Special::StopSpi | Special::StopYara => {
-                        int_parse(&mut op, &vs);
-                        op.int = op.int.clamp(0, 1);
-                    }
-                    Special::StopPcap => {
-                        int_parse(&mut op, &vs);
-                        op.int = op.int.clamp(0, 0xffff);
-                    }
-                    Special::MinSave => {
-                        int_parse(&mut op, &vs);
-                        op.int = op.int.clamp(0, 0xff);
-                    }
-                    Special::DropSrc | Special::DropDst | Special::DropSession => {
-                        op.int = atoi(&vs).max(0);
-                    }
-                    Special::CloseNow | Special::FlipSrcDst => op.int = 1,
-                    Special::MaxPackets => {
-                        int_parse(&mut op, &vs);
-                        op.int = op.int.clamp(1, 0xffff);
-                    }
+            Target::Special(sp) => match sp {
+                Special::StopSpi | Special::StopYara => {
+                    int_parse(&mut op, &vs);
+                    op.int = op.int.clamp(0, 1);
                 }
-            }
+                Special::StopPcap => {
+                    int_parse(&mut op, &vs);
+                    op.int = op.int.clamp(0, 0xffff);
+                }
+                Special::MinSave => {
+                    int_parse(&mut op, &vs);
+                    op.int = op.int.clamp(0, 0xff);
+                }
+                Special::DropSrc | Special::DropDst | Special::DropSession => {
+                    op.int = atoi(&vs).max(0);
+                }
+                Special::CloseNow | Special::FlipSrcDst => op.int = 1,
+                Special::MaxPackets => {
+                    int_parse(&mut op, &vs);
+                    op.int = op.int.clamp(1, 0xffff);
+                }
+            },
             Target::Internal(_) | Target::Count(_) => {
                 println!("WARNING - not allowed to set {vs}");
                 return;
@@ -415,12 +401,7 @@ impl FieldOps {
                     FieldType::Int => int_parse(&mut op, &vs),
                     FieldType::IntHash | FieldType::IntGHash | FieldType::IntArray => op.int = atoi(&vs),
                     FieldType::FloatGHash | FieldType::Float | FieldType::FloatArray => op.f = atof(&vs),
-                    FieldType::Str
-                    | FieldType::StrArray
-                    | FieldType::StrHash
-                    | FieldType::StrGHash
-                    | FieldType::Ip
-                    | FieldType::IpGHash => {
+                    FieldType::Str | FieldType::StrArray | FieldType::StrHash | FieldType::StrGHash | FieldType::Ip | FieldType::IpGHash => {
                         let v = field::c_strndup(value);
                         op.s = if self.copy {
                             let utf8 = info.flags & flags::FORCE_UTF8 != 0 && std::str::from_utf8(&v).is_ok();

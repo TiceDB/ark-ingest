@@ -11,12 +11,8 @@ use serde_json::{Value, json};
 use std::time::Duration;
 
 const ES: common::EsUrl = common::EsUrl;
-const SESS: &[&str] = &[
-    "coordtestg_g001_sessions3-251120",
-    "coordtestg_g001_sessions3-251121",
-    "coordtestg_g002_sessions3-251120",
-    "coordtestg_sessions3-251119",
-];
+const SESS: &[&str] =
+    &["coordtestg_g001_sessions3-251120", "coordtestg_g001_sessions3-251121", "coordtestg_g002_sessions3-251120", "coordtestg_sessions3-251119"];
 const AUX: &[&str] = &["coordtestg_files", "coordtestg_sequence", "coordtestg_stats", "coordtestg_dstats"];
 
 async fn cleanup(c: &reqwest::Client) {

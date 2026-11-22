@@ -24,8 +24,7 @@ const fn rank_table() -> [u8; 256] {
 static RANK: [u8; 256] = rank_table();
 
 /// Streaming state for `g_base64_decode_step` (`gint state`, `guint save`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct B64State {
     pub state: i32,
     pub save: u32,
@@ -67,7 +66,6 @@ pub fn base64_decode_step_state(input: &[u8], out: &mut Vec<u8>, st: &mut B64Sta
     st.state = if last[0] == b'=' { -i } else { i };
     out.len() - start
 }
-
 
 /// `g_utf8_validate(s, len, NULL)` with an explicit length: embedded NULs are invalid,
 /// surrogates / > U+10FFFF / overlong forms are invalid.
@@ -249,8 +247,8 @@ pub fn ascii_strdown(s: &[u8]) -> Vec<u8> {
 
 /// glibc iconv CP1252 high half (0x80..=0x9f); 0 = undefined byte (conversion error).
 const CP1252_80: [u16; 32] = [
-    0x20ac, 0, 0x201a, 0x0192, 0x201e, 0x2026, 0x2020, 0x2021, 0x02c6, 0x2030, 0x0160, 0x2039, 0x0152, 0, 0x017d, 0, 0,
-    0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014, 0x02dc, 0x2122, 0x0161, 0x203a, 0x0153, 0, 0x017e, 0x0178,
+    0x20ac, 0, 0x201a, 0x0192, 0x201e, 0x2026, 0x2020, 0x2021, 0x02c6, 0x2030, 0x0160, 0x2039, 0x0152, 0, 0x017d, 0, 0, 0x2018, 0x2019, 0x201c,
+    0x201d, 0x2022, 0x2013, 0x2014, 0x02dc, 0x2122, 0x0161, 0x203a, 0x0153, 0, 0x017e, 0x0178,
 ];
 
 /// `g_convert(input, len, "utf-8", charset, ..)`. Returns None where glib reports an error
@@ -293,7 +291,6 @@ pub fn convert_to_utf8(input: &[u8], charset: &str) -> Option<Vec<u8>> {
     let s = enc.decode_without_bom_handling_and_without_replacement(input)?;
     Some(s.into_owned().into_bytes())
 }
-
 
 /// glibc `inet_ntop(AF_INET6, ..)` (RFC 4291 zero compression, `::a.b.c.d` for v4-compatible/mapped).
 pub fn inet_ntop6(a: &[u8; 16]) -> String {

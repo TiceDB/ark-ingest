@@ -18,10 +18,7 @@ mod reader;
 mod writer;
 
 pub use crypto::{DekEncoding, EncryptionInfo, Kek, KeyMaterial};
-pub use filesdoc::{arkime_file_name, files_close_update, files_doc, files_doc_id, FileDocParams};
-pub use packetpos::{decode_packet_pos, PacketPosEncoder, PacketPosError, PacketPosMode};
+pub use filesdoc::{FileDocParams, arkime_file_name, files_close_update, files_doc, files_doc_id};
+pub use packetpos::{PacketPosEncoder, PacketPosError, PacketPosMode, decode_packet_pos};
 pub use reader::PcapReader;
-pub use writer::{
-    Compression, Encryption, FileMeta, FileStats, PacketWrite, PcapWriter, WriterOptions,
-    DEFAULT_BLOCK_SIZE, MAX_RECORD_CAPLEN,
-};
+pub use writer::{Compression, DEFAULT_BLOCK_SIZE, Encryption, FileMeta, FileStats, MAX_RECORD_CAPLEN, PacketWrite, PcapWriter, WriterOptions};

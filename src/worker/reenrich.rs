@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 
 use super::coord::Coordinator;
 use crate::config::Config;
@@ -23,7 +23,7 @@ use crate::esout::{EsClient, EsOptions};
 use crate::field::{self, FieldType};
 use crate::fieldops::FieldOps;
 use crate::packet::MProto;
-use crate::session::{Session, SessionId, SESSIONID_LEN};
+use crate::session::{SESSIONID_LEN, Session, SessionId};
 
 fn usage() -> ! {
     eprintln!(
@@ -111,7 +111,17 @@ fn print_lookups(cfg_path: &str, doc: &str) -> i32 {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run(cfg_path: &str, coord_url: &str, worker_id: &str, job: Option<i64>, iface: Option<String>, max_attempts: i64, batch: i64, sweep: bool, overrides: &[String]) -> Result<Value, String> {
+fn run(
+    cfg_path: &str,
+    coord_url: &str,
+    worker_id: &str,
+    job: Option<i64>,
+    iface: Option<String>,
+    max_attempts: i64,
+    batch: i64,
+    sweep: bool,
+    overrides: &[String],
+) -> Result<Value, String> {
     let mut text = std::fs::read_to_string(cfg_path).map_err(|e| format!("{cfg_path}: {e}"))?;
     if !overrides.is_empty() {
         text.push_str("\n[default]\n");
@@ -211,7 +221,9 @@ fn sweep_es(es: &EsClient, coord: &Coordinator, wise: &crate::wise::Wise, iface:
         }
         for (ifid, items) in by_if {
             n += items.len();
-            coord.post_json("/v1/wise_retry", &json!({"interface": ifid, "items": items, "keep_done": true}), Duration::from_secs(120)).map_err(|e| e.to_string())?;
+            coord
+                .post_json("/v1/wise_retry", &json!({"interface": ifid, "items": items, "keep_done": true}), Duration::from_secs(120))
+                .map_err(|e| e.to_string())?;
         }
         q["search_after"] = hits.last().unwrap()["sort"].clone();
     }
@@ -334,7 +346,9 @@ fn merge(src: &Value, add: &Value, fields: &[usize]) -> (Map<String, Value>, usi
             None => src.as_object().cloned().unwrap_or_default(),
         };
         let mut upd: Map<String, Value> = Map::new();
-        let get = |key: &str, upd: &Map<String, Value>| upd.get(key).cloned().or_else(|| if g.is_none() { partial.get(key).cloned() } else { None }).or_else(|| cur_obj.get(key).cloned());
+        let get = |key: &str, upd: &Map<String, Value>| {
+            upd.get(key).cloned().or_else(|| if g.is_none() { partial.get(key).cloned() } else { None }).or_else(|| cur_obj.get(key).cloned())
+        };
         let base = &k[..k.len().saturating_sub(2)];
         match info.ftype {
             FieldType::IpGHash => {
@@ -422,7 +436,14 @@ fn merge(src: &Value, add: &Value, fields: &[usize]) -> (Map<String, Value>, usi
     (partial, changed)
 }
 
-fn apply_one(cfg: &Config, es: &EsClient, row: &Value, got: &Value, items: &[(usize, Option<String>)], ops: &[Arc<FieldOps>]) -> Result<usize, String> {
+fn apply_one(
+    cfg: &Config,
+    es: &EsClient,
+    row: &Value,
+    got: &Value,
+    items: &[(usize, Option<String>)],
+    ops: &[Arc<FieldOps>],
+) -> Result<usize, String> {
     let (add, fields) = enrichment_doc(cfg, items, ops);
     let mut cur = got.clone();
     for _attempt in 0..5 {
@@ -459,7 +480,11 @@ fn apply_one(cfg: &Config, es: &EsClient, row: &Value, got: &Value, items: &[(us
             409 => {
                 let g = es
                     .sink
-                    .request_json("GET", &format!("/{}/_doc/{}", row["doc_index"].as_str().unwrap_or_default(), enc(row["doc_id"].as_str().unwrap_or_default())), None)
+                    .request_json(
+                        "GET",
+                        &format!("/{}/_doc/{}", row["doc_index"].as_str().unwrap_or_default(), enc(row["doc_id"].as_str().unwrap_or_default())),
+                        None,
+                    )
                     .map_err(|e| e.to_string())?;
                 if g.status != 200 {
                     return Err(format!("re-read after conflict: HTTP {}", g.status));

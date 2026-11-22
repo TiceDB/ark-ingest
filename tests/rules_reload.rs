@@ -9,7 +9,9 @@ use std::time::{Duration, Instant, SystemTime};
 const PCAP: &str = "/home/ubuntu/arkime/tests/pcap/dns-udp.pcap";
 
 fn rules(tag: &str) -> String {
-    format!("---\nversion: 1\nrules:\n  - name: \"reload\"\n    when: \"beforeFinalSave\"\n    fields:\n      protocols:\n        - udp\n    ops:\n      tags: \"{tag}\"\n")
+    format!(
+        "---\nversion: 1\nrules:\n  - name: \"reload\"\n    when: \"beforeFinalSave\"\n    fields:\n      protocols:\n        - udp\n    ops:\n      tags: \"{tag}\"\n"
+    )
 }
 
 /// Write `text` and push the mtime forward (the monitor compares mtimes).

@@ -1,7 +1,9 @@
 //! Session state (capture/session.c, arkime.h ArkimeSession_t) and the field add API used by parsers.
 
 use crate::config::{Config, SessionIdTracking};
-use crate::field::{self, flags, c_strndup, Field, FieldId, FieldObject, FieldRc, FieldType, FieldVal, InternKey, FIELD_MAX_JSON_SIZE, MAX_ELEMENT_SIZE};
+use crate::field::{
+    self, FIELD_MAX_JSON_SIZE, Field, FieldId, FieldObject, FieldRc, FieldType, FieldVal, InternKey, MAX_ELEMENT_SIZE, c_strndup, flags,
+};
 use crate::packet::{MProto, Packet, SesType};
 use crate::parsers::ParserSlot;
 use indexmap::{IndexMap, IndexSet};
@@ -38,7 +40,8 @@ impl std::fmt::Debug for SessionId {
 pub fn session_fp(ses: SesType, id: &SessionId) -> [u64; 2] {
     use std::hash::{BuildHasher, Hasher};
     let mut a = ahash::RandomState::with_seeds(0x41726b69, 0x6d65_5275, 0x7374_2121, 0x0102_0304).build_hasher();
-    let mut b = ahash::RandomState::with_seeds(0x9e37_79b9_7f4a_7c15, 0xbf58_476d_1ce4_e5b9, 0x94d0_49bb_1331_11eb, 0x2545_f491_4f6c_dd1d).build_hasher();
+    let mut b =
+        ahash::RandomState::with_seeds(0x9e37_79b9_7f4a_7c15, 0xbf58_476d_1ce4_e5b9, 0x94d0_49bb_1331_11eb, 0x2545_f491_4f6c_dd1d).build_hasher();
     for h in [&mut a, &mut b] {
         h.write_u8(ses as u8);
         h.write(id.as_bytes());
@@ -759,9 +762,7 @@ impl Session {
     /// `arkime_field_string_uw_add`: like `add_string`, remembering `uw` (STR_HASH only) for WISE.
     pub fn add_string_uw(&mut self, id: FieldId, s: &[u8], uw: Option<&'static str>) -> bool {
         let added = self.str_add_impl(id, s, false);
-        if added
-            && let (Some(uw), Some(pos)) = (uw, id.idx())
-        {
+        if added && let (Some(uw), Some(pos)) = (uw, id.idx()) {
             let v = c_strndup(&s[..s.len().min(MAX_ELEMENT_SIZE)]);
             self.str_uw.push((pos as u32, v, uw));
         }

@@ -6,16 +6,16 @@ use std::sync::Arc;
 use crate::config::Config;
 use crate::corefields;
 use crate::db::Doc;
+use crate::db::{DocCtx, Provenance};
 use crate::decode::Decoder;
 use crate::field::{self, FieldRegistry};
 use crate::geo::{self, GeoDb};
+use crate::mem;
 use crate::packet::Packet;
 use crate::parsers::{self, Classifiers, ParserInit};
 use crate::reader::PcapReader;
-use crate::db::{DocCtx, Provenance};
-use crate::mem;
 use crate::shard::{PcapWriter, Shard, ShardLive, ShardTotals};
-use crossbeam_channel::{bounded, Receiver, Sender, TrySendError};
+use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 
 mod ckpt;
 pub use ckpt::EngineState;
@@ -89,12 +89,8 @@ pub fn init_globals(cfg: &Config) -> Result<(), String> {
         #[cfg(feature = "python")]
         crate::python::load_parsers_dir(&mut ctx);
     }
-    let custom: Vec<(String, String)> = cfg
-        .raw
-        .section_keys("custom-fields")
-        .into_iter()
-        .filter_map(|k| cfg.raw.section_str("custom-fields", &k).map(|v| (k, v)))
-        .collect();
+    let custom: Vec<(String, String)> =
+        cfg.raw.section_keys("custom-fields").into_iter().filter_map(|k| cfg.raw.section_str("custom-fields", &k).map(|v| (k, v))).collect();
     corefields::define_post_parsers(&mut reg, core, &custom);
     #[cfg(feature = "python")]
     {
@@ -182,7 +178,6 @@ struct Worker {
 }
 
 const BATCH: usize = 256;
-
 
 /// Observer of decoded packets that may emit its own documents (flow export decoding, `src/flows`).
 pub trait PacketTap {

@@ -7,10 +7,10 @@ use std::sync::Arc;
 use base64::Engine as _;
 use sha1::{Digest, Sha1};
 
-use super::{is_v4, FlowOptions, FlowRecord};
+use super::{FlowOptions, FlowRecord, is_v4};
 use crate::config::Config;
-use crate::db::{index_suffix, ip_str, Doc};
-use crate::geo::{geo, GeoInfo};
+use crate::db::{Doc, index_suffix, ip_str};
+use crate::geo::{GeoInfo, geo};
 use crate::json::js0n_str_unquoted;
 
 pub struct DocBuilder {
@@ -180,15 +180,14 @@ impl DocBuilder {
                 b(f0, 0x80) + b(f1, 0x80),
             ));
         }
-        let now = self.fixed_timestamp.unwrap_or_else(|| {
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
-        });
+        let now = self
+            .fixed_timestamp
+            .unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0));
         o.push_str(&format!("\"@timestamp\":{now},"));
         let g = geo();
-        for (name, ip, port, bytes, pkts, m) in [
-            ("source", &r.src, r.sport, r.bytes, r.packets, r.src_mac),
-            ("destination", &r.dst, r.dport, r.rev_bytes, r.rev_packets, r.dst_mac),
-        ] {
+        for (name, ip, port, bytes, pkts, m) in
+            [("source", &r.src, r.sport, r.bytes, r.packets, r.src_mac), ("destination", &r.dst, r.dport, r.rev_bytes, r.rev_packets, r.dst_mac)]
+        {
             o.push_str(&format!("\"{name}\":{{\"ip\":\"{}\",\"port\":{port},\"bytes\":{bytes},\"packets\":{pkts}", ip_str(ip)));
             geo_obj(&mut o, &g.lookup(ip));
             if let Some(m) = m {
@@ -201,11 +200,7 @@ impl DocBuilder {
                 o.push_str(&format!("\"{name}\":\"{rir}\","));
             }
         }
-        o.push_str(&format!(
-            "\"network\":{{\"packets\":{},\"bytes\":{}",
-            r.packets + r.rev_packets,
-            r.bytes + r.rev_bytes
-        ));
+        o.push_str(&format!("\"network\":{{\"packets\":{},\"bytes\":{}", r.packets + r.rev_packets, r.bytes + r.rev_bytes));
         if let Some(c) = community_id(r) {
             o.push_str(&format!(",\"community_id\":\"{c}\""));
         }

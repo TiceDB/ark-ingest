@@ -85,11 +85,7 @@ fn inspect_blocking(path: &Path, tail: u64) -> std::io::Result<Inspected> {
     if !md.is_file() {
         return Err(std::io::Error::other("not a regular file"));
     }
-    let mtime_ns = md
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos() as i64);
+    let mtime_ns = md.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos() as i64);
     let (size, qfp) = pcapinfo::quick_fingerprint(path)?;
     let info = pcapinfo::inspect(path, tail).map_err(|e| e.to_string());
     Ok(Inspected { size, mtime_ns, qfp, info })
@@ -144,19 +140,11 @@ pub async fn register(st: &AppState, req: RegisterRequest, source: &str) -> Resu
         let id: i64 = r.get(0);
         let status: String = r.get(1);
         if req.final_ && status != "skipped_duplicate" {
-            tx.execute("UPDATE files_ledger SET final = true, updated_at = now() WHERE id = $1", &[&id])
-                .await?;
+            tx.execute("UPDATE files_ledger SET final = true, updated_at = now() WHERE id = $1", &[&id]).await?;
             mark_final_if_processed(&tx, id).await?;
         }
         tx.commit().await?;
-        return Ok(RegisterResult {
-            file_id: id,
-            status,
-            existing: true,
-            duplicate_of: r.get(2),
-            node: iface.node_name,
-            error: r.get(3),
-        });
+        return Ok(RegisterResult { file_id: id, status, existing: true, duplicate_of: r.get(2), node: iface.node_name, error: r.get(3) });
     }
 
     // Duplicate content check (quick fingerprint, confirmed by full BLAKE3).
@@ -177,8 +165,7 @@ pub async fn register(st: &AppState, req: RegisterRequest, source: &str) -> Resu
             Some(h) => h,
             None => match hash_file(Path::new(&cpath)).await {
                 Ok(h) => {
-                    tx.execute("UPDATE files_ledger SET blake3_full = $2 WHERE id = $1", &[&cid, &h])
-                        .await?;
+                    tx.execute("UPDATE files_ledger SET blake3_full = $2 WHERE id = $1", &[&cid, &h]).await?;
                     h
                 }
                 Err(_) => continue, // original not readable: cannot prove duplicate
@@ -241,11 +228,7 @@ pub async fn register(st: &AppState, req: RegisterRequest, source: &str) -> Resu
     let id: i64 = row.get(0);
     if status == "queued" {
         let key = naming::order_key(first_ts, req.sequence, &req.path);
-        tx.execute(
-            "INSERT INTO stream_files (file_id, interface_id, order_key) VALUES ($1, $2, $3)",
-            &[&id, &req.interface, &key],
-        )
-        .await?;
+        tx.execute("INSERT INTO stream_files (file_id, interface_id, order_key) VALUES ($1, $2, $3)", &[&id, &req.interface, &key]).await?;
         recompute_overlaps(&tx, &req.interface, None).await?;
         // New data supersedes a pending (not yet leased) max-wait finalize.
         tx.execute(
@@ -273,14 +256,7 @@ pub async fn register(st: &AppState, req: RegisterRequest, source: &str) -> Resu
         _ => inc(&st.metrics.files_failed_registration),
     }
     tracing::debug!(file_id = id, path = %req.path, status, "registered");
-    Ok(RegisterResult {
-        file_id: id,
-        status: status.into(),
-        existing: false,
-        duplicate_of,
-        node: iface.node_name,
-        error,
-    })
+    Ok(RegisterResult { file_id: id, status: status.into(), existing: false, duplicate_of, node: iface.node_name, error })
 }
 
 /// A `final:true` manifest for a file that was already processed: finalize the stream now.
@@ -297,9 +273,7 @@ async fn mark_final_if_processed(tx: &Transaction<'_>, file_id: i64) -> Result<(
 
 async fn hash_file(path: &Path) -> Result<String> {
     let p = path.to_path_buf();
-    Ok(tokio::task::spawn_blocking(move || pcapinfo::full_blake3(&p))
-        .await
-        .map_err(|e| Error::Internal(e.into()))??)
+    Ok(tokio::task::spawn_blocking(move || pcapinfo::full_blake3(&p)).await.map_err(|e| Error::Internal(e.into()))??)
 }
 
 /// Recompute overlap groups of the queued files of one interface. Files are visited in stream order;
@@ -318,13 +292,11 @@ pub async fn recompute_overlaps(tx: &Transaction<'_>, interface: &str, reparse_j
         )
         .await?;
     type Row4 = (i64, Option<i64>, Option<i64>, Option<i64>);
-    let files: Vec<Row4> =
-        rows.iter().map(|r| (r.get(0), r.get(1), r.get(2), r.get(3))).collect();
+    let files: Vec<Row4> = rows.iter().map(|r| (r.get(0), r.get(1), r.get(2), r.get(3))).collect();
     for (id, group) in overlap_groups(&files.iter().map(|f| (f.0, f.1, f.2)).collect::<Vec<_>>()) {
         let cur = files.iter().find(|f| f.0 == id).and_then(|f| f.3);
         if cur != Some(group) {
-            tx.execute("UPDATE stream_files SET overlap_group = $2 WHERE file_id = $1", &[&id, &group])
-                .await?;
+            tx.execute("UPDATE stream_files SET overlap_group = $2 WHERE file_id = $1", &[&id, &group]).await?;
         }
     }
     Ok(())

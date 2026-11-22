@@ -25,8 +25,8 @@ use std::io::{self, BufWriter, Read, Write};
 use std::sync::{Arc, Mutex};
 
 use arkime_pcap::{
-    arkime_file_name, files_close_update, files_doc, Compression, DekEncoding, Encryption, FileDocParams, Kek,
-    PcapWriter as SimpleWriter, WriterOptions, DEFAULT_BLOCK_SIZE,
+    Compression, DEFAULT_BLOCK_SIZE, DekEncoding, Encryption, FileDocParams, Kek, PcapWriter as SimpleWriter, WriterOptions, arkime_file_name,
+    files_close_update, files_doc,
 };
 
 use crate::config::Config;
@@ -44,11 +44,7 @@ pub enum StorageMode {
 
 impl StorageMode {
     pub fn from_config(cfg: &Config) -> Result<StorageMode, String> {
-        let v = cfg
-            .raw
-            .str("pcapStorage", None)
-            .or_else(|| cfg.raw.str("pcapWriteMethod", None))
-            .unwrap_or_else(|| "auto".into());
+        let v = cfg.raw.str("pcapStorage", None).or_else(|| cfg.raw.str("pcapWriteMethod", None)).unwrap_or_else(|| "auto".into());
         match v.as_str() {
             "inplace" | "in-place" => Ok(StorageMode::Inplace),
             "rewrite" | "simple" | "simple-nodirect" => Ok(StorageMode::Rewrite),
@@ -135,12 +131,10 @@ impl RewriteOptions {
             "aes-256-ctr" => {
                 let id = raw.str("simpleKEKId", None).filter(|s| !s.is_empty()).ok_or("simpleKEKId must be set")?;
                 let id = expand_kek_id(&id, &node);
-                let passphrase = raw
-                    .section_str("keks", &id)
-                    .ok_or_else(|| format!("No kek with id '{id}' found in keks config section"))?;
+                let passphrase = raw.section_str("keks", &id).ok_or_else(|| format!("No kek with id '{id}' found in keks config section"))?;
                 let de = raw.str("simpleDEKEncoding", Some("aes-192-cbc")).unwrap_or_default();
-                let dek_encoding = DekEncoding::parse(&de)
-                    .ok_or_else(|| format!("Unknown simpleDEKEncoding '{de}', must be 'aes-256-gcm' or 'aes-192-cbc'"))?;
+                let dek_encoding =
+                    DekEncoding::parse(&de).ok_or_else(|| format!("Unknown simpleDEKEncoding '{de}', must be 'aes-256-gcm' or 'aes-192-cbc'"))?;
                 Some(Encryption { kek: Kek { id, passphrase }, dek_encoding, material: None })
             }
             o => return Err(format!("Unknown/unsupported simpleEncoding '{o}' (aes-256-ctr only)")),
@@ -346,7 +340,10 @@ impl Storage {
             StorageMode::Auto => info.compressed || info.pcapng,
         };
         if st.mode == StorageMode::Inplace && (info.compressed || info.pcapng) {
-            eprintln!("WARNING - input {idx} is {} but pcapWriteMethod=inplace: the viewer can't read its packets", if info.pcapng { "pcapng" } else { "compressed" });
+            eprintln!(
+                "WARNING - input {idx} is {} but pcapWriteMethod=inplace: the viewer can't read its packets",
+                if info.pcapng { "pcapng" } else { "compressed" }
+            );
         }
         let i = idx as usize;
         if st.inputs.len() <= i {
@@ -439,13 +436,8 @@ impl State {
         } else {
             Out::Null
         };
-        let wo = WriterOptions {
-            linktype: key.1,
-            snaplen: 65535,
-            compression: o.compression,
-            block_size: o.block_size,
-            encryption: o.encryption.clone(),
-        };
+        let wo =
+            WriterOptions { linktype: key.1, snaplen: 65535, compression: o.compression, block_size: o.block_size, encryption: o.encryption.clone() };
         let w = SimpleWriter::new(out, wo).map_err(|e| format!("{name}: {e}"))?;
         if let Some(es) = &self.es {
             let doc = files_doc(

@@ -6,9 +6,9 @@ use ark_ingest::config::Config;
 use ark_ingest::db::{DocCtx, IdMode};
 use ark_ingest::engine::{Engine, TestsSink};
 use ark_ingest::esout::{self, DryrunSink, EsClient, EsDocSink, EsOptions, FilesTable, InputFile, LiveCounters, StatsThread};
-use ark_ingest::writer::{self, Storage};
 use ark_ingest::field;
 use ark_ingest::mem;
+use ark_ingest::writer::{self, Storage};
 
 #[global_allocator]
 static ALLOC: mem::Tracking = mem::Tracking;
@@ -154,7 +154,7 @@ fn main() {
     cfg.extra_ops.extend(ops);
 
     if flows.is_some() {
-        use ark_ingest::flows::cli::{run, OutMode};
+        use ark_ingest::flows::cli::{OutMode, run};
         let m = match mode {
             Mode::Tests => OutMode::Tests,
             Mode::Dryrun => OutMode::Dryrun,

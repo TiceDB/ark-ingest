@@ -21,10 +21,7 @@ pub async fn run(st: AppState) {
 async fn lead(st: &AppState) -> anyhow::Result<()> {
     let client = crate::db::connect_single(&st.cfg.database).await?;
     loop {
-        let got: bool = client
-            .query_one("SELECT pg_try_advisory_lock($1)", &[&st.cfg.leader.lock_key])
-            .await?
-            .get(0);
+        let got: bool = client.query_one("SELECT pg_try_advisory_lock($1)", &[&st.cfg.leader.lock_key]).await?.get(0);
         if got {
             break;
         }

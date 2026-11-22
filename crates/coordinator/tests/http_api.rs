@@ -108,8 +108,12 @@ async fn manifest_and_worker_api() {
     assert_eq!(rl["reparse"]["first_batch"], true);
     assert_eq!(rl["files"][0]["file_id"], fid(0));
     assert_eq!(rl["files"][0]["arkime_file_num"], 101);
-    let (code, body) = post(&c, format!("{base}/v1/lease/tap-1/complete"),
-        json!({"gen": 2, "state": "finalized", "checkpoint_ref": null, "files": [{"file_id": fid(0), "status": "done"}]})).await;
+    let (code, body) = post(
+        &c,
+        format!("{base}/v1/lease/tap-1/complete"),
+        json!({"gen": 2, "state": "finalized", "checkpoint_ref": null, "files": [{"file_id": fid(0), "status": "done"}]}),
+    )
+    .await;
     assert_eq!(code, 200, "{body}");
     let job = get(&c, format!("{base}/v1/jobs/{}", job["id"])).await;
     assert_eq!(job["state"], "done");

@@ -226,10 +226,7 @@ impl Default for Config {
             listen: "0.0.0.0:8090".into(),
             database: DatabaseConfig::default(),
             leases: LeaseConfig::default(),
-            classes: ["small", "standard", "large"]
-                .iter()
-                .map(|n| ClassConfig { name: (*n).into(), weight: 1.0 })
-                .collect(),
+            classes: ["small", "standard", "large"].iter().map(|n| ClassConfig { name: (*n).into(), weight: 1.0 }).collect(),
             default_class: "standard".into(),
             scanner: ScannerConfig::default(),
             manifest: ManifestConfig::default(),
@@ -248,22 +245,12 @@ impl Default for Config {
 
 impl Default for DatabaseConfig {
     fn default() -> Self {
-        DatabaseConfig {
-            url: "postgres://arkingest:arkingest@localhost/arkingest".into(),
-            schema: "public".into(),
-            max_connections: 16,
-        }
+        DatabaseConfig { url: "postgres://arkingest:arkingest@localhost/arkingest".into(), schema: "public".into(), max_connections: 16 }
     }
 }
 impl Default for LeaseConfig {
     fn default() -> Self {
-        LeaseConfig {
-            ttl_seconds: 60,
-            max_batch_files: 64,
-            max_batch_bytes: 64 << 30,
-            allow_lower_classes: true,
-            max_capacity: 64,
-        }
+        LeaseConfig { ttl_seconds: 60, max_batch_files: 64, max_batch_bytes: 64 << 30, allow_lower_classes: true, max_capacity: 64 }
     }
 }
 impl Default for ClassConfig {
@@ -350,21 +337,15 @@ impl Default for LeaderConfig {
 
 impl Config {
     pub fn load(path: &Path) -> anyhow::Result<Config> {
-        let text = std::fs::read_to_string(path)
-            .map_err(|e| anyhow::anyhow!("reading {}: {e}", path.display()))?;
-        let cfg: Config = serde_yaml::from_str(&text)
-            .map_err(|e| anyhow::anyhow!("parsing {}: {e}", path.display()))?;
+        let text = std::fs::read_to_string(path).map_err(|e| anyhow::anyhow!("reading {}: {e}", path.display()))?;
+        let cfg: Config = serde_yaml::from_str(&text).map_err(|e| anyhow::anyhow!("parsing {}: {e}", path.display()))?;
         cfg.validate()?;
         Ok(cfg)
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(!self.classes.is_empty(), "classes must not be empty");
-        anyhow::ensure!(
-            self.class_index(&self.default_class).is_some(),
-            "defaultClass {:?} is not in classes",
-            self.default_class
-        );
+        anyhow::ensure!(self.class_index(&self.default_class).is_some(), "defaultClass {:?} is not in classes", self.default_class);
         for (id, o) in &self.interfaces {
             if let Some(c) = &o.class {
                 anyhow::ensure!(self.class_index(c).is_some(), "interfaces.{id}.class {c:?} unknown");
@@ -377,10 +358,7 @@ impl Config {
         anyhow::ensure!(self.nodes.template.contains("{interface}"), "nodes.template lacks {{interface}}");
         anyhow::ensure!(self.leases.ttl_seconds >= 2, "leases.ttlSeconds must be >= 2");
         anyhow::ensure!(self.max_wait.min_seconds <= self.max_wait.max_seconds, "maxWait min > max");
-        anyhow::ensure!(
-            self.database.schema.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'),
-            "database.schema must be [A-Za-z0-9_]"
-        );
+        anyhow::ensure!(self.database.schema.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'), "database.schema must be [A-Za-z0-9_]");
         Ok(())
     }
 

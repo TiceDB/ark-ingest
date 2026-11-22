@@ -187,10 +187,7 @@ pub async fn status_snapshot(st: &AppState) -> Result<Value> {
     for r in c.query("SELECT state, count(*) FROM streams GROUP BY state", &[]).await? {
         streams.insert(r.get(0), json!(r.get::<_, i64>(1)));
     }
-    let active: i64 = c
-        .query_one("SELECT count(*) FROM streams WHERE lease_owner IS NOT NULL AND lease_expires > now()", &[])
-        .await?
-        .get(0);
+    let active: i64 = c.query_one("SELECT count(*) FROM streams WHERE lease_owner IS NOT NULL AND lease_expires > now()", &[]).await?.get(0);
     let finalize_pending: i64 = c.query_one("SELECT count(*) FROM streams WHERE finalize_requested", &[]).await?.get(0);
     let mut jobs = Map::new();
     for r in c.query("SELECT kind || '/' || state, count(*) FROM jobs GROUP BY 1", &[]).await? {
@@ -256,10 +253,7 @@ async fn list_interfaces(State(st): State<AppState>) -> Result<Json<Value>> {
 
 async fn get_interface(State(st): State<AppState>, Path(id): Path<String>) -> Result<Json<Value>> {
     let c = st.pool.get().await?;
-    let r = c
-        .query_opt(&format!("{IFACE_SQL} WHERE i.id = $1"), &[&id])
-        .await?
-        .ok_or_else(|| Error::NotFound(format!("interface {id}")))?;
+    let r = c.query_opt(&format!("{IFACE_SQL} WHERE i.id = $1"), &[&id]).await?.ok_or_else(|| Error::NotFound(format!("interface {id}")))?;
     let mut v = iface_json(&r);
     v["groups"] = json!(interfaces::group_history(&**c, &id).await?);
     v["effective_max_wait_seconds"] = json!(maxwait::max_wait_for(&st, &**c, &id).await?);

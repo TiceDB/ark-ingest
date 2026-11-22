@@ -11,8 +11,8 @@
 //! all 1761 session packetPos values match, gap0 re-encoding identical.
 
 use arkime_pcap::*;
-use std::io::Read;
 use std::collections::BTreeSet;
+use std::io::Read;
 
 fn records(plain: &[u8]) -> Vec<(u32, u32, Vec<u8>, u32)> {
     let mut v = Vec::new();

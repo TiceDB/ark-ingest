@@ -147,8 +147,12 @@ fn checkpoint_restore_is_transparent() {
             if base != ck {
                 let a: std::collections::BTreeSet<_> = base.iter().collect();
                 let b: std::collections::BTreeSet<_> = ck.iter().collect();
-                for x in a.difference(&b).take(3) { eprintln!("ONLY BASE: {x}"); }
-                for x in b.difference(&a).take(3) { eprintln!("ONLY CK: {x}"); }
+                for x in a.difference(&b).take(3) {
+                    eprintln!("ONLY BASE: {x}");
+                }
+                for x in b.difference(&a).take(3) {
+                    eprintln!("ONLY CK: {x}");
+                }
             }
             assert_eq!(base.len(), ck.len(), "{name} {extras:?}: doc count");
             assert!(base == ck, "{name} {extras:?}: documents differ after checkpoint/restore");

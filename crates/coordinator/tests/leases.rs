@@ -44,9 +44,7 @@ async fn lease_exclusivity_under_concurrency() {
     let mut tasks = vec![];
     for w in 0..20 {
         let st = st.clone();
-        tasks.push(tokio::spawn(async move {
-            lease::acquire(&st, &lease_req(&format!("w{w}"), "standard")).await.unwrap()
-        }));
+        tasks.push(tokio::spawn(async move { lease::acquire(&st, &lease_req(&format!("w{w}"), "standard")).await.unwrap() }));
     }
     let mut granted = vec![];
     for t in tasks {
@@ -95,16 +93,15 @@ async fn stale_generation_rejected_after_expiry_and_regrant() {
     assert!(matches!(hb, Err(Error::Conflict(_))));
     let c = lease::complete(&st, "eth0", &complete_req(1, vec![fr(f.file_id, "done")], "waiting", "ck-old")).await;
     assert!(matches!(c, Err(Error::Conflict(_))), "{c:?}");
-    let r = lease::release(&st, "eth0", &ReleaseRequest { generation: 1, worker_id: None, reason: "x".into(), checkpoint_ref: None, watermark: None }).await;
+    let r =
+        lease::release(&st, "eth0", &ReleaseRequest { generation: 1, worker_id: None, reason: "x".into(), checkpoint_ref: None, watermark: None })
+            .await;
     assert!(matches!(r, Err(Error::Conflict(_))));
     // The current holder commits.
     lease::complete(&st, "eth0", &complete_req(2, vec![fr(f.file_id, "done")], "waiting", "ck-2")).await.unwrap();
     let (status, ck): (String, String) = {
         let c = st.pool.get().await.unwrap();
-        let r = c
-            .query_one("SELECT f.status, s.checkpoint_ref FROM files_ledger f, streams s WHERE f.id = $1", &[&f.file_id])
-            .await
-            .unwrap();
+        let r = c.query_one("SELECT f.status, s.checkpoint_ref FROM files_ledger f, streams s WHERE f.id = $1", &[&f.file_id]).await.unwrap();
         (r.get(0), r.get(1))
     };
     assert_eq!((status.as_str(), ck.as_str()), ("done", "ck-2"));
@@ -183,13 +180,17 @@ async fn release_and_promotion() {
     // A small worker cannot take a standard stream; a large one can (lower classes allowed).
     assert!(lease::acquire(&st, &lease_req("s", "small")).await.unwrap().is_empty());
     let l = lease::acquire(&st, &lease_req("w", "standard")).await.unwrap().remove(0);
-    let r = lease::release(&st, "big", &ReleaseRequest {
-        generation: l.generation,
-        worker_id: Some("w".into()),
-        reason: "budget_exhausted".into(),
-        checkpoint_ref: None,
-        watermark: None,
-    })
+    let r = lease::release(
+        &st,
+        "big",
+        &ReleaseRequest {
+            generation: l.generation,
+            worker_id: Some("w".into()),
+            reason: "budget_exhausted".into(),
+            checkpoint_ref: None,
+            watermark: None,
+        },
+    )
     .await
     .unwrap();
     assert_eq!(r["class"], "large");

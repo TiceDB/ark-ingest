@@ -3,7 +3,7 @@
 //! `arkime_db_update_file` (POST `/<prefix>files/_update/<node>-<num>`).
 
 use crate::writer::{FileMeta, FileStats};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Inputs for the creation-time files doc.
@@ -76,12 +76,7 @@ pub fn files_doc(p: &FileDocParams, meta: &FileMeta) -> Value {
 
 /// Close-time update body `{"doc": {...}}` for `_update/<node>-<num>`.
 /// `finish_timestamp_ms` None = now.
-pub fn files_close_update(
-    stats: &FileStats,
-    sessions_started: u32,
-    sessions_present: u32,
-    finish_timestamp_ms: Option<u64>,
-) -> Value {
+pub fn files_close_update(stats: &FileStats, sessions_started: u32, sessions_present: u32, finish_timestamp_ms: Option<u64>) -> Value {
     let mut d = Map::new();
     d.insert("filesize".into(), json!(stats.filesize));
     d.insert("packetsSize".into(), json!(stats.packets_size));

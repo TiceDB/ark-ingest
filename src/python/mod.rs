@@ -434,7 +434,8 @@ impl serde::Serialize for PyParser {
             None => None,
             Some(cb) => Some(attach(|py| pickle_dumps(py, cb)).ok_or_else(|| serde::ser::Error::custom("unpicklable python parser"))?),
         };
-        PyParserSnap { cb, script: self.script, plain: self.buf.is_none() && self.ident != 0, buf: self.buf.as_ref().map(|b| b.1.clone()) }.serialize(ser)
+        PyParserSnap { cb, script: self.script, plain: self.buf.is_none() && self.ident != 0, buf: self.buf.as_ref().map(|b| b.1.clone()) }
+            .serialize(ser)
     }
 }
 
@@ -789,7 +790,9 @@ pub fn finish() -> Option<String> {
         .iter()
         .enumerate()
         .filter(|(_, s)| s.calls > 0)
-        .map(|(i, s)| format!("{}:calls={},errors={},ms={:.1}", script_name(i as u32).rsplit('/').next().unwrap_or(""), s.calls, s.errors, s.nanos as f64 / 1e6))
+        .map(|(i, s)| {
+            format!("{}:calls={},errors={},ms={:.1}", script_name(i as u32).rsplit('/').next().unwrap_or(""), s.calls, s.errors, s.nanos as f64 / 1e6)
+        })
         .collect();
     Some(format!(
         "python: heap_bytes={} heap_peak_bytes={} callbacks={} errors={} held={} [{}]",

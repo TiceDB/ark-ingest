@@ -107,7 +107,11 @@ fn parse_yaml(filename: &str, data: &[u8], cfg: &Config) -> Result<Option<YNode>
             if yaml_parser_parse(parser, ev.as_mut_ptr()).fail {
                 let pr = &*parser;
                 let p = pr.problem;
-                let msg = if p.is_null() { "unknown".to_string() } else { std::ffi::CStr::from_ptr(p as *const std::ffi::c_char).to_string_lossy().into_owned() };
+                let msg = if p.is_null() {
+                    "unknown".to_string()
+                } else {
+                    std::ffi::CStr::from_ptr(p as *const std::ffi::c_char).to_string_lossy().into_owned()
+                };
                 result = Err(format!("{filename}:{} - Parse error '{msg}'", pr.problem_mark.line));
                 break;
             }
@@ -445,7 +449,9 @@ impl Loader<'_> {
                         IType::Ip => return Err(format!("{filename}:'{name}' Currently only string and integer fields support NOT rules {fname}")),
                     },
                     Target::Count(_) => false,
-                    Target::Special(_) => return Err(format!("{filename}:'{name}' Currently only string and integer fields support NOT rules {fname}")),
+                    Target::Special(_) => {
+                        return Err(format!("{filename}:'{name}' Currently only string and integer fields support NOT rules {fname}"));
+                    }
                 };
                 let e = rule.not.entry(t).or_insert_with(|| if is_str { NotSet::Str(HashSet::new()) } else { NotSet::Int(HashSet::new()) });
                 for v in vals {
@@ -849,14 +855,7 @@ fn check_fields(s: &Session, rule: &Rule, skip: Option<Target>) -> bool {
 /// `arkime_rules_match`
 fn matched(s: &mut Session, rule: &Rule) {
     if rule.log {
-        println!(
-            "{} - {}:{} => {}:{} - matched",
-            rule.name,
-            crate::db::ip_str(&s.addr1),
-            s.port1,
-            crate::db::ip_str(&s.addr2),
-            s.port2
-        );
+        println!("{} - {}:{} => {}:{} - matched", rule.name, crate::db::ip_str(&s.addr1), s.port1, crate::db::ip_str(&s.addr2), s.port2);
     }
     rule.matched.fetch_add(1, Ordering::Relaxed);
     rule.ops.run(s);

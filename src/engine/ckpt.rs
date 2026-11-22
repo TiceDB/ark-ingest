@@ -89,7 +89,13 @@ impl Engine {
         let mut st = EngineState {
             seq: self.seq,
             wm: self.wm,
-            totals: [self.totals.packets_read, self.totals.bytes_read, self.totals.skipped_oversize, self.totals.truncated_tail_bytes, self.totals.read_errors],
+            totals: [
+                self.totals.packets_read,
+                self.totals.bytes_read,
+                self.totals.skipped_oversize,
+                self.totals.truncated_tail_bytes,
+                self.totals.read_errors,
+            ],
             file_seen: self.file_seen.clone(),
             provenance: self.provenance.read().unwrap().clone(),
             decoder: self.decoder.ckpt_export(),

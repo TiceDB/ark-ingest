@@ -9,12 +9,12 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use es_sink::{Action, EsConfig, EsSink, JsonReply, Op};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::config::Config;
 use crate::db::Doc;
 use crate::engine::DocSink;
-use crate::field::{self, flags, ExistingField, FieldType};
+use crate::field::{self, ExistingField, FieldType, flags};
 use crate::json::js0n_str;
 use crate::shard::PcapWriter;
 
@@ -376,7 +376,8 @@ impl EsClient {
         b.extend_from_slice(format!("{{\"num\":{num}, \"name\":").as_bytes());
         js0n_str(&mut b, name.as_bytes(), true);
         b.extend_from_slice(
-            format!(", \"first\":{}, \"node\":\"{}\", \"filesize\":{}, \"locked\":{}", ts_sec as u64, self.opt.node, size, self.opt.locked as u8).as_bytes(),
+            format!(", \"first\":{}, \"node\":\"{}\", \"filesize\":{}, \"locked\":{}", ts_sec as u64, self.opt.node, size, self.opt.locked as u8)
+                .as_bytes(),
         );
         if self.opt.gap_packet_pos {
             b.extend_from_slice(b", \"packetPosEncoding\": \"gap0\"");
@@ -591,38 +592,86 @@ fn info_docs(
         return 0;
     }
     let mut added = 0;
-        let mut add = |exp: &str, friendly: &str, help: &str, db: &str, kind: &str, extras: &[(String, String)], body: &mut Vec<u8>| {
-            if have_db.contains(db) || have_exp.contains(exp) {
-                return;
-            }
-            bulk_line(body, "index", prefix, exp);
-            body.extend_from_slice(&field_doc(friendly, &info.group, help, db, kind, extras));
-            body.push(b'\n');
-            have_db.insert(db.to_string());
-            have_exp.insert(exp.to_string());
-            added += 1;
-        };
-        let (exp, db, fr, help) = (&info.expression, &info.db_full, &info.friendly, &info.help);
-        add(exp, fr, help, db, &info.kind, &info.extras, body);
-        if info.flags & flags::CNT != 0 {
-            add(&format!("{exp}.cnt"), &format!("{fr} Cnt"), &format!("Unique number of {help}"), &format!("{db}Cnt"), "integer", &[], body);
-        } else if info.flags & flags::ECS_CNT != 0 {
-            add(&format!("{exp}.cnt"), &format!("{fr} Cnt"), &format!("Unique number of {help}"), &format!("{db}-cnt"), "integer", &[], body);
+    let mut add = |exp: &str, friendly: &str, help: &str, db: &str, kind: &str, extras: &[(String, String)], body: &mut Vec<u8>| {
+        if have_db.contains(db) || have_exp.contains(exp) {
+            return;
         }
-        if matches!(info.ftype, FieldType::Ip | FieldType::IpGHash) && db.len() >= 2 {
-            let base = &db[..db.len() - 2];
-            if info.flags & flags::IPPRE != 0 && exp.starts_with("ip.") {
-                let rest = &exp[3..];
-                let fb = &fr[..fr.len().saturating_sub(2)];
-                add(&format!("country.{rest}"), &format!("{fb} GEO"), &format!("GeoIP country string calculated from the {help}"), &format!("{base}GEO"), "uptermfield", &[], body);
-                add(&format!("asn.{rest}"), &format!("{fb} ASN"), &format!("GeoIP ASN string calculated from the {help}"), &format!("{base}ASN"), "termfield", &[], body);
-                add(&format!("rir.{rest}"), &format!("{fb} RIR"), &format!("Regional Internet Registry string calculated from {help}"), &format!("{base}RIR"), "uptermfield", &[], body);
-            } else {
-                add(&format!("{exp}.country"), &format!("{fr} GEO"), &format!("GeoIP country string calculated from the {help}"), &format!("{base}GEO"), "uptermfield", &[], body);
-                add(&format!("{exp}.asn"), &format!("{fr} ASN"), &format!("GeoIP ASN string calculated from the {help}"), &format!("{base}ASN"), "termfield", &[], body);
-                add(&format!("{exp}.rir"), &format!("{fr} RIR"), &format!("Regional Internet Registry string calculated from {help}"), &format!("{base}RIR"), "uptermfield", &[], body);
-            }
+        bulk_line(body, "index", prefix, exp);
+        body.extend_from_slice(&field_doc(friendly, &info.group, help, db, kind, extras));
+        body.push(b'\n');
+        have_db.insert(db.to_string());
+        have_exp.insert(exp.to_string());
+        added += 1;
+    };
+    let (exp, db, fr, help) = (&info.expression, &info.db_full, &info.friendly, &info.help);
+    add(exp, fr, help, db, &info.kind, &info.extras, body);
+    if info.flags & flags::CNT != 0 {
+        add(&format!("{exp}.cnt"), &format!("{fr} Cnt"), &format!("Unique number of {help}"), &format!("{db}Cnt"), "integer", &[], body);
+    } else if info.flags & flags::ECS_CNT != 0 {
+        add(&format!("{exp}.cnt"), &format!("{fr} Cnt"), &format!("Unique number of {help}"), &format!("{db}-cnt"), "integer", &[], body);
+    }
+    if matches!(info.ftype, FieldType::Ip | FieldType::IpGHash) && db.len() >= 2 {
+        let base = &db[..db.len() - 2];
+        if info.flags & flags::IPPRE != 0 && exp.starts_with("ip.") {
+            let rest = &exp[3..];
+            let fb = &fr[..fr.len().saturating_sub(2)];
+            add(
+                &format!("country.{rest}"),
+                &format!("{fb} GEO"),
+                &format!("GeoIP country string calculated from the {help}"),
+                &format!("{base}GEO"),
+                "uptermfield",
+                &[],
+                body,
+            );
+            add(
+                &format!("asn.{rest}"),
+                &format!("{fb} ASN"),
+                &format!("GeoIP ASN string calculated from the {help}"),
+                &format!("{base}ASN"),
+                "termfield",
+                &[],
+                body,
+            );
+            add(
+                &format!("rir.{rest}"),
+                &format!("{fb} RIR"),
+                &format!("Regional Internet Registry string calculated from {help}"),
+                &format!("{base}RIR"),
+                "uptermfield",
+                &[],
+                body,
+            );
+        } else {
+            add(
+                &format!("{exp}.country"),
+                &format!("{fr} GEO"),
+                &format!("GeoIP country string calculated from the {help}"),
+                &format!("{base}GEO"),
+                "uptermfield",
+                &[],
+                body,
+            );
+            add(
+                &format!("{exp}.asn"),
+                &format!("{fr} ASN"),
+                &format!("GeoIP ASN string calculated from the {help}"),
+                &format!("{base}ASN"),
+                "termfield",
+                &[],
+                body,
+            );
+            add(
+                &format!("{exp}.rir"),
+                &format!("{fr} RIR"),
+                &format!("Regional Internet Registry string calculated from {help}"),
+                &format!("{base}RIR"),
+                "uptermfield",
+                &[],
+                body,
+            );
         }
+    }
     added
 }
 

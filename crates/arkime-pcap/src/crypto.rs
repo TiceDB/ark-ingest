@@ -3,11 +3,11 @@
 //! Arkime default `aes-192-cbc`) and unwrapping as in common/arkimeUtil.js
 //! (`decryptDEKWithGCM`, `createDecipherAES192NoIV`).
 
-use aes_gcm::aead::AeadInPlace;
 use aes::cipher::{BlockDecrypt, BlockEncrypt};
+use aes_gcm::aead::AeadInPlace;
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
-use md5::{Digest, Md5};
 use ctr::cipher::{KeyIvInit, StreamCipher};
+use md5::{Digest, Md5};
 use std::io;
 
 pub(crate) type Aes256Ctr = ctr::Ctr128BE<aes::Aes256>;
@@ -97,9 +97,7 @@ pub fn wrap_dek(passphrase: &str, dek: &[u8], salt: &[u8; 16], iv: &[u8; 12]) ->
     let kek = derive_kek(passphrase, salt);
     let cipher = Aes256Gcm::new_from_slice(&kek).expect("32 byte key");
     let mut buf = dek.to_vec();
-    let tag = cipher
-        .encrypt_in_place_detached(Nonce::from_slice(iv), b"", &mut buf)
-        .expect("gcm encrypt");
+    let tag = cipher.encrypt_in_place_detached(Nonce::from_slice(iv), b"", &mut buf).expect("gcm encrypt");
     (buf, tag.into())
 }
 

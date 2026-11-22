@@ -286,19 +286,11 @@ impl EsSink {
         let mut threads = Vec::new();
         for i in 0..nworkers {
             let inn = inner.clone();
-            threads.push(
-                std::thread::Builder::new()
-                    .name(format!("es-sink-{i}"))
-                    .spawn(move || inn.worker())?,
-            );
+            threads.push(std::thread::Builder::new().name(format!("es-sink-{i}")).spawn(move || inn.worker())?);
         }
         if let Some(iv) = inner.cfg.flush_interval {
             let inn = inner.clone();
-            threads.push(
-                std::thread::Builder::new()
-                    .name("es-sink-flush".into())
-                    .spawn(move || inn.flusher(iv))?,
-            );
+            threads.push(std::thread::Builder::new().name("es-sink-flush".into()).spawn(move || inn.flusher(iv))?);
         }
         Ok(EsSink { inner, threads })
     }
@@ -566,12 +558,7 @@ impl Inner {
             let mut round = 0u32;
             while !ops.is_empty() {
                 let body = Self::build_body(&ops);
-                let res = self.client.request(
-                    "POST",
-                    &format!("/_bulk?{BULK_FILTER_PATH}"),
-                    "application/x-ndjson",
-                    Some(&body),
-                );
+                let res = self.client.request("POST", &format!("/_bulk?{BULK_FILTER_PATH}"), "application/x-ndjson", Some(&body));
                 drop(body);
                 self.stats.bulks.fetch_add(1, Ordering::Relaxed);
 
@@ -592,9 +579,7 @@ impl Inner {
                                     let err = serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text));
                                     self.dead_letter(ops, reply.status, &err);
                                 } else {
-                                    self.log(|| {
-                                        format!("bulk of {} ops got HTTP {}, splitting", ops.len(), reply.status)
-                                    });
+                                    self.log(|| format!("bulk of {} ops got HTTP {}, splitting", ops.len(), reply.status));
                                     let tail = ops.split_off(ops.len() / 2);
                                     stack.push(tail);
                                     stack.push(ops);
@@ -602,11 +587,7 @@ impl Inner {
                                 break;
                             }
                             WholeOutcome::Retry => {
-                                last_err = format!(
-                                    "HTTP {}: {}",
-                                    reply.status,
-                                    String::from_utf8_lossy(&reply.body[..reply.body.len().min(300)])
-                                );
+                                last_err = format!("HTTP {}: {}", reply.status, String::from_utf8_lossy(&reply.body[..reply.body.len().min(300)]));
                                 retry = ops;
                             }
                             WholeOutcome::Items => match parse_bulk_response(&reply.body) {
@@ -616,8 +597,7 @@ impl Inner {
                                 }
                                 Ok(p) if p.items.len() != ops.len() => {
                                     if p.errors {
-                                        last_err =
-                                            format!("bulk reply has {} items for {} ops", p.items.len(), ops.len());
+                                        last_err = format!("bulk reply has {} items for {} ops", p.items.len(), ops.len());
                                         retry = ops;
                                     } else {
                                         // ES says nothing failed
@@ -748,14 +728,8 @@ impl Inner {
         let mut g = lock(&self.dead);
         if g.is_none() {
             std::fs::create_dir_all(&self.cfg.dead_letter_dir)?;
-            let ts = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or(0);
-            let path = self
-                .cfg
-                .dead_letter_dir
-                .join(format!("deadletter-{}-{}.ndjson", std::process::id(), ts));
+            let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+            let path = self.cfg.dead_letter_dir.join(format!("deadletter-{}-{}.ndjson", std::process::id(), ts));
             *g = Some(OpenOptions::new().create(true).append(true).open(path)?);
         }
         let f = g.as_mut().expect("dead-letter file");
@@ -775,9 +749,7 @@ impl Inner {
                     let v = if r.body.is_empty() {
                         serde_json::Value::Null
                     } else {
-                        serde_json::from_slice(&r.body).unwrap_or_else(|_| {
-                            serde_json::Value::String(String::from_utf8_lossy(&r.body).into_owned())
-                        })
+                        serde_json::from_slice(&r.body).unwrap_or_else(|_| serde_json::Value::String(String::from_utf8_lossy(&r.body).into_owned()))
                     };
                     return Ok(JsonReply { status: r.status, body: v });
                 }

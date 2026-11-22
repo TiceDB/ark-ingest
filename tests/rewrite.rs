@@ -9,7 +9,7 @@ use ark_ingest::config::Config;
 use ark_ingest::db::{DocCtx, IdMode};
 use ark_ingest::engine::{Engine, VecSink};
 use ark_ingest::esout::FilesTable;
-use ark_ingest::writer::{sniff_input, ClosedFile, Storage};
+use ark_ingest::writer::{ClosedFile, Storage, sniff_input};
 use arkime_pcap::{FileMeta, PcapReader as PosReader};
 
 const PCAPS: &str = "/home/ubuntu/arkime/tests/pcap";
