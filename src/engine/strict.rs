@@ -395,7 +395,7 @@ impl Strict {
             }
             if st < maxl {
                 self.reasons[3] += 1;
-            return true;
+                return true;
             }
         }
         // parser timers
@@ -615,7 +615,8 @@ impl Strict {
     /// `fileBoundaryPolicy=midsave`: mid-save every open session in creation order at the clock of the
     /// last packet (call when everything is replayed).
     pub fn midsave_all(&mut self, out: &mut Vec<(usize, SweepCmd)>) {
-        let mut live: Vec<(u64, u32)> = self.table.iter().filter(|&&e| self.ents[e as usize].live).map(|&e| (self.ents[e as usize].created, e)).collect();
+        let mut live: Vec<(u64, u32)> =
+            self.table.iter().filter(|&&e| self.ents[e as usize].live).map(|&e| (self.ents[e as usize].created, e)).collect();
         live.sort_unstable();
         let lps = self.prev_ts;
         for (_, e) in live {
@@ -650,7 +651,8 @@ impl Strict {
 
     /// After a checkpoint export: sessions the shards closed instead of exporting are gone.
     pub fn retain_live(&mut self, exported: &HashSet<[u64; 2]>) {
-        let gone: Vec<u32> = self.table.iter().copied().filter(|&e| self.ents[e as usize].live && !exported.contains(&self.ents[e as usize].fp)).collect();
+        let gone: Vec<u32> =
+            self.table.iter().copied().filter(|&e| self.ents[e as usize].live && !exported.contains(&self.ents[e as usize].fp)).collect();
         for e in gone {
             self.drop_ent(e);
             self.maybe_free(e);

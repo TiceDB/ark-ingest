@@ -341,7 +341,6 @@ fn shard_main(k: usize, cfg: Arc<Config>, rx: Receiver<Vec<Msg>>, out: Sender<Ou
     }
 }
 
-
 impl Engine {
     pub fn new(mut cfg: Config) -> Result<Engine, String> {
         init_globals(&cfg)?;

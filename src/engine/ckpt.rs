@@ -238,8 +238,7 @@ impl Engine {
         }
         if self.strict.is_some() {
             let mps: HashMap<[u64; 2], crate::packet::MProto> = self.on_shards(sink, |_, sh| sh.ckpt_mprotos()).into_iter().flatten().collect();
-            let recs: Vec<(SesRec, crate::packet::MProto)> =
-                strict_recs.into_iter().filter_map(|r| mps.get(&r.fp).map(|&m| (r, m))).collect();
+            let recs: Vec<(SesRec, crate::packet::MProto)> = strict_recs.into_iter().filter_map(|r| mps.get(&r.fp).map(|&m| (r, m))).collect();
             self.strict.as_mut().unwrap().import(&recs);
         }
         Ok(counts.iter().sum())
