@@ -182,7 +182,7 @@ impl KafkaSink {
                                 // the local queue drains as deliveries are acknowledged
                                 rec = r;
                                 waited += 1;
-                                if waited % 600 == 0 {
+                                if waited.is_multiple_of(600) {
                                     eprintln!("WARNING - kafka producer queue full for {}s", waited / 10);
                                 }
                                 std::thread::sleep(Duration::from_millis(100));
