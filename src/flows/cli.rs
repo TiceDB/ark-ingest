@@ -163,15 +163,15 @@ pub fn run(cfg: Config, files: &[String], mode: OutMode, stats_json: Option<&str
     live.session_bytes.store(col.stats.doc_bytes, Ordering::Relaxed);
 
     let sink_stats = if let Some(c) = &es {
-        c.sink.flush();
-        while c.sink.pending_total() > 0 {
+        c.flush_docs();
+        while c.pending_docs() > 0 {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         if let Some(st) = stats {
             st.finish();
         }
         c.refresh();
-        Some(c.sink.stats())
+        Some(c.doc_stats())
     } else {
         None
     };
@@ -183,7 +183,7 @@ pub fn run(cfg: Config, files: &[String], mode: OutMode, stats_json: Option<&str
     if let Some(c) = es
         && let Ok(c) = Arc::try_unwrap(c)
     {
-        let _ = c.sink.finish();
+        let _ = c.finish();
     }
     let decode_discards: u64 = dec.stats.discards.iter().sum();
     let (ok, dup, dead) = sink_stats.as_ref().map(|s| (s.docs_ok, s.dup, s.dead_lettered)).unwrap_or((0, 0, 0));

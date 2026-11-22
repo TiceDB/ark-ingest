@@ -307,7 +307,7 @@ impl DocSink for WSink {
         {
             self.wise_failed.push(json!({"index": d.index, "id": d.id, "values": w.doc_lookups(&v)}));
         }
-        self.es.sink.submit(Op { action, index: d.index, id: d.id, body: d.body, tag: 0 });
+        self.es.submit_doc(Op { action, index: d.index, id: d.id, body: d.body, tag: 0 });
     }
 }
 
@@ -429,7 +429,7 @@ impl<'a> Run<'a> {
         let action = if lease.kind == "reparse" { Action::Index } else { Action::Create };
         let sink = WSink { es: es.clone(), action, fenced: fenced.clone(), drafts: HashMap::new(), deletes: vec![], emitted: 0, wise_failed: vec![] };
         let live = Arc::new(LiveCounters::default());
-        let dead0 = es.sink.stats().dead_lettered;
+        let dead0 = es.doc_stats().dead_lettered;
         let mut r = Run {
             ctx,
             lease,
@@ -649,8 +649,8 @@ impl<'a> Run<'a> {
 
     /// Every submitted document resolved (acked, duplicate or dead-lettered), then superseded drafts deleted.
     fn wait_acks(&mut self) -> Result<(), Stop> {
-        self.es.sink.flush();
-        while self.es.sink.pending_total() > 0 {
+        self.es.flush_docs();
+        while self.es.pending_docs() > 0 {
             self.check_fenced()?;
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -670,7 +670,7 @@ impl<'a> Run<'a> {
         let m = self.ctx.metrics;
         let Some(e) = self.engine.as_ref() else { return };
         let t = e.shard_totals();
-        let s = self.es.sink.stats();
+        let s = self.es.doc_stats();
         let cur = (e.totals.packets_read, e.totals.bytes_read, t.saved, self.sink.emitted);
         m.add(&m.packets_read, cur.0.saturating_sub(self.pushed.0));
         m.add(&m.bytes_read, cur.1.saturating_sub(self.pushed.1));
@@ -682,7 +682,7 @@ impl<'a> Run<'a> {
         m.spill_restores.store(t.spill_restores, Relaxed);
         m.spill_bytes.store(t.spill_bytes, Relaxed);
         m.unspillable_bytes.store(t.unspillable_bytes, Relaxed);
-        m.es_pending.store(self.es.sink.pending_total(), Relaxed);
+        m.es_pending.store(self.es.pending_docs(), Relaxed);
         let sc = (s.docs_ok, s.dup, s.dead_lettered, s.bulks, s.retries);
         let p = self.pushed_es;
         m.add(&m.docs_acked, sc.0.saturating_sub(p.0));
@@ -1149,7 +1149,7 @@ impl<'a> Run<'a> {
                         }
                         self.sink.drafts.insert(id_hash(id).to_string(), (d.index.clone(), id.clone()));
                     }
-                    self.es.sink.submit(Op { action: Action::Index, index: d.index, id: d.id, body: d.body, tag: 0 });
+                    self.es.submit_doc(Op { action: Action::Index, index: d.index, id: d.id, body: d.body, tag: 0 });
                 }
                 self.ctx.metrics.add(&self.ctx.metrics.drafts, n as u64);
             }
@@ -1167,7 +1167,7 @@ impl<'a> Run<'a> {
             self.push_metrics();
             st.finish();
         }
-        let s = self.es.sink.stats();
+        let s = self.es.doc_stats();
         let dead = s.dead_lettered - self.dead0;
         let mut files = std::mem::take(&mut self.results);
         let mut deadletters = vec![];

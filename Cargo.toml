@@ -32,10 +32,14 @@ hashbrown = { version = "0.17.1", default-features = false, features = ["inline-
 unsafe-libyaml = "0.2.11"
 ureq = { version = "2", default-features = false }
 pyo3 = { version = "0.30", optional = true, default-features = false, features = ["macros"] }
+# Kafka output (src/sink/kafka.rs): librdkafka built from source and linked statically.
+rdkafka = { version = "0.38", optional = true, default-features = false, features = ["ssl", "zstd", "libz"] }
 
 [features]
 default = ["python"]
 python = ["dep:pyo3"]
+# Kafka session output (upstream capture/plugins/kafka.c); needs make + a C compiler + OpenSSL headers.
+kafka = ["dep:rdkafka"]
 
 [workspace]
 members = [".", "crates/es-sink", "crates/arkime-pcap"]
