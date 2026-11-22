@@ -89,6 +89,180 @@ pub struct FlowRecord {
     pub sampling: u32,
     /// Optional per-flow values with an Arkime field (sFlow extended user/url/VNI records).
     pub extra: Option<Box<FlowExtra>>,
+    /// Exporter-only values written as the `flow.*` fields (`flowExtraFields`, see [`FF`]).
+    pub ff: Option<Box<FlowFields>>,
+}
+
+/// Kind of a `flow.*` field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FfKind {
+    Ip,
+    Int,
+    Str,
+}
+
+/// One `flow.*` field: expression, db field (IPs end in `Ip` so the sessions3 dynamic template maps them
+/// as `ip`), kind, friendly name, help, and the field a reverse-direction record's value goes to.
+pub struct FfDef {
+    pub exp: &'static str,
+    pub db: &'static str,
+    pub kind: FfKind,
+    pub friendly: &'static str,
+    pub help: &'static str,
+    pub swap: usize,
+}
+
+/// Indexes into [`FF`].
+pub mod ff {
+    pub const EXPORTER: usize = 0;
+    pub const DOMAIN: usize = 1;
+    pub const SAMPLING: usize = 2;
+    pub const NEXTHOP: usize = 3;
+    pub const BGP_NEXTHOP: usize = 4;
+    pub const SRC_AS: usize = 5;
+    pub const DST_AS: usize = 6;
+    pub const PREV_AS: usize = 7;
+    pub const NEXT_AS: usize = 8;
+    pub const IN_IF: usize = 9;
+    pub const OUT_IF: usize = 10;
+    pub const SRC_MASK: usize = 11;
+    pub const DST_MASK: usize = 12;
+    pub const TOS: usize = 13;
+    pub const END_REASON: usize = 14;
+    pub const NAT_SRC_IP: usize = 15;
+    pub const NAT_DST_IP: usize = 16;
+    pub const NAT_SRC_PORT: usize = 17;
+    pub const NAT_DST_PORT: usize = 18;
+    pub const NAT_EVENT: usize = 19;
+    pub const IN_VLAN: usize = 20;
+    pub const OUT_VLAN: usize = 21;
+    pub const MPLS: usize = 22;
+    pub const AS_PATH: usize = 23;
+    pub const COMMUNITY: usize = 24;
+    pub const LOCAL_PREF: usize = 25;
+}
+
+macro_rules! ffdef {
+    ($exp:literal, $db:literal, $k:ident, $fr:literal, $help:literal, $swap:expr) => {
+        FfDef { exp: $exp, db: $db, kind: FfKind::$k, friendly: $fr, help: $help, swap: $swap }
+    };
+}
+
+/// The `flow.*` field group (docs/INPUTS.md "Flow fields").
+pub const FF: &[FfDef] = &[
+    ffdef!("flow.exporter", "flow.exporterIp", Ip, "Flow Exporter", "Flow exporter / sFlow agent address", ff::EXPORTER),
+    ffdef!(
+        "flow.domainId",
+        "flow.domainId",
+        Int,
+        "Flow Domain Id",
+        "IPFIX observation domain, NetFlow v9 source id, v5 engine type/id, sFlow sub-agent",
+        ff::DOMAIN
+    ),
+    ffdef!("flow.samplingRate", "flow.samplingRate", Int, "Flow Sampling Rate", "Packet sampling interval reported by the exporter", ff::SAMPLING),
+    ffdef!("flow.nexthop", "flow.nexthopIp", Ip, "Flow Next Hop", "IP next hop of the flow", ff::NEXTHOP),
+    ffdef!("flow.bgpNexthop", "flow.bgpNexthopIp", Ip, "Flow BGP Next Hop", "BGP next hop of the flow", ff::BGP_NEXTHOP),
+    ffdef!("flow.srcAs", "flow.srcAs", Int, "Flow Src AS", "Source BGP AS number reported by the exporter", ff::DST_AS),
+    ffdef!("flow.dstAs", "flow.dstAs", Int, "Flow Dst AS", "Destination BGP AS number reported by the exporter", ff::SRC_AS),
+    ffdef!("flow.prevAs", "flow.prevAs", Int, "Flow Prev AS", "Previous adjacent (source peer) BGP AS", ff::NEXT_AS),
+    ffdef!("flow.nextAs", "flow.nextAs", Int, "Flow Next AS", "Next adjacent (destination peer) BGP AS", ff::PREV_AS),
+    ffdef!("flow.inIf", "flow.inIf", Int, "Flow Input If", "Input interface (SNMP ifIndex)", ff::OUT_IF),
+    ffdef!("flow.outIf", "flow.outIf", Int, "Flow Output If", "Output interface (SNMP ifIndex)", ff::IN_IF),
+    ffdef!("flow.srcMask", "flow.srcMask", Int, "Flow Src Mask", "Source prefix length", ff::DST_MASK),
+    ffdef!("flow.dstMask", "flow.dstMask", Int, "Flow Dst Mask", "Destination prefix length", ff::SRC_MASK),
+    ffdef!("flow.tos", "flow.tos", Int, "Flow ToS", "IP type of service byte (DSCP = tos >> 2)", ff::TOS),
+    ffdef!(
+        "flow.endReason",
+        "flow.endReason",
+        Int,
+        "Flow End Reason",
+        "IPFIX flowEndReason (1 idle, 2 active, 3 end detected, 4 forced, 5 lack of resources)",
+        ff::END_REASON
+    ),
+    ffdef!("flow.natSrcIp", "flow.natSrcIp", Ip, "Flow NAT Src IP", "Post-NAT source address", ff::NAT_DST_IP),
+    ffdef!("flow.natDstIp", "flow.natDstIp", Ip, "Flow NAT Dst IP", "Post-NAT destination address", ff::NAT_SRC_IP),
+    ffdef!("flow.natSrcPort", "flow.natSrcPort", Int, "Flow NAT Src Port", "Post-NAPT source port", ff::NAT_DST_PORT),
+    ffdef!("flow.natDstPort", "flow.natDstPort", Int, "Flow NAT Dst Port", "Post-NAPT destination port", ff::NAT_SRC_PORT),
+    ffdef!("flow.natEvent", "flow.natEvent", Int, "Flow NAT Event", "IPFIX natEvent", ff::NAT_EVENT),
+    ffdef!("flow.inVlan", "flow.inVlan", Int, "Flow Input VLAN", "Ingress VLAN id", ff::OUT_VLAN),
+    ffdef!("flow.outVlan", "flow.outVlan", Int, "Flow Output VLAN", "Egress (post) VLAN id", ff::IN_VLAN),
+    ffdef!("flow.mplsLabel", "flow.mplsLabel", Int, "Flow MPLS Label", "MPLS label (20-bit label value)", ff::MPLS),
+    ffdef!("flow.asPath", "flow.asPath", Str, "Flow AS Path", "BGP AS path to the destination (sFlow extended gateway)", ff::AS_PATH),
+    ffdef!("flow.community", "flow.community", Str, "Flow BGP Community", "BGP community as high:low (sFlow extended gateway)", ff::COMMUNITY),
+    ffdef!("flow.localPref", "flow.localPref", Int, "Flow Local Pref", "BGP local preference (sFlow extended gateway)", ff::LOCAL_PREF),
+];
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum FfVal {
+    Ip([u8; 16]),
+    Int(u64),
+    Str(String),
+}
+
+/// Distinct `flow.*` values (at most 16 per field), in arrival order. Zero values (0, 0.0.0.0, ::)
+/// mean "not reported" in every flow format and are not stored.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FlowFields {
+    pub v: Vec<(u8, FfVal)>,
+}
+
+impl FlowFields {
+    fn push(&mut self, i: usize, x: FfVal) {
+        if self.v.iter().filter(|(j, _)| *j as usize == i).count() < 16 && !self.v.iter().any(|(j, y)| *j as usize == i && *y == x) {
+            self.v.push((i as u8, x));
+        }
+    }
+    pub fn ip(&mut self, i: usize, a: [u8; 16]) {
+        if a != [0; 16] && a != v4([0; 4]) {
+            self.push(i, FfVal::Ip(a));
+        }
+    }
+    pub fn int(&mut self, i: usize, n: u64) {
+        if n != 0 {
+            self.push(i, FfVal::Int(n));
+        }
+    }
+    pub fn str(&mut self, i: usize, s: String) {
+        if !s.is_empty() {
+            self.push(i, FfVal::Str(s));
+        }
+    }
+    /// Add `o`'s values; `reverse`: `o` describes the opposite direction (src/dst, in/out swapped).
+    pub fn merge(&mut self, o: &FlowFields, reverse: bool) {
+        for (i, x) in &o.v {
+            let i = *i as usize;
+            self.push(if reverse { FF[i].swap } else { i }, x.clone());
+        }
+    }
+    pub fn get(&self, i: usize) -> impl Iterator<Item = &FfVal> {
+        self.v.iter().filter(move |(j, _)| *j as usize == i).map(|(_, x)| x)
+    }
+}
+
+/// Merge optional `flow.*` values.
+pub fn merge_ff(dst: &mut Option<Box<FlowFields>>, src: &Option<Box<FlowFields>>, reverse: bool) {
+    if let Some(s) = src
+        && !s.v.is_empty()
+    {
+        dst.get_or_insert_with(Default::default).merge(s, reverse);
+    }
+}
+
+/// Register the `flow.*` fields (field docs in `<prefix>fields`) unless `flowExtraFields=false`.
+/// Runs after the registry is installed; existing fields are left alone.
+pub fn define_fields(cfg: &Config) {
+    if !cfg.raw.boolean("flowExtraFields", true) {
+        return;
+    }
+    use crate::field::{FieldType, define_runtime, flags};
+    for d in FF {
+        let (kind, ft) = match d.kind {
+            FfKind::Ip => ("ip", FieldType::IpGHash),
+            FfKind::Int => ("integer", FieldType::IntGHash),
+            FfKind::Str => ("termfield", FieldType::StrHash),
+        };
+        define_runtime(|r| r.define("flow", kind, d.exp, d.friendly, d.db, d.help, ft, flags::CNT));
+    }
 }
 
 /// Values only some exporters carry; written as the Arkime fields `user`, `http.host`, `http.uri`, `vni`.
@@ -177,6 +351,8 @@ pub struct FlowOptions {
     pub max_orphan_bytes: usize,
     pub extra_tags: Vec<String>,
     pub exporter_tag: bool,
+    /// Write the `flow.*` fields (`flowExtraFields`, default true).
+    pub extra_fields: bool,
 }
 
 pub const DEFAULT_PORTS: &str = "2055;2056;4739;6343;9995;9996";
@@ -200,6 +376,7 @@ impl FlowOptions {
             max_orphan_bytes: r.int("flowMaxOrphanBytes", 16 << 20, 0, u32::MAX) as usize,
             extra_tags: r.str_list("flowTags", Some("")).unwrap_or_default(),
             exporter_tag: r.boolean("flowExporterTag", true),
+            extra_fields: r.boolean("flowExtraFields", true),
         }
     }
 
@@ -294,6 +471,7 @@ pub struct Collector {
 impl Collector {
     pub fn new(cfg: std::sync::Arc<Config>) -> Collector {
         let opt = FlowOptions::from_config(&cfg);
+        define_fields(&cfg);
         Collector {
             nf: netflow::NetflowDecoder::new(opt.clone()),
             sf: sflow::SflowDecoder::new(cfg.clone(), opt.clone()),

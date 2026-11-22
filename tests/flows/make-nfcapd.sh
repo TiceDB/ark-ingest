@@ -7,7 +7,8 @@
 #   nfdump 1.7 on a big-endian host (S390X_ROOT: Ubuntu's s390x nfdump package + libs extracted there,
 #   run with qemu-s390x):                                  DATADIR/nfcapdbe.{none,lzo,bz2,lz4,zstd}
 # plus nfdump's own view of each file: DATADIR/<file>.txt (`nfdump -r FILE -q -N -o fmt:...` with times,
-# endpoints, in/out counters, exporter, flags, VLAN; run with the nfdump that wrote it).
+# endpoints, in/out counters, exporter, flags, VLAN and the values behind the flow.* fields; run with the
+# nfdump that wrote it).
 # tests/flows/verify_nfdump.py compares ark-ingest's documents to these.
 # Build nfdump 1.6:  git clone -b v1.6.25 https://github.com/phaag/nfdump && cd nfdump &&
 #                    ./autogen.sh && ./configure --prefix=$HOME/nfdump16 && make CFLAGS="-O1 -fcommon" install
@@ -17,7 +18,9 @@ N16=${2:-}
 BE=${3:-}
 HERE=$(cd "$(dirname "$0")" && pwd)
 PORT=$((20000 + RANDOM % 20000))
-FMT='fmt:%ts|%te|%pr|%sa|%sp|%da|%dp|%ipkt|%ibyt|%opkt|%obyt|%ra|%flg|%svln'
+FMT='fmt:%ts|%te|%pr|%sa|%sp|%da|%dp|%ipkt|%ibyt|%opkt|%obyt|%ra|%flg|%svln|%eng|%nh|%nhb|%sas|%das|%nas|%pas|%in|%out|%smk|%dmk|%stos|%end|%dvln|%mpls1|%mpls2|%xsa|%xda|%xsp|%xdp|%evt'
+# nfdump 1.6 built without NSEL has no NAT tokens (and stores no NAT extensions)
+FMT16=${FMT%|%xsa*}
 export TZ=UTC
 
 collect() {  # collect BIN_NFCAPD WORKDIR VERSION
@@ -55,7 +58,7 @@ if [ -n "$N16" ]; then
   for z in none lzo bz2 lz4; do
     case $z in none) o="";; lzo) o=-z;; bz2) o=-j;; lz4) o=-y;; esac
     "$N16/nfdump" -r "$F" $o -w "$D/nfcapd16.$z"
-    "$N16/nfdump" -r "$D/nfcapd16.$z" -q -N -o "$FMT" > "$D/nfcapd16.$z.txt"
+    "$N16/nfdump" -r "$D/nfcapd16.$z" -q -N -o "$FMT16" > "$D/nfcapd16.$z.txt"
   done
 fi
 if [ -n "$BE" ]; then

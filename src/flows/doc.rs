@@ -7,7 +7,7 @@ use std::sync::Arc;
 use base64::Engine as _;
 use sha1::{Digest, Sha1};
 
-use super::{FlowOptions, FlowRecord, is_v4};
+use super::{FF, FfKind, FfVal, FlowFields, FlowOptions, FlowRecord, ff, is_v4};
 use crate::config::Config;
 use crate::db::{Doc, index_suffix, ip_str};
 use crate::geo::{GeoInfo, geo};
@@ -78,6 +78,58 @@ fn extra_fields(o: &mut String, x: &super::FlowExtra) {
             h.push(format!("\"uriCnt\":{},\"uri\":[{}]", x.uris.len(), str_array(&x.uris)));
         }
         o.push_str(&format!("\"http\":{{{}}},", h.join(",")));
+    }
+}
+
+/// The `flow.*` fields (`flowExtraFields`): exporter, domain and the decoders' values, CNT arrays like
+/// `db.rs` writes IpGHash/IntGHash/StrHash fields (IPs with `<base>GEO`/`ASN`/`RIR` when known).
+fn flow_fields(o: &mut String, r: &FlowRecord) {
+    let mut x = FlowFields::default();
+    x.ip(ff::EXPORTER, r.exporter);
+    x.int(ff::DOMAIN, r.domain as u64);
+    if let Some(f) = &r.ff {
+        x.merge(f, false);
+    }
+    let g = geo();
+    let mut parts = Vec::new();
+    for (i, d) in FF.iter().enumerate() {
+        let vals: Vec<&FfVal> = x.get(i).collect();
+        if vals.is_empty() {
+            continue;
+        }
+        let leaf = &d.db["flow.".len()..];
+        let items: Vec<String> = vals
+            .iter()
+            .map(|v| match v {
+                FfVal::Ip(a) => format!("\"{}\"", ip_str(a)),
+                FfVal::Int(n) => n.to_string(),
+                FfVal::Str(s) => serde_json::to_string(s).unwrap(),
+            })
+            .collect();
+        parts.push(format!("\"{leaf}Cnt\":{},\"{leaf}\":[{}]", items.len(), items.join(",")));
+        if d.kind == FfKind::Ip {
+            let geos: Vec<GeoInfo> = vals.iter().map(|v| if let FfVal::Ip(a) = v { g.lookup(a) } else { GeoInfo::default() }).collect();
+            let base = &leaf[..leaf.len() - 2];
+            let arr = |f: &dyn Fn(&GeoInfo) -> Option<String>| -> Option<String> {
+                let v: Vec<Option<String>> = geos.iter().map(f).collect();
+                if v.iter().all(|x| x.is_none()) {
+                    return None;
+                }
+                Some(v.into_iter().map(|x| serde_json::to_string(&x.unwrap_or_else(|| "---".into())).unwrap()).collect::<Vec<_>>().join(","))
+            };
+            if let Some(a) = arr(&|g| g.country.clone()) {
+                parts.push(format!("\"{base}GEO\":[{a}]"));
+            }
+            if let Some(a) = arr(&|g| g.asn.as_ref().map(|n| format!("AS{} {n}", g.as_num))) {
+                parts.push(format!("\"{base}ASN\":[{a}]"));
+            }
+            if let Some(a) = arr(&|g| g.rir.clone()) {
+                parts.push(format!("\"{base}RIR\":[{a}]"));
+            }
+        }
+    }
+    if !parts.is_empty() {
+        o.push_str(&format!("\"flow\":{{{}}},", parts.join(",")));
     }
 }
 
@@ -244,6 +296,9 @@ impl DocBuilder {
         o.push_str(&format!("\"protocolCnt\":1,\"protocol\":[\"{}\"],", proto_name(r.proto)));
         if let Some(x) = &r.extra {
             extra_fields(&mut o, x);
+        }
+        if self.opt.extra_fields {
+            flow_fields(&mut o, r);
         }
         let tags = self.tags(r);
         let tj: Vec<String> = tags.iter().map(|t| serde_json::to_string(t).unwrap()).collect();
