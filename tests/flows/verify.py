@@ -73,7 +73,7 @@ def main():
                     ok = False
         else:
             ok = (s['packets'], s['bytes'], t['packets'], t['bytes']) == (e['packets'], e['bytes'], e['rpackets'], e['rbytes'])
-            tol = 1000 if kind in ('ipfix',) else 0   # IPFIX template 301 (v6) has second resolution
+            tol = 1000 if kind.startswith('ipfix') else 0   # IPFIX template 301 (v6) has second resolution
             ok = ok and abs(d['firstPacket'] - e['first']) <= tol and abs(d['lastPacket'] - e['last']) <= tol
         if not ok:
             print('mismatch', k, 'got', s.get('packets'), s.get('bytes'), t.get('packets'), t.get('bytes'),
