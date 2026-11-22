@@ -14,6 +14,7 @@ fn done(id: i64) -> FileResult {
         packets: None,
         arkime_file_num: None,
         error: None,
+        files_doc: None,
     }
 }
 
@@ -27,6 +28,7 @@ fn complete(generation: i64, files: Vec<FileResult>, state: &str) -> CompleteReq
         state: state.into(),
         deadletters: vec![],
         wise_retry: vec![],
+        partition: None,
     }
 }
 
