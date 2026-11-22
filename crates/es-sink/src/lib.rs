@@ -19,7 +19,7 @@ mod client;
 pub mod response;
 
 use client::Client;
-use response::{BULK_FILTER_PATH, Outcome, WholeOutcome, classify_item, classify_whole, parse_bulk_response};
+use response::{BULK_FILTER_PATH, Outcome, WholeOutcome, classify_item_error, classify_whole, parse_bulk_response};
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::fs::{File, OpenOptions};
@@ -596,21 +596,18 @@ impl Inner {
                                     retry = ops;
                                 }
                                 Ok(p) if p.items.len() != ops.len() => {
-                                    if p.errors {
-                                        last_err = format!("bulk reply has {} items for {} ops", p.items.len(), ops.len());
-                                        retry = ops;
-                                    } else {
-                                        // ES says nothing failed
-                                        self.stats.docs_ok.fetch_add(ops.len() as u64, Ordering::Relaxed);
-                                        self.resolve(&ops);
-                                    }
+                                    // Not a complete ES reply (e.g. `{"errors":false}` from something in between):
+                                    // nothing is known about the items, so resend them all (a `create` that did
+                                    // land comes back as 409).
+                                    last_err = format!("bulk reply has {} items for {} ops", p.items.len(), ops.len());
+                                    retry = ops;
                                 }
                                 Ok(p) => {
                                     let mut done = Vec::with_capacity(ops.len());
                                     let mut dead = Vec::new();
                                     let (mut ok, mut dup) = (0u64, 0u64);
                                     for (op, item) in ops.into_iter().zip(p.items) {
-                                        match classify_item(op.op.action, item.status) {
+                                        match classify_item_error(op.op.action, item.status, item.error.as_ref()) {
                                             Outcome::Ok => {
                                                 ok += 1;
                                                 done.push(op);
