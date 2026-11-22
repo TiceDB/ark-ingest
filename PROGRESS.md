@@ -307,6 +307,11 @@ cargo test --release            # all pass (213 lib tests + integration tests; t
 16.9 s, bulk 2.4 vs 7.7 s; peak RSS ~10x lower (scan 339 MB vs 3.3 GB). scan5 (2.5M flows): ours 22.4 s at
 1.23 GB, upstream killed at 6 GB. ES mode is ES-bound (mixed 39.9 vs 44.7 s) at half the client CPU; all runs
 indexed exactly the expected docs. With `compressESLevel=6` mixed sends 51.9 MB vs upstream 53.1 MB.
+Hostile ES (bench/ES-STRESS.md, `bench/es-stress.sh`): starved / restarted / toxiproxy / flood-stage / write-block /
+mapping-conflict ES: ark-ingest 0 lost and 0 duplicated in every scenario (mapping: exit 4, exactly the rejected docs
+dead-lettered); upstream silently lost up to 98% with exit 0 (12 of 14 runs). Fixed: item 403
+`cluster_block_exception` (ES 7 / OpenSearch read-only block) is retried, not dead-lettered; an incomplete bulk
+reply is resent. CI guard: `tests/es_chaos.rs` (in-process fake ES, ~20 s).
 
 ## Known gaps / future work
 Inputs
