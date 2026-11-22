@@ -74,6 +74,7 @@ impl WFile {
             num: self.num,
             sessions_started: self.sessions_started,
             sessions_present: self.sessions_present,
+            interface_offsets: None,
         }
     }
 }
@@ -835,7 +836,8 @@ impl<'a> Run<'a> {
                         if t.files.len() <= idx as usize {
                             t.files.resize(idx as usize + 1, InputFile::default());
                         }
-                        t.files[idx as usize] = InputFile { name: f.path.clone(), size, num, ..Default::default() };
+                        let interface_offsets = if self.es.arkime7_files() { crate::reader::pcapng_interface_offsets(&f.path) } else { None };
+                        t.files[idx as usize] = InputFile { name: f.path.clone(), size, num, interface_offsets, ..Default::default() };
                     }
                     let info = writer::sniff_input(&f.path);
                     if storage.set_input(idx, info) {
