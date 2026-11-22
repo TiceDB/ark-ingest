@@ -1,0 +1,93 @@
+{{- if and .Values.viewer.enabled (gt (int .Values.viewer.nodeGroups.count) 0) }}
+{{- $fullname := include "ark.fullname" . -}}
+{{- $v := .Values.viewer -}}
+{{- $secretName := $v.existingSecret | default (printf "%s-viewer" $fullname) -}}
+{{- range $i := until (int $v.nodeGroups.count) }}
+{{- $name := printf "%s-viewer-vg%d" $fullname $i }}
+{{- $component := printf "viewer-vg%d" $i }}
+---
+# Node group viewer {{ $i }}: API only (Parliament /api/parliament, Capture Stats) over the filtered aliases
+# <prefix>vg<i>_* that scripts/viewer-scale.sh groups creates (docs/DEPLOY.md §4).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "ark.labels" (dict "ctx" $ "component" $component) | nindent 4 }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "ark.selectorLabels" (dict "ctx" $ "component" $component) | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "ark.selectorLabels" (dict "ctx" $ "component" $component) | nindent 8 }}
+      annotations:
+        checksum/config: {{ printf "%s%s%s" $v.config $v.extraConfig $.Values.elasticsearch.url | sha256sum }}
+    spec:
+      automountServiceAccountToken: false
+      {{- with $.Values.imagePullSecrets }}
+      imagePullSecrets: {{ toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: viewer
+          image: {{ include "ark.image" (dict "ctx" $ "image" $v.image) }}
+          imagePullPolicy: {{ $v.image.pullPolicy }}
+          command: ["/opt/arkime/bin/docker.sh", "viewer"]
+          env:
+            - { name: ARKIME__prefix, value: {{ printf "%svg%d_" $.Values.elasticsearch.prefix $i | quote }} }
+            - { name: ARKIME__usersPrefix, value: {{ $.Values.elasticsearch.prefix | quote }} }
+            - { name: ARKIME__usersElasticsearch, value: {{ $.Values.elasticsearch.url | quote }} }
+            - { name: ARKIME__cronQueries, value: "false" }
+            - name: ARKIME__passwordSecret
+              valueFrom: { secretKeyRef: { name: {{ $secretName }}, key: passwordSecret } }
+            - name: ARKIME__serverSecret
+              valueFrom: { secretKeyRef: { name: {{ $secretName }}, key: serverSecret } }
+            {{- if $.Values.elasticsearch.existingSecret }}
+            - name: ES_USERNAME
+              valueFrom: { secretKeyRef: { name: {{ $.Values.elasticsearch.existingSecret }}, key: {{ $.Values.elasticsearch.usernameKey }} } }
+            - name: ES_PASSWORD
+              valueFrom: { secretKeyRef: { name: {{ $.Values.elasticsearch.existingSecret }}, key: {{ $.Values.elasticsearch.passwordKey }} } }
+            - name: ARKIME__elasticsearchBasicAuth
+              value: "$(ES_USERNAME):$(ES_PASSWORD)"
+            - name: ARKIME__usersElasticsearchBasicAuth
+              value: "$(ES_USERNAME):$(ES_PASSWORD)"
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: {{ $v.config.viewPort }}
+          readinessProbe:
+            tcpSocket: { port: http }
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          resources: {{ toYaml $v.nodeGroups.resources | nindent 12 }}
+          volumeMounts:
+            - { name: config, mountPath: /opt/arkime/etc/config.ini, subPath: config.ini, readOnly: true }
+      volumes:
+        - name: config
+          configMap:
+            name: {{ $fullname }}-viewer
+      {{- with $v.nodeSelector }}
+      nodeSelector: {{ toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $v.tolerations }}
+      tolerations: {{ toYaml . | nindent 8 }}
+      {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "ark.labels" (dict "ctx" $ "component" $component) | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "ark.selectorLabels" (dict "ctx" $ "component" $component) | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ $v.service.port }}
+      targetPort: http
+{{- end }}
+{{- end }}
