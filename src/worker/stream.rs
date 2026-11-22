@@ -43,6 +43,8 @@ pub struct Ctx {
     pub fields_done: Mutex<HashSet<String>>,
     /// Late files handed back for a re-parse window (a second time they are processed separately).
     pub late_handed_back: Mutex<HashSet<i64>>,
+    /// Postgres cluster db: writes merged files doc counters handed out by the coordinator.
+    pub counters: Option<super::counters::CounterWriter>,
 }
 
 // ------------------------------------------------------------------------------- state
@@ -1414,14 +1416,22 @@ impl<'a> Run<'a> {
             Ok(v) => {
                 merged = self.part_idx.is_some() && v["partitions_pending"].as_i64() == Some(0);
                 // partitioned batch merged: the summed sessions counters of the in-place files docs,
-                // unless the coordinator wrote them (an Elasticsearch cluster db, or its clusterDbUrl)
-                if merged && self.es.pg.is_some() && v["files_docs_written"] != json!(true) {
-                    for d in v["files_docs"].as_array().into_iter().flatten() {
-                        if let (Some(n), Some(a), Some(b)) = (d["num"].as_u64(), d["started"].as_i64(), d["present"].as_i64())
-                            && let Err(e) = self.es.set_files_doc_sessions(n as u32, a, b)
-                        {
-                            eprintln!("WARNING - files doc {n} session counters: {e}");
-                        }
+                // recorded by the coordinator; handed to us when it can't write them itself (a
+                // Postgres cluster db without its clusterDbUrl). Unacknowledged ones come back with
+                // a later lease answer (to any Postgres worker), so a crash here loses nothing.
+                if let Some(rows) = v["files_counters"].as_array().filter(|r| !r.is_empty())
+                    && let Some(cw) = &self.ctx.counters
+                {
+                    if std::env::var("ARK_WORKER_FAULT").is_ok_and(|f| f == "kill-after-merge") {
+                        eprintln!("INFO - ARK_WORKER_FAULT=kill-after-merge: SIGKILL before writing the merged counters");
+                        // SAFETY: plain syscall (testing hook)
+                        unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
+                    }
+                    let ids = cw.apply(rows);
+                    if !ids.is_empty()
+                        && let Err(e) = self.ctx.coord.counters_applied(&ids)
+                    {
+                        eprintln!("WARNING - acknowledging files doc counters: {e}");
                     }
                 }
                 eprintln!(

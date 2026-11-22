@@ -65,6 +65,10 @@ pub struct LeaseConfig {
     pub partition_bytes_per_hour: u64,
     /// Upper bound for automatic and explicit partition counts. Default 16.
     pub max_partitions: u32,
+    /// Merged files doc counters handed to a worker (Postgres cluster db without
+    /// `elasticsearch.clusterDbUrl`) and not acknowledged are handed out again after this many seconds.
+    /// Default 30.
+    pub files_counters_resend_seconds: u64,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -268,6 +272,7 @@ impl Default for LeaseConfig {
             max_capacity: 64,
             partition_bytes_per_hour: 0,
             max_partitions: 16,
+            files_counters_resend_seconds: 30,
         }
     }
 }

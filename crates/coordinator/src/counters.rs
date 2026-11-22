@@ -10,15 +10,12 @@
 //! - Postgres cluster db without `clusterDbUrl`: the completing worker gets them in the `complete`
 //!   answer (`files_counters`), writes them and acknowledges (`POST /v1/files_counters/applied`);
 //!   unacknowledged rows are handed to the next lease request of any worker that declares
-//!   `cluster_db: "postgres"` (again after 30 s while unacknowledged).
+//!   `cluster_db: "postgres"` (again after `leases.filesCountersResendSeconds` while unacknowledged).
 
 use crate::state::AppState;
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 use tokio_postgres::GenericClient;
-
-/// Seconds before an unacknowledged row is handed to a worker again.
-const HAND_OUT_AGAIN_SECONDS: f64 = 30.0;
 
 /// Whether the coordinator itself writes the counters of a batch whose workers use `cluster_db`.
 pub fn coordinator_applies(st: &AppState, cluster_db: &str) -> bool {
@@ -123,7 +120,7 @@ pub async fn hand_out(st: &AppState, limit: i64) -> anyhow::Result<Vec<Value>> {
                    AND (handed_out_at IS NULL OR handed_out_at < now() - make_interval(secs => $1))
                  ORDER BY id LIMIT $2 FOR UPDATE SKIP LOCKED)
              RETURNING id, node, num, sessions_started, sessions_present",
-            &[&HAND_OUT_AGAIN_SECONDS, &limit],
+            &[&(st.cfg.leases.files_counters_resend_seconds as f64), &limit],
         )
         .await?;
     let mut out: Vec<Value> = rows
