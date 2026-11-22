@@ -15,6 +15,7 @@ or where Arkime behaviour looks like a bug that we currently *match*.
 | Fields registration | `_bulk` of docs of loaded parsers whose db field is missing | same docs, from `src/arkime_fields.tsv` (Arkime's own field docs, so unported parsers' fields exist too) + registry fields not in it; parsers in `disableParsers` skipped by field group |
 | `stats` doc in offline mode | plain POST (external version only for live capture) | always external version (bumps past tombstones on 409) |
 | `dstats` | intervals 5, 60, 600 | `dstatsIntervals` (default `60;600`) |
+| `dstats` with thousands of nodes | one doc per node per slot (the viewer's Total/Average reads at most 100000 of them) | optional `dstatsNode=<name>`: no per-node dstats; every writer adds its deltas into the aligned slots of one pseudo-node (scripted upsert) and into a `<name>` stats doc, deltas flushed at exit (docs/DEPLOY.md §4). Default unset = upstream |
 | Files of a re-ingested pcap | new file number each run | same (file-level dedup is the ledger's job); session docs dedup by id |
 | `--dryrun` | no file numbers, positions without markers | builds documents exactly like ES mode (local file numbers 1, 2, ...) and discards them |
 | Array order of hash-backed fields | uthash/glib bucket order | insertion order (JSON arrays compare equal after sorting) |

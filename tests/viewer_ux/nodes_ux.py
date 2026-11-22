@@ -266,6 +266,37 @@ def es_sum(index, iv, start, stop, field='deltaPackets', tfield='currentTime'):
     return int(r['aggregations']['s']['value']), r['hits']['total']['value']
 
 
+def check_writers(es, prefix, W):
+    """the real ark-ingest path: 4 interfaces x 3 runs as concurrent processes with dstatsNode=fleet;
+    the fleet dstats of every interval must hold exactly the packets read (deltas flushed at exit)"""
+    import glob
+    from concurrent.futures import ThreadPoolExecutor
+    W.es_prefix_init(prefix)
+    pcaps = sorted(glob.glob(f'{ARKIME}/tests/pcap/*.pcap'))[:40]
+
+    def run(node):
+        read = 0
+        for _ in range(3):
+            out = subprocess.run([BIN, '-c', f'{REPO}/oracle/compare.ini', '-n', node, '-o', f'elasticsearch={es}', '-o', f'prefix={prefix}_',
+                                  '-o', 'dstatsNode=fleet', '-o', 'dstatsIntervals=1;60', '-o', 'noLockPcap=true']
+                                 + [x for f in pcaps for x in ('-r', f)], capture_output=True, text=True, cwd=f'{ARKIME}/tests').stderr
+            read += int(out.rsplit('packets_read=', 1)[1].split()[0])
+        return read
+
+    try:
+        with ThreadPoolExecutor(4) as ex:
+            read = sum(ex.map(run, [f'if-rw{i}' for i in range(4)]))
+        requests.post(f'{es}/{prefix}_dstats,{prefix}_files/_refresh')
+        got = {iv: es_sum(f'{prefix}_dstats', iv, 0, int(time.time()) + 60) for iv in (1, 60)}
+        locked = requests.post(f'{es}/{prefix}_files/_count', json={'query': {'term': {'locked': 1}}}).json()['count']
+        ok = all(v[0] == read for v in got.values()) and locked == 0
+        log(f'{"PASS" if ok else "FAIL"} ark-ingest writers: {read} packets read by 12 processes; fleet dstats sums '
+            f'{ {iv: v[0] for iv, v in got.items()} } over { {iv: v[1] for iv, v in got.items()} } docs; locked files={locked}')
+        return ok
+    finally:
+        W.es_prefix_delete(prefix)
+
+
 def measure_scale(url, purl, nodes, now):
     """--scale: exact Total/Average, Parliament through the filtered prefix, retention column"""
     res, ok = {}, True
@@ -296,8 +327,10 @@ def measure_scale(url, purl, nodes, now):
         check(f'fleet docs {iv}s = per-interface sum', agg == raw, f'{agg} == {raw}')
     j, t = get(url, '/api/stats', {'length': 5000})
     ret = [x['nodeName'] for x in j['data'] if x.get('retention')]
-    check('retention column', len(ret) == min(1000, len(nodes)) and ret == sorted(nodes)[:len(ret)],
-          f'{len(ret)} of {len(j["data"])} rows have retention (terms size 1000: the 1000 lowest node names), {t * 1000:.0f} ms')
+    # apiStats.js getStats: terms {field: 'node', size: 1000} over locked=0 files -> at most 1000 nodes
+    check('retention column', len(ret) == min(1000, len(nodes)),
+          f'{len(ret)} of {len(j["data"])} rows have retention (files terms agg size 1000: at most 1000 nodes, '
+          f'first {ret[:1]} last {ret[-1:]}), {t * 1000:.0f} ms')
     j, t = get(url, '/api/stats', {'length': 50, 'filter': 'fleet$'})
     check('Capture Graphs fleet row', [x['nodeName'] for x in j['data']] == ['fleet'], f'filter fleet$ -> {[x["nodeName"] for x in j["data"]]}')
     j, t = get(url, '/api/parliament')
@@ -345,6 +378,7 @@ def main():
                                        f'usersPrefix={a.prefix}_\nusersElasticsearch={a.es}\n')
             names.append(pname)
             res = measure_scale(url, purl, nodes, now)
+            res['ok'] &= check_writers(a.es, f'{a.prefix}rw', W)
         else:
             res = measure(url, nodes, now)
         out = {'nodes': a.nodes, 'docs': cnt, 'results': res}
