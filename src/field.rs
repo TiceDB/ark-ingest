@@ -142,6 +142,10 @@ pub struct FieldRegistry {
     pub protocol: FieldId,
     pub tags: FieldId,
     pub user: FieldId,
+    /// Source field position -> key of its `*Tokens` copy (e.g. "hostTokens"), from the FAKE
+    /// `...Tokens` field definitions (Arkime 7 field.c). Emitted only by sessions stores without ES's
+    /// copy_to + wordSplit analyzer (ClickHouse, `Config::doc_tokens`).
+    pub tokens: HashMap<usize, String>,
     /// Internal (getter / `.cnt`) positions allocated after Arkime's 22 core getters, counted down from
     /// ARKIME_FIELDS_MAX like `config.minInternalField`: `<exp>.cnt` of every CNT define call and parser
     /// getters (`arkime_field_by_exp_add_internal`), in registration order. Only used to give scripts the
@@ -262,6 +266,13 @@ impl FieldRegistry {
             // Fake fields are only advertised to the viewer; an existing real field keeps its slot.
             if let Some(&i) = self.by_db.get(db) {
                 return FieldId(self.infos[i].pos);
+            }
+            // A fake `*Tokens` field is the analyzed copy of its (earlier defined) source field.
+            if let Some(src) = db.strip_suffix("Tokens")
+                && let Some(&i) = self.by_db.get(src)
+            {
+                let key = db.rsplit('.').next().unwrap_or(db);
+                self.tokens.insert(self.infos[i].pos as usize, key.to_string());
             }
             return FieldId::NONE;
         }

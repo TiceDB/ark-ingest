@@ -366,6 +366,29 @@ const KNOWN_KEYS: &[&str] = &[
     "wiseExcludeDomains",
     "wiseMaxHold",
     "wiseMaxParked",
+    // session outputs (src/sink): Kafka plugin, Arkime 7 sessions db
+    "sessionsDbUrl",
+    "sessionsDbPrefix",
+    "dbUrl",
+    "kafkaBootstrapServers",
+    "kafkaTopic",
+    "kafkaSSL",
+    "kafkaSSLCALocation",
+    "kafkaSSLCertificateLocation",
+    "kafkaSSLKeyLocation",
+    "kafkaSSLKeyPassword",
+    "kafkaSASLMechanism",
+    "kafkaSASLUsername",
+    "kafkaSASLPassword",
+    "kafkaMsgFormat",
+    "kafkaMessageKey",
+    "clickhouseUser",
+    "clickhousePassword",
+    "clickhouseDatabase",
+    "clickhouseSessionsTable",
+    "clickhouseMaxBatchDocs",
+    "clickhouseMaxBatchBytes",
+    "schemaVersion",
     // index layout (PLAN §4.11)
     "indexMode",
     "indexGroup",
@@ -414,6 +437,11 @@ pub struct Config {
     pub enable_packet_len: bool,
     pub gap_packet_pos: bool,
     pub auto_generate_id: u32,
+    /// Arkime 7 sendIndexInDoc: `"index"` and `"_id"` inside the session document (ClickHouse
+    /// sessions store, `kafkaMsgFormat=doc`). Set by `crate::sink::configure`.
+    pub doc_index_in_doc: bool,
+    /// Arkime 7 tokens emission: capture writes the `*Tokens` fields itself (ClickHouse).
+    pub doc_tokens: bool,
     pub ether_save_pcap: Vec<u64>, // 1024 words, bit per ethertype
     pub ip_save_pcap: [u64; 4],
     pub corrupt_save_pcap: bool,
@@ -430,6 +458,22 @@ pub struct Config {
     pub extra_tags: Vec<String>,
     /// `--op FieldExpr=value` (config.extraOps), run on every new session
     pub extra_ops: Vec<String>,
+}
+
+fn normalize_prefix(mut p: String) -> String {
+    if !p.is_empty() && !p.ends_with('_') {
+        p.push('_');
+    }
+    p
+}
+
+/// Prefix of the sessions indices / ClickHouse sessions table (Arkime 7 config.c: `sessionsDbPrefix`,
+/// else `prefix`).
+pub fn sessions_prefix(raw: &RawConfig) -> String {
+    match raw.str("sessionsDbPrefix", None) {
+        Some(p) => normalize_prefix(p),
+        None => normalize_prefix(raw.str("prefix", Some("arkime_")).unwrap_or_default()),
+    }
 }
 
 /// `indexMode`/`indexGroup` → sessions index name without suffix (PLAN §4.11). Grouped names keep the
@@ -532,8 +576,11 @@ impl Config {
             prefix.push('_');
         }
 
-        let sessions_index =
-            sessions_index_name(&prefix, &raw.str("indexMode", Some("shared")).unwrap_or_default(), raw.str("indexGroup", None).as_deref())?;
+        let sessions_index = sessions_index_name(
+            &sessions_prefix(&raw),
+            &raw.str("indexMode", Some("shared")).unwrap_or_default(),
+            raw.str("indexGroup", None).as_deref(),
+        )?;
 
         let packet_threads = raw.int("packetThreads", 1, 1, 64).max(1);
         let max_streams_cfg = raw.int("maxStreams", 1_500_000, 1, 16_777_215);
@@ -644,6 +691,8 @@ impl Config {
             enable_packet_len: raw.boolean("enablePacketLen", false),
             gap_packet_pos: raw.boolean("gapPacketPos", true),
             auto_generate_id,
+            doc_index_in_doc: crate::sink::doc_layout(&raw).0,
+            doc_tokens: crate::sink::doc_layout(&raw).1,
             ether_save_pcap,
             ip_save_pcap,
             corrupt_save_pcap,
