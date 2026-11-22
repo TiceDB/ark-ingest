@@ -142,7 +142,11 @@ jobs:
           oracle/gen-goldens.sh "$RUNNER_TEMP/goldens"
           python3 oracle/compare.py oracle/goldens "$RUNNER_TEMP/goldens"
       - run: cargo build --release
-      - name: all oracles (corpus, rules, python, filenameops)
+      # magicMode output depends on the system libmagic version (checked-in goldens: file-5.46; ubuntu-24.04
+      # ships 5.45), so compare against goldens made by upstream capture with the runner's libmagic.
+      - name: regenerate magic goldens with the runner's libmagic
+        run: oracle/magic/run.sh golden
+      - name: all oracles (corpus, rules, python, filenameops, magic, arkime7)
         run: scripts/all-oracles.sh
       - if: failure()
         uses: actions/upload-artifact@v4
