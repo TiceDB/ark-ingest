@@ -1,9 +1,9 @@
 //! Byte-for-byte port of the output path of Arkime capture's writer-simple
 //! (`capture/writer-simple.c`: writer_simple_write, writer_simple_write_output,
-//! writer_simple_{gzip,zstd}_make_new_block, writer_simple_process_buf).
+//! writer_simple_{gzip,zstd}_make_new_block, writer_simple_process_buf), including
+//! `simpleEncoding=aes-256-ctr|xor-2048` and `simpleShortHeader`.
 
-use crate::crypto::{self, Aes256Ctr, DekEncoding, EncryptionInfo, Kek, KeyMaterial};
-use ctr::cipher::StreamCipher;
+use crate::crypto::{self, DataCipher, DekEncoding, EncryptionInfo, FileCipher, Kek, KeyMaterial};
 use libz_sys as z;
 use std::ffi::{c_int, c_void};
 use std::io::{self, Write};
@@ -29,11 +29,12 @@ impl Compression {
     pub const ZSTD: Compression = Compression::Zstd { level: 0 };
 }
 
-/// `simpleEncoding=aes-256-ctr` (DEK wrapped per `simpleDEKEncoding`).
+/// `simpleEncoding=aes-256-ctr|xor-2048` (DEK wrapped per `simpleDEKEncoding`).
 #[derive(Clone, Debug)]
 pub struct Encryption {
     pub kek: Kek,
     pub dek_encoding: DekEncoding,
+    pub cipher: DataCipher,
     /// Fixed key material (tests); `None` = random like writer-simple.
     pub material: Option<KeyMaterial>,
 }
@@ -48,11 +49,14 @@ pub struct WriterOptions {
     /// decremented, as writer-simple does.
     pub block_size: u32,
     pub encryption: Option<Encryption>,
+    /// `simpleShortHeader`: `Some(first packet ts_sec)`. The file gets magic `a1b2c3d5`, `thiszone` =
+    /// that second - 60, and 6 byte records (u16 caplen, u32 `(sec - thiszone) << 20 | usec`).
+    pub short_header: Option<u32>,
 }
 
 impl WriterOptions {
     pub fn new(linktype: u32, snaplen: u32) -> Self {
-        WriterOptions { linktype, snaplen, compression: Compression::None, block_size: DEFAULT_BLOCK_SIZE, encryption: None }
+        WriterOptions { linktype, snaplen, compression: Compression::None, block_size: DEFAULT_BLOCK_SIZE, encryption: None, short_header: None }
     }
 }
 
@@ -63,13 +67,16 @@ pub struct FileMeta {
     pub compression: Option<&'static str>,
     pub uncompressed_bits: Option<u32>,
     pub encryption: Option<EncryptionInfo>,
+    /// `simpleShortHeader` layout.
+    pub short_header: bool,
 }
 
 impl FileMeta {
-    /// File name suffix writer-simple uses (simpleShortHeader not supported).
+    /// File name suffix writer-simple uses.
     pub fn extension(&self) -> &'static str {
         match (&self.encryption, self.compression) {
             (Some(_), _) => ".arkime",
+            _ if self.short_header => ".arkime",
             (None, Some("gzip")) => ".pcap.gz",
             (None, Some("zstd")) => ".pcap.zst",
             _ => ".pcap",
@@ -94,7 +101,7 @@ pub struct PacketWrite {
 pub struct FileStats {
     /// Bytes on disk (`filesize`).
     pub filesize: u64,
-    /// Uncompressed bytes incl. the 24 byte file header (`packetsSize`).
+    /// Uncompressed bytes incl. the 24 byte file header and record headers (`packetsSize`).
     pub packets_size: u64,
     pub packets: u32,
     pub first_packet: Option<(u32, u32)>,
@@ -104,7 +111,7 @@ pub struct FileStats {
 // ---------------------------------------------------------------------------
 struct Sink<W: Write> {
     out: W,
-    cipher: Option<Aes256Ctr>,
+    cipher: Option<FileCipher>,
     pos: u64,
     tmp: Vec<u8>,
 }
@@ -118,7 +125,7 @@ impl<W: Write> Sink<W> {
             Some(c) => {
                 self.tmp.clear();
                 self.tmp.extend_from_slice(data);
-                c.apply_keystream(&mut self.tmp);
+                c.apply(self.pos, &mut self.tmp);
                 self.out.write_all(&self.tmp)?;
             }
             None => self.out.write_all(data)?,
@@ -266,6 +273,8 @@ pub struct PcapWriter<W: Write> {
     pos_in_block: u32,
     meta: FileMeta,
     stats: FileStats,
+    /// simpleShortHeader base second (`thiszone`).
+    short_base: Option<u32>,
 }
 
 impl<W: Write> PcapWriter<W> {
@@ -294,7 +303,7 @@ impl<W: Write> PcapWriter<W> {
                     Some(m) => m.clone(),
                     None => KeyMaterial::random()?,
                 };
-                let (c, info) = crypto::setup(&e.kek, &m, e.dek_encoding);
+                let (c, info) = crypto::setup(&e.kek, &m, e.dek_encoding, e.cipher)?;
                 (Some(c), Some(info))
             }
             None => (None, None),
@@ -307,7 +316,10 @@ impl<W: Write> PcapWriter<W> {
             },
             uncompressed_bits: (uncompressed_bits != 0).then_some(uncompressed_bits),
             encryption: enc,
+            short_header: opts.short_header.is_some(),
         };
+        // writer-simple: firstPacket = packet->ts.tv_sec - 60 ("allow slightly out of sync clocks").
+        let short_base = opts.short_header.map(|s| s.wrapping_sub(60));
         let mut w = PcapWriter {
             sink: Sink { out, cipher, pos: 0, tmp: Vec::new() },
             comp,
@@ -317,13 +329,17 @@ impl<W: Write> PcapWriter<W> {
             pos_in_block: 0,
             meta,
             stats: FileStats::default(),
+            short_base,
         };
 
         let mut hdr = [0u8; 20];
-        hdr[0..4].copy_from_slice(&0xa1b2c3d4u32.to_ne_bytes());
+        hdr[0..4].copy_from_slice(&(if short_base.is_some() { 0xa1b2c3d5u32 } else { 0xa1b2c3d4u32 }).to_ne_bytes());
         hdr[4..6].copy_from_slice(&2u16.to_ne_bytes());
         hdr[6..8].copy_from_slice(&4u16.to_ne_bytes());
-        // thiszone = 0, sigfigs = 0
+        // thiszone = 0 (short header: the base second), sigfigs = 0
+        if let Some(b) = short_base {
+            hdr[8..12].copy_from_slice(&b.to_ne_bytes());
+        }
         hdr[16..20].copy_from_slice(&opts.snaplen.to_ne_bytes());
         w.write_output(&hdr)?;
         w.write_output(&opts.linktype.to_ne_bytes())?;
@@ -331,6 +347,16 @@ impl<W: Write> PcapWriter<W> {
             w.make_new_block()?;
         }
         Ok(w)
+    }
+
+    /// Short header files: can a packet at `ts_sec` be stored with its exact time? The viewer
+    /// decodes `base + (t >> 20)`, so 12 bits of seconds after the base second are available.
+    /// Always true for normal records.
+    pub fn short_header_fits(&self, ts_sec: u32) -> bool {
+        match self.short_base {
+            None => true,
+            Some(b) => (ts_sec as i64 - b as i64) >= 0 && (ts_sec as i64 - b as i64) < 4096,
+        }
     }
 
     pub fn meta(&self) -> &FileMeta {
@@ -383,6 +409,9 @@ impl<W: Write> PcapWriter<W> {
     /// Append one record. `data` longer than 65535 bytes is truncated.
     /// The record header gets incl_len = written length and
     /// orig_len = max(orig_len, incl_len) (writer-simple writes pktlen in both).
+    /// Short header records carry only the length (orig_len is lost, like writer-simple); a
+    /// timestamp before the file's base second is stored as `usec` only, as writer-simple does
+    /// (callers should rotate instead, see [`PcapWriter::short_header_fits`]).
     pub fn write_packet(&mut self, ts_sec: u32, ts_usec: u32, data: &[u8], orig_len: u32) -> io::Result<PacketWrite> {
         let truncated = data.len() > MAX_RECORD_CAPLEN as usize;
         let data = &data[..data.len().min(MAX_RECORD_CAPLEN as usize)];
@@ -403,12 +432,20 @@ impl<W: Write> PcapWriter<W> {
         self.stats.last_packet = Some((ts_sec, ts_usec));
         self.stats.packets += 1;
 
-        let mut hdr = [0u8; 16];
-        hdr[0..4].copy_from_slice(&ts_sec.to_ne_bytes());
-        hdr[4..8].copy_from_slice(&ts_usec.to_ne_bytes());
-        hdr[8..12].copy_from_slice(&caplen.to_ne_bytes());
-        hdr[12..16].copy_from_slice(&orig_len.max(caplen).to_ne_bytes());
-        self.write_output(&hdr)?;
+        if let Some(base) = self.short_base {
+            let mut hdr = [0u8; 6];
+            hdr[0..2].copy_from_slice(&(caplen as u16).to_ne_bytes());
+            let t = if base as i64 > ts_sec as i64 { ts_usec } else { (((ts_sec as i64 - base as i64) << 20) as u32) | ts_usec };
+            hdr[2..6].copy_from_slice(&t.to_ne_bytes());
+            self.write_output(&hdr)?;
+        } else {
+            let mut hdr = [0u8; 16];
+            hdr[0..4].copy_from_slice(&ts_sec.to_ne_bytes());
+            hdr[4..8].copy_from_slice(&ts_usec.to_ne_bytes());
+            hdr[8..12].copy_from_slice(&caplen.to_ne_bytes());
+            hdr[12..16].copy_from_slice(&orig_len.max(caplen).to_ne_bytes());
+            self.write_output(&hdr)?;
+        }
         self.write_output(data)?;
         Ok(PacketWrite { pos, caplen, truncated })
     }
