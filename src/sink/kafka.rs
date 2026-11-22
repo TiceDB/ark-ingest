@@ -70,7 +70,13 @@ pub struct KafkaSink {
 
 /// librdkafka settings from the plugin's keys plus the lossless defaults; `[kafka-config]` wins.
 pub fn client_config(raw: &RawConfig) -> Result<(ClientConfig, String), String> {
-    let brokers: Vec<String> = raw.str_list("kafkaBootstrapServers", Some("")).unwrap_or_default().iter().flat_map(|s| s.split(',').map(|x| x.trim().to_string()).collect::<Vec<_>>()).filter(|s| !s.is_empty()).collect();
+    let brokers: Vec<String> = raw
+        .str_list("kafkaBootstrapServers", Some(""))
+        .unwrap_or_default()
+        .iter()
+        .flat_map(|s| s.split(',').map(|x| x.trim().to_string()).collect::<Vec<_>>())
+        .filter(|s| !s.is_empty())
+        .collect();
     if brokers.is_empty() {
         return Err("kafka plugin: kafkaBootstrapServers is not set".into());
     }
@@ -150,7 +156,8 @@ impl KafkaSink {
         let producer = Arc::new(producer);
         let bulk = raw.int("dbBulkSize", 1_000_000, 500_000, 15_000_000) as usize;
         let max_docs = if format == KafkaFormat::Bulk { u64::MAX } else { 1 };
-        let (batcher, rx) = Batcher::new(BatchConfig { max_docs, max_bytes: bulk, flush_interval: Duration::from_secs(1), queue: 64 }, ledger.clone());
+        let (batcher, rx) =
+            Batcher::new(BatchConfig { max_docs, max_bytes: bulk, flush_interval: Duration::from_secs(1), queue: 64 }, ledger.clone());
         let p2 = producer.clone();
         let t2 = topic.clone();
         let l2 = ledger.clone();
@@ -252,7 +259,13 @@ mod tests {
 
     #[test]
     fn framing() {
-        let op = Op { action: Action::Create, index: "arkime_sessions3-240101".into(), id: Some("240101-abc".into()), body: b"{\"a\":1}".to_vec(), tag: 0 };
+        let op = Op {
+            action: Action::Create,
+            index: "arkime_sessions3-240101".into(),
+            id: Some("240101-abc".into()),
+            body: b"{\"a\":1}".to_vec(),
+            tag: 0,
+        };
         let mut o = Vec::new();
         frame(KafkaFormat::Bulk, &op, &mut o);
         assert_eq!(o, b"{\"index\":{\"_index\":\"arkime_sessions3-240101\", \"_id\": \"240101-abc\"}}\n{\"a\":1}\n");

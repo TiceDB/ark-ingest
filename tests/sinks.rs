@@ -51,7 +51,8 @@ fn es_cleanup(es: &str, prefix: &str) {
 /// Run ark-ingest on FILES with extra config lines; returns the --stats-json report.
 fn run(dir: &std::path::Path, es: &str, prefix: &str, extra: &str) -> serde_json::Value {
     let cfg = dir.join(format!("{prefix}.ini"));
-    std::fs::write(&cfg, format!("[default]\nelasticsearch={es}\nprefix={prefix}\npcapDir={}\nrotateIndex=monthly\n{extra}\n", dir.display())).unwrap();
+    std::fs::write(&cfg, format!("[default]\nelasticsearch={es}\nprefix={prefix}\npcapDir={}\nrotateIndex=monthly\n{extra}\n", dir.display()))
+        .unwrap();
     let stats = dir.join(format!("{prefix}-{}.json", std::process::id()));
     let mut c = Command::new(env!("CARGO_BIN_EXE_ark-ingest"));
     c.args(["-c", cfg.to_str().unwrap(), "-n", "sinktest", "--stats-json", stats.to_str().unwrap()]);
@@ -96,9 +97,14 @@ fn clickhouse_sessions_exactly_once() {
     assert_eq!(st["mode"], "clickhouse");
     assert_eq!(st["docs_ok"].as_u64().unwrap(), built);
     assert!(st["bulks"].as_u64().unwrap() >= built / 7);
-    let count: u64 = q(&format!("SELECT count(), uniqExact(`_id`) FROM arkime.{prefix}_sessions3 FORMAT TSV")).split_whitespace().map(|x| x.parse::<u64>().unwrap()).sum();
+    let count: u64 = q(&format!("SELECT count(), uniqExact(`_id`) FROM arkime.{prefix}_sessions3 FORMAT TSV"))
+        .split_whitespace()
+        .map(|x| x.parse::<u64>().unwrap())
+        .sum();
     assert_eq!(count, 2 * built, "rows and unique _id");
-    let row = q(&format!("SELECT fields FROM arkime.{prefix}_sessions3 WHERE has(fields.`http.uri`, '/') OR length(fields.`http.uri`) > 0 LIMIT 1 FORMAT JSONEachRow"));
+    let row = q(&format!(
+        "SELECT fields FROM arkime.{prefix}_sessions3 WHERE has(fields.`http.uri`, '/') OR length(fields.`http.uri`) > 0 LIMIT 1 FORMAT JSONEachRow"
+    ));
     let v: serde_json::Value = serde_json::from_str(row.trim()).unwrap();
     let f = &v["fields"];
     assert!(f["index"].as_str().unwrap().starts_with(&format!("{prefix}_sessions3-")), "{f}");
@@ -125,7 +131,12 @@ fn es_schema88_interface_offsets() {
     // two-interface pcapng: SHB(28) IDB(20) IDB(20) EPBs
     let ng = dir.join("two.pcapng");
     let st = Command::new("python3")
-        .args([concat!(env!("CARGO_MANIFEST_DIR"), "/e2e/mkpcapng.py"), ng.to_str().unwrap(), &format!("{PCAPS}/http-301-get.pcap"), &format!("{PCAPS}/dns-udp.pcap")])
+        .args([
+            concat!(env!("CARGO_MANIFEST_DIR"), "/e2e/mkpcapng.py"),
+            ng.to_str().unwrap(),
+            &format!("{PCAPS}/http-301-get.pcap"),
+            &format!("{PCAPS}/dns-udp.pcap"),
+        ])
         .status()
         .unwrap();
     assert!(st.success());

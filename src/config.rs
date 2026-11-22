@@ -568,8 +568,11 @@ impl Config {
             prefix.push('_');
         }
 
-        let sessions_index =
-            sessions_index_name(&sessions_prefix(&raw), &raw.str("indexMode", Some("shared")).unwrap_or_default(), raw.str("indexGroup", None).as_deref())?;
+        let sessions_index = sessions_index_name(
+            &sessions_prefix(&raw),
+            &raw.str("indexMode", Some("shared")).unwrap_or_default(),
+            raw.str("indexGroup", None).as_deref(),
+        )?;
 
         let packet_threads = raw.int("packetThreads", 1, 1, 64).max(1);
         let max_streams_cfg = raw.int("maxStreams", 1_500_000, 1, 16_777_215);
