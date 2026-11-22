@@ -175,6 +175,38 @@ by default; the same script runs unchanged on both.
 | ours | off | 3/3 | 12.3 (12.2–12.5) | 12.3 (12.2–12.5) | 120 (120–120) |
 | ours | on (benchget.py) | 3/3 | 12.5 (12.4–12.7) | 12.5 (12.5–12.7) | 128 (127–128) |
 
+## 4b. pythonMode throughput with a CPU-heavy parser (mixed, `--dryrun`, one run each, 2026-11-22)
+
+Script `bench/py/benchcpu.py`: per-session parser on TCP sessions starting with `GET `/`HTTP`/TLS that FNV-hashes up
+to 1 KB of every chunk byte by byte in pure Python, plus a pre-save hook doing fixed work for every session.
+GIL build = Ubuntu's libpython3.14 (3.14.4, distro build); free-threaded build = CPython 3.14.4t built from the
+Ubuntu source with `--disable-gil` (plain `-O3`, no PGO/LTO), docs/DEPLOY.md §2. **The box was shared with two other
+agents' builds/tests (load average 3.4–8.3 on 2 cores), so wall times are inflated and noisy; CPU seconds per
+callback are the comparable number.** With 2 shards `timeoutMode=auto` is `exact` (fewer mid-saves), hence fewer
+callbacks.
+
+| build | mode | packetThreads | callbacks | wall s | user CPU s | CPU ms / callback | peak RSS MB |
+|---|---|---|---|---|---|---|---|
+| GIL | single | 1 | 930,055 | 494 | 293.6 | 0.316 | 136 |
+| GIL | per-shard | 2 | 840,891 | 188 | 237.7 | 0.283 | 148 |
+| free-threaded | single | 1 | 930,055 | 656 | 355.6 | 0.382 | 130 |
+| free-threaded | free-threaded | 1 | 930,055 | 418 | 343.9 | 0.370 | 135 |
+| free-threaded | free-threaded | 2 | 840,891 | 286 | 271.4 | 0.323 | 141 |
+| free-threaded, before the fix below | free-threaded | 2 | 840,891 | 328 | 538.3 | 0.640 | 146 |
+
+An earlier, less loaded round (load ~2.5) gave GIL single 317.5 s and per-shard t2 119.6 s wall.
+- The free-threaded interpreter costs ~15–20% more CPU per callback than the distro GIL build (no PGO/LTO and the
+  free-threading overhead), so on 2 cores it only beats `single` by its parallelism and stays behind
+  `per-shard` (separate GILs: same parallelism, cheaper interpreter). Its advantage is shared module state
+  across shards (one interpreter), not speed.
+- Fixed: scripts were compiled with `builtins.compile()`, which on a free-threaded build leaves code constants
+  mortal; both threads then contended on the atomic refcounts of the same int constants (perf: 23% in
+  `__aarch64_ldadd8_acq_rel` from `_Py_NewRef`), 2 threads burning 2x the CPU of one. Now compiled with
+  `Py_CompileStringExFlags` (constants immortalized): 2 threads use the same CPU as one (300k-packet slice:
+  64.4 s vs 64.2 s user).
+- `heap_bytes` is ~0.1 MB in free-threaded builds: only the RAW domain is counted (mimalloc heaps are not
+  hookable, DEVIATIONS.md).
+
 ## 5. Correctness checks
 
 - Corpus parity (`scripts/parity.sh`, all 198 upstream test pcaps vs upstream goldens): 905/905 sessions identical,
