@@ -58,6 +58,7 @@ pub fn run(cfg: Config, files: &[String], mode: OutMode, stats_json: Option<&str
         return 1;
     }
     let cfg = Arc::new(cfg);
+    super::define_fields(&cfg);
     let es: Option<Arc<EsClient>> = if mode == OutMode::Es {
         let r = (|| -> Result<Arc<EsClient>, String> {
             let c = EsClient::new(&cfg, EsOptions::from_config(&cfg))?;

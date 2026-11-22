@@ -338,6 +338,44 @@ class Checker:
             return {'count': len(ids), 'exps': ids}
         return self.record('fields', run)
 
+    def check_field_search(self, exps):
+        """For each field expression: the viewer knows it (/api/fields), ES maps its db field with the type
+        its kind needs (ip -> ip, integer -> long), and `exp == v` for its most common value returns exactly
+        the sessions holding v in ES."""
+        def run():
+            fields = {f['exp']: f for f in self.vget('/api/fields', {'array': 'true'}).json()}
+            res, errs = {}, []
+            for exp in exps:
+                f = fields.get(exp)
+                if not f:
+                    errs.append(f'{exp}: unknown to the viewer')
+                    continue
+                db = f.get('dbField2') or f.get('dbField')
+                m = requests.get(f'{self.es}/{self.sessions_index}/_mapping/field/{db}', timeout=60).json()
+                types = {v['mappings'][k]['mapping'][k.split('.')[-1]]['type'] for v in m.values() for k in v['mappings']}
+                want_t = {'ip': {'ip'}, 'integer': {'long', 'integer'}}.get(f['type'], {'keyword'})
+                if not types or not types <= want_t:
+                    errs.append(f'{exp}: ES mapping of {db} is {sorted(types)}, want {sorted(want_t)}')
+                body = {'size': 10000, '_source': [db], 'query': {'exists': {'field': db}}}
+                docs = requests.post(f'{self.es}/{self.sessions_index}/_search', json=body, timeout=120).json()['hits']['hits']
+                counts = {}
+                for h in docs:
+                    v = get_path(h['_source'], db)
+                    for x in set(v if isinstance(v, list) else [v]):
+                        counts[x] = counts.get(x, 0) + 1
+                if not counts:
+                    errs.append(f'{exp}: no values in ES')
+                    continue
+                val, want = sorted(counts.items(), key=lambda kv: (-kv[1], str(kv[0])))[0]
+                q = f'{exp} == {val}' if f['type'] in ('ip', 'integer') else f'{exp} == "{val}"'
+                r = self.vget('/api/sessions', {'date': -1, 'expression': q, 'length': 1})
+                got = r.json().get('recordsFiltered') if r.status_code == 200 else None
+                res[exp] = {'query': q, 'want': want, 'got': got, 'es_type': sorted(types)}
+                if got != want:
+                    errs.append(f'{q}: viewer {got} sessions, ES {want}')
+            return {'fields': res, 'error': '; '.join(errs) if errs else None}
+        return self.record('field_search', run)
+
     def check_bulk_pcap(self, sample):
         def run():
             got_pk, want_pk, chunks = 0, 0, 0
@@ -551,6 +589,10 @@ class Checker:
         self.check_spiview(truth)
         self.check_connections(truth)
         self.check_unique(truth)
+        if a.field_search:
+            self.check_field_search([x for x in a.field_search.split(',') if x])
+        if a.global_only:
+            sample = []
         if sample:
             self.check_bulk_pcap(sample)
             self.check_tags(sample)
@@ -598,6 +640,10 @@ def main():
     ap.add_argument('--user', default='admin')
     ap.add_argument('--password', default='admin')
     ap.add_argument('--sample', type=int, default=200)
+    ap.add_argument('--field-search', default='', help='comma separated field expressions to search by value '
+                    '(viewer count == ES count, ES mapping type matches the field kind)')
+    ap.add_argument('--global-only', action='store_true', help='skip the per-session and pcap checks '
+                    '(packet-less documents, e.g. flows)')
     ap.add_argument('--timeout', type=float, default=120)
     args = ap.parse_args()
     random.seed()

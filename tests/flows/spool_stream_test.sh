@@ -29,7 +29,7 @@ for i in iptcp ipsctp; do
   files=$(ls "$S/out/$i"/*.pcap)
   args=(); for f in $files; do args+=(-r "$f"); done
   "$BIN" --flows auto --tests -c "$S/c.ini" -n t -o flowCollectorPorts=any "${args[@]}" 2> "$S/$i.json" > "$S/$i.out"
-  python3 "$HERE/verify.py" "$D/truth.json" "$S/$i.json" ipfix | tail -1 | sed "s/^/$i one run: /" || fail=1
+  VERIFY_EXPORTER=127.0.0.1 python3 "$HERE/verify.py" "$D/truth.json" "$S/$i.json" ipfix | tail -1 | sed "s/^/$i one run: /" || fail=1
   want=$(grep -o ' records=[0-9]*' "$S/$i.out" | cut -d= -f2)
   got=0; orphans=0; n=0
   for f in $files; do

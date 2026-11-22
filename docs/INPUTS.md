@@ -53,6 +53,7 @@ packet accounting is unchanged). Without the key nothing changes (corpus parity 
 | `sflowIdleTimeout` / `sflowActiveTimeout` | `60` / `300` s | sFlow sample aggregation into flows |
 | `flowMaxOrphanBytes` | 16 MiB | data sets buffered while their template is unknown |
 | `flowTags` | — | extra tags; `flowExporterTag` (default true) adds `exporter-<ip>` |
+| `flowExtraFields` | `true` | write the `flow.*` fields (below) and register them in `<prefix>fields`; `false` = documents exactly as before (no `flow` object, no field docs) |
 
 ### Decoders
 * **NetFlow v1/v5/v7**: fixed records (v1: 16-byte header, 48-byte records, flags at offset 40; v5: 24/48;
@@ -84,9 +85,10 @@ packet accounting is unchanged). Without the key nothing changes (corpus parity 
   a header whose tunnel payload does not decode falls back to the outer IP header); sampled
   Ethernet/IPv4/IPv6 records are used too. Extended flow records: switch → VLAN, user (1004) → `user`,
   url (1005) → `http.host` (lower case) / `http.uri` (host + path), VNI egress/ingress (1029/1030) → `vni`;
-  router, gateway (AS path, communities), MPLS (+ tunnel, VC, FEC, LVP FEC), NAT, NAT port, VLAN tunnel,
-  L2/IPv4/IPv6 tunnel egress/ingress, decapsulation records are validated and skipped (no Arkime field;
-  malformed ones count as `sflow_undecodable`); 802.11, queue, ACL, function, transit and host-sflow
+  router (1002), gateway (1003: BGP next hop, AS, peer AS, AS path, communities, local pref), MPLS (1006),
+  NAT (1007) and NAT port (1020) records and the sample's input/output ifIndex → `flow.*` fields (below);
+  MPLS tunnel/VC/FEC/LVP FEC, VLAN tunnel, L2/IPv4/IPv6 tunnel egress/ingress, decapsulation records are
+  validated and skipped (no Arkime field; malformed ones count as `sflow_undecodable`); 802.11, queue, ACL, function, transit and host-sflow
   socket/application records (formats 1013–1019, 1031–1042, 2100–2103, 2200–2210) are skipped by length.
   Records of any other format (non-zero enterprise) are skipped and counted (`sflow_unknown_records`);
   so are enterprise sample types (`sflow_unknown_samples`). Counter samples, including host-sflow
@@ -121,6 +123,42 @@ as `syn-ack`), `icmp` {`type`, `code`} (ICMP ports are 0 like Arkime's icmp sess
 and `vni` (with their `*Cnt` fields). Index: `<prefix>sessions3-<rotateIndex suffix of lastPacket>`.
 **Id**: `<suffix>-` + base64url(blake3(node, format, exporter, domain, 5-tuple, first/last ms, counters))[..24]
 — re-ingesting a file or a duplicated export datagram yields `create` conflicts (counted as dup), not copies.
+
+### Flow fields (`flow.*`, `flowExtraFields=true`)
+Exporter data Arkime has no standard field for. Registered like any capture field (field docs in
+`<prefix>fields`, group `flow`, each with its `.cnt` doc; IP fields also `.country`/`.asn`/`.rir`), so the stock
+viewer shows, lists and searches them (`flow.nexthop == 10.0.0.1`, `flow.nexthop == 10.0.0.0/8`,
+`flow.srcAs == 64512`). Written as `"flow":{"<leaf>Cnt":n,"<leaf>":[...]}` (IPs also `<base>GEO/ASN/RIR` arrays
+when the geo databases know one); IP db fields end in `Ip`, so the sessions3 dynamic template maps them as
+`ip`, the others map as `long`/`keyword` — no template change. Values are distinct (≤ 16 per field); 0 /
+`0.0.0.0` / `::` means "not reported" in every format and is not stored (so ToS 0 is not stored).
+
+| expression (db field) | kind | NetFlow v1/v5/v7 | v9 / IPFIX IE | sFlow | nfcapd 1.6 ext / 1.7 element |
+|---|---|---|---|---|---|
+| `flow.exporter` (`exporterIp`) | ip | exporter address | exporter address | agent | exporter record |
+| `flow.domainId` | int | v5 engine type<<8 \| id | v9 source id / observation domain | sub-agent | engine type/id |
+| `flow.samplingRate` | int | v5 header interval | 34/50/305 (record or options) | sampling rate | — |
+| `flow.nexthop` (`nexthopIp`) | ip | nexthop | 15, 62 | router (1002), MPLS (1006) next hop | 9/10, 10/11 |
+| `flow.bgpNexthop` (`bgpNexthopIp`) | ip | — | 18, 63 | gateway next hop | 11/12, 8/9 |
+| `flow.srcAs`, `flow.dstAs` | int | v5/v7 src_as, dst_as | 16, 17 | gateway src AS, last AS of the path | 6/7, 7 |
+| `flow.prevAs`, `flow.nextAs` | int | — | 129, 128 | gateway src peer AS, first AS of the path | 26, 16 |
+| `flow.inIf`, `flow.outIf` | int | input, output | 10, 14 | sample input/output (format 0) | 4/5, 4 |
+| `flow.srcMask`, `flow.dstMask` | int | v5/v7 masks | 9/29, 13/30 | router masks | 8, 4 |
+| `flow.tos` | int | tos | 5 (195 DSCP << 2) | — | common tos, generic srcTos |
+| `flow.endReason` | int | — | 136 | — | common, 4 |
+| `flow.natSrcIp`, `flow.natDstIp` | ip | — | 225/281, 226/282 (v9 also NSEL 40001/40002) | NAT (1007) | 39/40, 20/21 |
+| `flow.natSrcPort`, `flow.natDstPort` | int | — | 227, 228 (v9 also 40003/40004) | NAT port (1020) | 38, 22 |
+| `flow.natEvent` | int | — | 230 | — | 46, 25 |
+| `flow.inVlan`, `flow.outVlan` | int | — | 58/243, 59/254 | switch src/dst VLAN | 13, 6 |
+| `flow.mplsLabel` | int | — | 70–79 (label = value >> 4) | MPLS in/out stacks (LSE >> 12; values ≤ 0xfffff kept as is) | 22, 14 |
+| `flow.asPath` | term | — | — | gateway AS path (`a b {c,d}`, sets in braces) | — |
+| `flow.community` | term | — | — | gateway communities (`high:low`) | — |
+| `flow.localPref` | int | — | — | gateway local pref | — |
+
+**Bidirectional merge**: the reverse record's values describe the other direction, so its src/dst and in/out
+pairs (AS, prev/next AS, interfaces, masks, NAT addresses/ports, VLANs) are swapped before the union; the
+same applies to sFlow samples of the reverse direction. Example: forward inIf 1 / outIf 10 + reverse inIf 11
+/ outIf 2 → `inIf [1,2]`, `outIf [10,11]`.
 
 ### Merging (bidirectional) — differences to netflow2arkime.pl
 Same idea as the script's `combine_or_queue` (unordered 5-tuple key; reverse record → one session;
@@ -168,6 +206,15 @@ packet-less sessions gracefully (check.py counts these as failures because it ex
 The script's documents in the same viewer: list/detail/spiview/unique pass, but tags fail (ES-generated
 ids without index suffix), there is no node in `/api/stats` (the script writes no stats), and the
 legacy field names leave the packets/bytes columns empty.
+
+`flow.*` fields (2026-11-22, ES 8.15 on a temporary port, prefix `ff1`, `db.pl init` template, v5 + v9 +
+IPFIX + sFlow pcaps from flowgen.py, 824 docs): `ark-ingest --flows` registered the 67 field docs of group
+`flow`; the dynamic template mapped every `*Ip` field as `ip`, the numbers as `long`, AS path/community as
+`keyword`. `e2e/check.py --global-only --field-search flow.exporter,...` (all 26 expressions): for each field
+the stock viewer knows it and `<exp> == <most common value>` returns exactly the sessions ES holds that value
+for (e.g. `flow.nexthop == 198.18.0.106` 4/4, `flow.samplingRate == 100` 206/206, `flow.asPath ==
+"63000 64515 {65100,65101}"` 1/1); `flow.nexthop == 198.18.0.0/24` 490 = ES term query 490; stats, files,
+fields, sessions list, spiview, connections, unique pass.
 
 ## 4. Spooler (`ark-spool`)
 ```
@@ -236,15 +283,21 @@ bench pcap + arkime_synthetic.pcap + bigendian.pcap):
   (templates on stream 0, data on streams 1–3, bundling, a message fragmented over three chunks, a
   retransmitted chunk), sFlow with extended/enterprise records, host-sflow counters and enterprise samples.
   `verify.py truth.json tests.json KIND [stdout]`: every flow once with exact counters and times, sFlow
-  `user`/`http`/`vni` values, and the counters (unknown records/samples, TCP sessions, `no_template`).
+  `user`/`http`/`vni` values, the exact `flow.*` values (every field each format carries, with distinct
+  per-flow values; reverse halves swapped; `<leaf>Cnt` checked), and the counters (unknown records/samples,
+  TCP sessions, `no_template`).
   Results 2026-11-22: v1 205/205, v5 205/205, v7 205/205, v9 207/207, IPFIX 206/206, IPFIX-TCP
-  206/206, IPFIX-SCTP 206/206, sFlow 206/206, 0 problems each.
+  206/206, IPFIX-SCTP 206/206, sFlow 206/206, 0 problems each; `flow.*` fields per run: v1 5, v5 10, v7 9,
+  v9 17, IPFIX (UDP/TCP/SCTP) 22, sFlow 22 distinct fields, all values exact.
 * `make-nfcapd.sh OUT [NFDUMP16_BINDIR [S390X_ROOT]]`: the v1/v5/v7/v9/IPFIX exports replayed into real
   collectors — nfcapd 1.7.6 (layout 2), nfcapd 1.6.25 built from source (layout 1, `-T all` extensions)
   and the Ubuntu s390x nfdump 1.7.6 package under `qemu-s390x` (big-endian files) — and rewritten by the
   same nfdump in every compression it has (1.7: none/LZO/BZ2/LZ4/ZSTD, 1.6: none/LZO/BZ2/LZ4); nfdump's
-  own record dump of each file (`-o fmt:` times, endpoints, in/out counters, exporter, flags, VLAN) is
-  the reference. `verify_nfdump.py`: ark-ingest's documents (`flowCombine=false`) equal nfdump's records
+  own record dump of each file (`-o fmt:` times, endpoints, in/out counters, exporter, flags, VLAN, and
+  engine, next hops, AS, adjacent AS, interfaces, masks, ToS, end reason, dst VLAN, MPLS 1–2, NAT
+  addresses/ports/event for the `flow.*` fields; nfdump 1.6 without NSEL prints no NAT columns, and the
+  s390x nfdump stores 2-byte VLAN elements shifted into the upper half of its 32-bit VLAN, so VLAN > 4095
+  counts as not reported) is the reference. `verify_nfdump.py`: ark-ingest's documents (`flowCombine=false`) equal nfdump's records
   as a multiset — 14/14 files, 1668/1668 records each, 0 problems.
 * `spool_stream_test.sh OUT`: IPFIX over TCP (sent in 333-byte pieces) and SCTP (stream ids 0–3) into
   `ark-spool` with ~8 kB rotation (6 files per connection); all files in one run verify 206/206, and each

@@ -122,12 +122,53 @@ def v4_flows(flows):
     return [f for f in flows if not f['v6']]
 
 
+# ---------------------------------------------------------------------------- flow.* field values
+def fxv(i, f):
+    """The exporter-only values every format draws from for flow #i (distinct per flow)."""
+    v6 = f['v6']
+    return dict(
+        nh='2001:db8:ff::%x' % (i + 1) if v6 else '198.18.%d.%d' % (i // 250, 1 + i % 250),
+        bgp='2001:db8:fe::%x' % (i + 1) if v6 else '198.19.%d.%d' % (i // 250, 1 + i % 250),
+        nsa='2001:db8:fd::%x' % (i + 1) if v6 else '203.0.113.%d' % (1 + i % 250),
+        nda='2001:db8:fc::%x' % (i + 1) if v6 else '198.51.100.%d' % (1 + i % 250),
+        sas=64512 + i % 1000, das=65000 + i % 500, pas=64000 + i % 300, nas=63000 + i % 300,
+        inif=1 + i % 7, outif=10 + i % 5, smask=(8 + i % 25) if not v6 else 32 + i % 90,
+        dmask=(16 + i % 17) if not v6 else 48 + i % 80, tos=(i * 4) % 256, end=1 + i % 5,
+        nsp=30000 + i, ndp=40000 + i, nev=1 + i % 3, ivl=1 + i % 4000, ovl=2 + (i * 3) % 4000,
+        mpls=16 + i, mpls2=100000 + i)
+
+
+# truth: f['fx'][kind] = {db leaf: [values]} (zero values are "not reported": omitted)
+FX_KEYS = dict(nh='nexthopIp', bgp='bgpNexthopIp', nsa='natSrcIp', nda='natDstIp', sas='srcAs', das='dstAs',
+               pas='prevAs', nas='nextAs', inif='inIf', outif='outIf', smask='srcMask', dmask='dstMask', tos='tos',
+               end='endReason', nsp='natSrcPort', ndp='natDstPort', nev='natEvent', ivl='inVlan', ovl='outVlan',
+               mpls='mplsLabel', mpls2='mplsLabel')
+
+
+def fx_put(f, kind, vals):
+    d = f.setdefault('fx', {}).setdefault(kind, {})
+    for k, v in vals.items():
+        leaf = FX_KEYS.get(k, k)
+        for x in (v if isinstance(v, list) else [v]):
+            if x in (0, '', '0.0.0.0', '::'):
+                continue
+            if x not in d.setdefault(leaf, []):
+                d[leaf].append(x)
+        if not d.get(leaf):
+            d.pop(leaf, None)
+
+
+def mpls3(label, bos=1):
+    return struct.pack('!I', (label << 4) | bos)[1:]
+
+
 # ---------------------------------------------------------------------------- NetFlow v1 / v5 / v7
 def netflow5(flows, path, ver=5, exporter='192.0.2.1', sport=50001):
     """v1: 16-byte header, 24 records max; v5: 24/48, 30 max; v7: 24/52 (Catalyst), 28 max."""
     pc = Pcap(path)
     up0 = 3_600_000  # router booted one hour before T0
     recs = v4_flows(flows)
+    idx = {id(f): i for i, f in enumerate(flows)}
     seq = 0
     per = {1: 24, 5: 30, 7: 28}[ver]
     for i in range(0, len(recs), per):
@@ -144,15 +185,21 @@ def netflow5(flows, path, ver=5, exporter='192.0.2.1', sport=50001):
         for f in chunk:
             first = uptime - (export_ms - f['first'])
             last = uptime - (export_ms - f['last'])
-            common = struct.pack('!4s4s4sHHIIIIHH', ip4(f['src']), ip4(f['dst']), ip4('192.0.2.254'), 1, 2,
+            x = fxv(idx[id(f)], f)
+            common = struct.pack('!4s4s4sHHIIIIHH', ip4(f['src']), ip4(f['dst']), ip4(x['nh']), x['inif'], x['outif'],
                                  f['packets'], f['bytes'], first, last, f['sport'], f['dport'])
+            kind = 'netflow%d' % ver
+            fx_put(f, kind, {k: x[k] for k in ('nh', 'inif', 'outif', 'tos')})
             if ver == 1:
-                body += common + struct.pack('!HBBB7s', 0, f['proto'], 0, f['flags'], b'')
-            elif ver == 5:
-                body += common + struct.pack('!BBBBHHBBH', 0, f['flags'], f['proto'], 0, 64512, 64513, 24, 24, 0)
+                body += common + struct.pack('!HBBB7s', 0, f['proto'], x['tos'], f['flags'], b'')
+                continue
+            fx_put(f, kind, {k: x[k] for k in ('sas', 'das', 'smask', 'dmask')})
+            if ver == 5:
+                body += common + struct.pack('!BBBBHHBBH', 0, f['flags'], f['proto'], x['tos'], x['sas'], x['das'],
+                                             x['smask'], x['dmask'], 0)
             else:
-                body += common + struct.pack('!BBBBHHBBHI', 0, f['flags'], f['proto'], 0, 64512, 64513, 24, 24, 0,
-                                             0xc0000201)
+                body += common + struct.pack('!BBBBHHBBHI', 0, f['flags'], f['proto'], x['tos'], x['sas'], x['das'],
+                                             x['smask'], x['dmask'], 0, 0xc0000201)
         seq += len(chunk)
         pc.udp(export_ms, exporter, COLLECTOR, sport, 2055, hdr + body)
     pc.close()
@@ -175,8 +222,11 @@ def tpl(tid, fields):
     return b
 
 
-V9_T4 = [(8, 4), (12, 4), (7, 2), (11, 2), (4, 1), (6, 1), (1, 4), (2, 4), (22, 4), (21, 4), (10, 2), (14, 2)]
-V9_T6 = [(27, 16), (28, 16), (7, 2), (11, 2), (4, 1), (6, 1), (1, 8), (2, 8), (22, 4), (21, 4)]
+V9_T4 = [(8, 4), (12, 4), (7, 2), (11, 2), (4, 1), (6, 1), (1, 4), (2, 4), (22, 4), (21, 4), (10, 2), (14, 2),
+         (15, 4), (18, 4), (16, 4), (17, 4), (9, 1), (13, 1), (5, 1), (58, 2), (59, 2), (128, 4), (129, 4),
+         (70, 3), (136, 1)]
+V9_T6 = [(27, 16), (28, 16), (7, 2), (11, 2), (4, 1), (6, 1), (1, 8), (2, 8), (22, 4), (21, 4),
+         (62, 16), (63, 16), (16, 4), (17, 4), (29, 1), (30, 1), (10, 4), (14, 4)]
 
 
 def netflow9(flows, path):
@@ -192,21 +242,29 @@ def netflow9(flows, path):
         seq += 1
         return h + b''.join(s for s, _ in sets)
 
-    def rec(f, uptime, export_ms):
+    def rec(f, uptime, export_ms, i):
         first = uptime - (export_ms - f['first'])
         last = uptime - (export_ms - f['last'])
+        x = fxv(i, f)
         if f['v6']:
+            fx_put(f, 'netflow9', {k: x[k] for k in ('nh', 'bgp', 'sas', 'das', 'smask', 'dmask', 'inif', 'outif')})
             return struct.pack('!16s16sHHBBQQII', ip6(f['src']), ip6(f['dst']), f['sport'], f['dport'], f['proto'],
-                               f['flags'], f['bytes'], f['packets'], first, last)
+                               f['flags'], f['bytes'], f['packets'], first, last) + struct.pack(
+                                   '!16s16sIIBBII', ip6(x['nh']), ip6(x['bgp']), x['sas'], x['das'], x['smask'],
+                                   x['dmask'], x['inif'], x['outif'])
+        fx_put(f, 'netflow9', {k: x[k] for k in ('inif', 'outif', 'nh', 'bgp', 'sas', 'das', 'smask', 'dmask', 'tos',
+                                                 'ivl', 'ovl', 'nas', 'pas', 'mpls', 'end')})
         return struct.pack('!4s4sHHBBIIIIHH', ip4(f['src']), ip4(f['dst']), f['sport'], f['dport'], f['proto'],
-                           f['flags'], f['bytes'], f['packets'], first, last, 1, 2)
+                           f['flags'], f['bytes'], f['packets'], first, last, x['inif'], x['outif']) + struct.pack(
+                               '!4s4sIIBBBHHII', ip4(x['nh']), ip4(x['bgp']), x['sas'], x['das'], x['smask'], x['dmask'],
+                               x['tos'], x['ivl'], x['ovl'], x['nas'], x['pas']) + mpls3(x['mpls']) + bytes([x['end']])
 
     # source id 2: a data set *before* its template (collector must buffer it)
     orphan = [dict(src='10.9.0.1', dst='10.9.0.2', sport=1111, dport=2222, proto=17, packets=3, bytes=300,
                    first=T0 * 1000 + 50, last=T0 * 1000 + 60, flags=0, v6=False)]
     e = T0 * 1000 + 1000
     up = up0 + 1000
-    pc.udp(e, '192.0.2.2', COLLECTOR, 50002, 2055, msg(e, 2, [(fset(256, rec(orphan[0], up, e)), 1)]))
+    pc.udp(e, '192.0.2.2', COLLECTOR, 50002, 2055, msg(e, 2, [(fset(256, rec(orphan[0], up, e, 9999)), 1)]))
     templates = (fset(0, tpl(256, V9_T4) + tpl(257, V9_T6)), 2)
     # options template 258: scope system(1) 4 bytes; options sampling interval(34) 4, algorithm(35) 1
     opt_t = struct.pack('!HHH', 258, 4, 8) + struct.pack('!HHHHHH', 1, 4, 34, 4, 35, 1)
@@ -219,8 +277,8 @@ def netflow9(flows, path):
         export_ms = (max(f['last'] for f in chunk) // 1000 + 2) * 1000   # v9 header has whole seconds only
         uptime = up0 + export_ms - T0 * 1000
         sets = []
-        b4 = [rec(f, uptime, export_ms) for f in chunk if not f['v6']]
-        b6 = [rec(f, uptime, export_ms) for f in chunk if f['v6']]
+        b4 = [rec(f, uptime, export_ms, j) for j, f in enumerate(chunk, start=i) if not f['v6']]
+        b6 = [rec(f, uptime, export_ms, j) for j, f in enumerate(chunk, start=i) if f['v6']]
         if i % 100 == 0:
             sets.append(templates)  # periodic template refresh
         if b4:
@@ -232,9 +290,12 @@ def netflow9(flows, path):
     return orphan
 
 
-IPFIX_T4 = [(8, 4), (12, 4), (7, 2), (11, 2), (4, 1), (6, 2), (1, 8), (2, 8), (152, 8), (153, 8),
+IPFIX_X4 = [(15, 4), (18, 4), (16, 4), (17, 4), (9, 1), (13, 1), (5, 1), (10, 4), (14, 4), (58, 2), (59, 2),
+            (128, 4), (129, 4), (70, 3), (71, 3), (136, 1), (225, 4), (226, 4), (227, 2), (228, 2), (230, 1)]
+IPFIX_T4 = [(8, 4), (12, 4), (7, 2), (11, 2), (4, 1), (6, 2), (1, 8), (2, 8), (152, 8), (153, 8)] + IPFIX_X4 + [
             (96, 65535), (5, 65535, 9)]      # applicationName (varlen), enterprise 9 element (varlen)
-IPFIX_T6 = [(27, 16), (28, 16), (7, 2), (11, 2), (4, 1), (6, 2), (1, 8), (2, 8), (150, 4), (151, 4)]
+IPFIX_T6 = [(27, 16), (28, 16), (7, 2), (11, 2), (4, 1), (6, 2), (1, 8), (2, 8), (150, 4), (151, 4),
+            (62, 16), (63, 16), (281, 16), (282, 16), (29, 1), (30, 1), (227, 2), (228, 2)]
 IPFIX_BI = [(8, 4), (12, 4), (7, 2), (11, 2), (4, 1), (1, 8), (2, 8), (1, 8, 29305), (2, 8, 29305), (152, 8), (153, 8)]
 IPFIX_UP = [(8, 4), (12, 4), (7, 2), (11, 2), (4, 1), (1, 4), (2, 4), (22, 4), (21, 4)]
 
@@ -258,12 +319,23 @@ def ipfix(flows, path):
         return h + body
 
     def rec(f, i):
+        x = fxv(i, f)
         if f['v6']:
+            fx_put(f, 'ipfix', {k: x[k] for k in ('nh', 'bgp', 'nsa', 'nda', 'smask', 'dmask', 'nsp', 'ndp')})
             return struct.pack('!16s16sHHBHQQII', ip6(f['src']), ip6(f['dst']), f['sport'], f['dport'], f['proto'],
-                               f['flags'], f['bytes'], f['packets'], f['first'] // 1000, -(-f['last'] // 1000))
+                               f['flags'], f['bytes'], f['packets'], f['first'] // 1000, -(-f['last'] // 1000)) + struct.pack(
+                                   '!16s16s16s16sBBHH', ip6(x['nh']), ip6(x['bgp']), ip6(x['nsa']), ip6(x['nda']),
+                                   x['smask'], x['dmask'], x['nsp'], x['ndp'])
         app = (b'app-%d' % i) if i % 7 else b'L' * 300   # also the 3-byte varlen form
+        fx_put(f, 'ipfix', {k: x[k] for k in ('nh', 'bgp', 'sas', 'das', 'smask', 'dmask', 'tos', 'inif', 'outif', 'ivl',
+                                              'ovl', 'nas', 'pas', 'mpls', 'mpls2', 'end', 'nsa', 'nda', 'nsp', 'ndp',
+                                              'nev')})
+        xb = struct.pack('!4s4sIIBBBIIHHII', ip4(x['nh']), ip4(x['bgp']), x['sas'], x['das'], x['smask'], x['dmask'],
+                         x['tos'], x['inif'], x['outif'], x['ivl'], x['ovl'], x['nas'], x['pas'])
+        xb += mpls3(x['mpls'], 0) + mpls3(x['mpls2']) + bytes([x['end']])
+        xb += struct.pack('!4s4sHHB', ip4(x['nsa']), ip4(x['nda']), x['nsp'], x['ndp'], x['nev'])
         return struct.pack('!4s4sHHBHQQQQ', ip4(f['src']), ip4(f['dst']), f['sport'], f['dport'], f['proto'],
-                           f['flags'], f['bytes'], f['packets'], f['first'], f['last']) + varlen(app) + varlen(b'\x01\x02')
+                           f['flags'], f['bytes'], f['packets'], f['first'], f['last']) + xb + varlen(app) + varlen(b'\x01\x02')
 
     tset = fset(2, tpl(300, IPFIX_T4) + tpl(301, IPFIX_T6) + tpl(302, IPFIX_BI) + tpl(304, IPFIX_UP), pad4=False)
     # options template 303: scope observationDomainId(149); option systemInitTimeMilliseconds(160)
@@ -412,16 +484,24 @@ def sflow_ext(k, f):
         recs.append(xrec(1029, struct.pack('!I', 5000 + k)))
         recs.append(xrec(1030, struct.pack('!I', 5000 + k)))
         extra['vni'] = [5000 + k]
-    if k % 7 == 0:     # router, gateway (AS path + communities), mpls, nat, nat port, decap: parsed, no field
-        recs.append(xrec(1002, struct.pack('!I4sII', 1, ip4('192.0.2.254'), 24, 16)))
-        recs.append(xrec(1003, struct.pack('!I4sIIII', 1, ip4('192.0.2.253'), 64512, 64513, 64514, 1)
-                         + struct.pack('!II', 2, 2) + struct.pack('!II', 64514, 64515)
-                         + struct.pack('!III', 2, 100, 200) + struct.pack('!I', 100)))
-        recs.append(xrec(1006, struct.pack('!I4s', 1, ip4('192.0.2.252')) + struct.pack('!III', 2, 16, 17)
-                         + struct.pack('!I', 0)))
-        recs.append(xrec(1007, struct.pack('!I4sI4s', 1, ip4('198.51.100.1'), 1, ip4('198.51.100.2'))))
-        recs.append(xrec(1020, struct.pack('!II', 1000, 2000)))
+    x = fxv(k, f)
+    fx_put(f, 'sflow', {'inif': x['inif'], 'outif': x['outif'], 'ovl': x['ovl'], 'samplingRate': 100})
+    if k % 7 == 0:     # router, gateway (AS path + communities), mpls, nat, nat port: flow.* fields; decap: no field
+        a = (lambda s_: struct.pack('!I16s', 2, ip6(s_))) if f['v6'] else (lambda s_: struct.pack('!I4s', 1, ip4(s_)))
+        recs.append(xrec(1002, a(x['nh']) + struct.pack('!II', x['smask'], x['dmask'])))
+        recs.append(xrec(1003, a(x['bgp']) + struct.pack('!IIII', 64512, x['sas'], x['pas'], 2)
+                         + struct.pack('!III', 2, 2, x['nas']) + struct.pack('!I', 64515 + k)
+                         + struct.pack('!IIII', 1, 2, 65100, 65101)
+                         + struct.pack('!III', 2, (64512 << 16) | k, 100) + struct.pack('!I', 100 + k)))
+        recs.append(xrec(1006, a(x['nh']) + struct.pack('!II', 1, x['mpls'])
+                         + struct.pack('!II', 1, ((1000 + k) << 12) | 0x1ff)))
+        recs.append(xrec(1007, a(x['nsa']) + a(x['nda'])))
+        recs.append(xrec(1020, struct.pack('!II', x['nsp'], x['ndp'])))
         recs.append(xrec(1028, struct.pack('!I', 50)))
+        fx_put(f, 'sflow', {k_: x[k_] for k_ in ('nh', 'smask', 'dmask', 'bgp', 'sas', 'pas', 'nas', 'nsa', 'nda', 'nsp',
+                                                  'ndp', 'mpls')})
+        fx_put(f, 'sflow', {'dstAs': 65101, 'asPath': '%d %d {65100,65101}' % (x['nas'], 64515 + k),
+                            'community': ['64512:%d' % k, '0:100'], 'localPref': 100 + k, 'mplsLabel': 1000 + k})
     if k % 6 == 3:     # an enterprise record of an unknown vendor format: skipped, counted
         recs.append(xrec((4413 << 12) | 7, b'\1\2\3\4\5\6\7\x08'))
     return recs, extra
@@ -453,15 +533,16 @@ def sflow(flows, path, rate=100):
                 pad = b'\0' * ((4 - len(hdr) % 4) % 4)
                 raw = struct.pack('!IIII', 1, full + 4, 4, len(hdr)) + hdr + pad   # FCS counted, stripped=4
                 recs.append(struct.pack('!II', 1, len(raw)) + raw)
-            recs.append(struct.pack('!II', 1001, 16) + struct.pack('!IIII', 0, 0, 0, 0))
+            x = fxv(k, f)
+            recs.append(struct.pack('!II', 1001, 16) + struct.pack('!IIII', 0, 0, x['ovl'], 0))
             recs += ext
             unknown_records += sum(1 for r in ext if struct.unpack('!I', r[:4])[0] >> 12)
             rb = b''.join(recs)
             if k % 2:
-                body = struct.pack('!IIIIIIIIIII', sseq, 0, 3, rate, sseq * rate, 0, 0, 1, 0, 2, len(recs)) + rb
+                body = struct.pack('!IIIIIIIIIII', sseq, 0, 3, rate, sseq * rate, 0, 0, x['inif'], 0, x['outif'], len(recs)) + rb
                 samples.append((ts, struct.pack('!II', 3, len(body)) + body))
             else:
-                body = struct.pack('!IIIIIIII', sseq, 3, rate, sseq * rate, 0, 1, 2, len(recs)) + rb
+                body = struct.pack('!IIIIIIII', sseq, 3, rate, sseq * rate, 0, x['inif'], x['outif'], len(recs)) + rb
                 samples.append((ts, struct.pack('!II', 1, len(body)) + body))
     samples.sort(key=lambda x: x[0])
     unknown_samples = 0

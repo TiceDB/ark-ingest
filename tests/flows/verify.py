@@ -3,18 +3,61 @@
 
   verify.py TRUTH.json TESTS.json KIND [OUT]   KIND: netflow1 | netflow5 | netflow7 | netflow9 | ipfix | nfcapd |
                                                sflow | ipfix-tcp | ipfix-sctp
+  VERIFY_EXPORTER=ip overrides the expected `flow.exporter` (exports re-sent from another address).
   OUT: the `ark-ingest --tests` stdout; its final `ark-ingest flows:` counters are checked where truth.json
   has expectations (sFlow unknown records/samples).
 
 Every generated flow (merged with its reverse half) must appear as exactly one session with the same
-endpoints, protocol, counters and times (sflow: sampled, so counters are only checked for scale).
+endpoints, protocol, counters and times (sflow: sampled, so counters are only checked for scale), and the
+same `flow.*` values (exporter, domain, and the per-flow values flowgen.py wrote, the reverse half's
+src/dst and in/out values swapped), with `<field>Cnt` = number of values.
 """
+import ipaddress
 import json
+import os
 import sys
+
+EXPORTER = {'netflow1': '192.0.2.5', 'netflow5': '192.0.2.1', 'netflow7': '192.0.2.6', 'netflow9': '192.0.2.2',
+            'ipfix': '192.0.2.3', 'ipfix-tcp': '192.0.2.7', 'ipfix-sctp': '192.0.2.8', 'sflow': '192.0.2.4'}
+DOMAIN = {'netflow5': 1, 'netflow9': 1, 'ipfix': 1, 'ipfix-tcp': 1, 'ipfix-sctp': 1}
+# a reverse record's values describe the other direction: src/dst and in/out are swapped when merged
+SWAP = {'srcAs': 'dstAs', 'prevAs': 'nextAs', 'inIf': 'outIf', 'srcMask': 'dstMask', 'natSrcIp': 'natDstIp',
+        'natSrcPort': 'natDstPort', 'inVlan': 'outVlan'}
+SWAP.update({v: k for k, v in SWAP.items()})
 
 
 def key(src, sport, dst, dport, proto):
     return (src, sport, dst, dport, proto)
+
+
+def norm(leaf, v):
+    return str(ipaddress.ip_address(v)) if leaf.endswith('Ip') else v
+
+
+def flow_fields(kind, f, rev, domain=None):
+    """Expected `flow` object (db leaf -> sorted values) for flow f merged with its reverse half."""
+    kk = {'ipfix-tcp': 'ipfix', 'ipfix-sctp': 'ipfix'}.get(kind, kind)
+    out = {'exporterIp': {os.environ.get('VERIFY_EXPORTER', EXPORTER[kind])}}
+    d = domain if domain is not None else DOMAIN.get(kind)
+    if d:
+        out['domainId'] = {d}
+    for g, swap in ((f, False), (rev or {}, True)):
+        for leaf, vals in g.get('fx', {}).get(kk, {}).items():
+            leaf = SWAP.get(leaf, leaf) if swap else leaf
+            out.setdefault(leaf, set()).update(norm(leaf, v) for v in vals)
+    return {k: sorted(v, key=str) for k, v in out.items()}
+
+
+def doc_fields(d):
+    fl = d.get('flow', {})
+    out = {}
+    for k, v in fl.items():
+        if k.endswith('Cnt') or k[-3:] in ('GEO', 'ASN', 'RIR'):
+            continue
+        if fl.get(k + 'Cnt') != len(v):
+            out['_badcnt_' + k] = True
+        out[k] = sorted((norm(k, x) for x in v), key=str)
+    return out
 
 
 def main():
@@ -36,7 +79,7 @@ def main():
             for kk, v in g.get('sflow_extra', {}).items():
                 extra.setdefault(kk, [])
                 extra[kk] += [x for x in v if x not in extra[kk]]
-        e = dict(extra=extra, packets=f['packets'], bytes=f['bytes'], rpackets=rev['packets'] if rev else 0,
+        e = dict(extra=extra, fx=flow_fields(kind, f, rev), packets=f['packets'], bytes=f['bytes'], rpackets=rev['packets'] if rev else 0,
                  rbytes=rev['bytes'] if rev else 0,
                  first=min(f['first'], rev['first']) if rev else f['first'],
                  last=max(f['last'], rev['last']) if rev else f['last'])
@@ -44,8 +87,10 @@ def main():
     if kind == 'netflow9':
         for f in truth['netflow9_orphans']:
             expected[key(f['src'], f['sport'], f['dst'], f['dport'], f['proto'])] = dict(
-                packets=f['packets'], bytes=f['bytes'], rpackets=0, rbytes=0, first=f['first'], last=f['last'])
+                packets=f['packets'], bytes=f['bytes'], rpackets=0, rbytes=0, first=f['first'], last=f['last'],
+                fx=flow_fields(kind, f, None, domain=2))
     got = {}
+    covered = set()
     bad = 0
     for d in docs:
         k = key(d['source']['ip'].replace('2001:db8::', '2001:db8::'), d['source']['port'], d['destination']['ip'],
@@ -75,6 +120,11 @@ def main():
             ok = (s['packets'], s['bytes'], t['packets'], t['bytes']) == (e['packets'], e['bytes'], e['rpackets'], e['rbytes'])
             tol = 1000 if kind.startswith('ipfix') else 0   # IPFIX template 301 (v6) has second resolution
             ok = ok and abs(d['firstPacket'] - e['first']) <= tol and abs(d['lastPacket'] - e['last']) <= tol
+        gf, wf = doc_fields(d), e['fx']
+        if gf != wf:
+            print('flow.* mismatch', k, 'got', gf, 'want', wf)
+            ok = False
+        covered.update(gf)
         if not ok:
             print('mismatch', k, 'got', s.get('packets'), s.get('bytes'), t.get('packets'), t.get('bytes'),
                   d['firstPacket'], d['lastPacket'], 'want', e)
@@ -93,7 +143,11 @@ def main():
             if int(ctr.get(kk, -1)) != v:
                 print('counter', kk, 'got', ctr.get(kk), 'want', v)
                 bad += 1
-    print(f'{kind}: expected={len(expected)} got={len(got)} problems={bad}')
+    want_cov = set().union(*(e['fx'] for e in expected.values()))
+    if covered != want_cov:
+        print('flow.* coverage', sorted(covered), 'want', sorted(want_cov))
+        bad += 1
+    print(f'{kind}: expected={len(expected)} got={len(got)} flow.*={len(covered)} problems={bad}')
     sys.exit(1 if bad else 0)
 
 
