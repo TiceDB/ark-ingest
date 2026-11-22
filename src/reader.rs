@@ -433,7 +433,7 @@ pub fn pcapng_interface_offsets(path: &str) -> Option<Vec<u64>> {
     let mut packets = false;
     let mut buf = [0u8; 8];
     loop {
-        if tl < 12 || tl % 4 != 0 || pos + tl > len {
+        if tl < 12 || !tl.is_multiple_of(4) || pos + tl > len {
             return None;
         }
         // skip the rest of the current block

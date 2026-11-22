@@ -71,16 +71,21 @@ with insert deduplication; rows are otherwise identifiable by `_id`.
 
 The ES layout written follows the cluster's `molochDbVersion` (checked at startup, minimum 83):
 
-- `>= 88` (dev7 db.pl, currently 90): in-place files docs of pcapng inputs get `interfaceOffsets`, the
-  file offsets of the Interface Description Blocks that precede the first packet of the first section
-  (dev7 writer-inplace.c). Classic pcap files have none.
+- `>= 88` (dev7 db.pl, currently 90): an uncompressed pcapng input that is one section with every
+  Interface Description Block before the first packet stays in place in `pcapWriteMethod=auto` (the
+  Arkime 7 viewer reads it) and its files doc gets `interfaceOffsets`, the file offsets of those IDBs
+  (dev7 writer-inplace.c). Other pcapng inputs (several sections, an IDB after a packet, compressed) are
+  rewritten as before. Classic pcap files have no `interfaceOffsets`.
 - `86`/`87` (Arkime 6, the default target): unchanged byte-for-byte.
 - `schemaVersion=N` caps the layout (e.g. `schemaVersion=86` against an upgraded cluster).
 
 Session documents themselves are unchanged between 86 and 90 for ES. Verified against dev7 capture
-(b4ebe088a) with `scripts/arkime7-compare.py` (see PROGRESS.md for the numbers): files docs identical
-(incl. `interfaceOffsets` of multi-interface pcapng), ClickHouse rows identical in the output layer
-(`index`, `_id` format, tokens, packetPos/fileId); remaining differences are dev7 parser changes.
+(b4ebe088a) with `scripts/arkime7-compare.py A B --ignore REGEX` (see PROGRESS.md for the numbers): files
+docs identical (incl. `interfaceOffsets` and packetPos of 2- and 3-interface pcapng), ClickHouse rows
+identical in the output layer (`index`, `_id` format, tokens, packetPos/fileId); the remaining differences
+are dev7 parser changes (new ntlm/smb/socks/ldap/email/... fields, igmp/pim sessions split per group). The
+script compares lists as multisets (hash order differs between versions) and resolves fileId/packetPos file
+numbers through the files docs.
 
 Not implemented: Postgres as the cluster db (`dbUrl=postgres://`, dev7 #4430); `dbPrefix`; dev7's
 per-section files docs for multi-section pcapng.
