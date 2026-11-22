@@ -1,0 +1,173 @@
+# ark-ingest CI (PLAN.md §5 Phase 0 item 5). Local equivalents are listed in README.md "CI".
+name: ci
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN: "1.93.1"
+  # Upstream Arkime commit the oracle goldens were generated from.
+  ARKIME_PIN: da152a668
+  # Test data (tests/pcap, GeoLite/OUI/RIR files) and configs refer to the upstream checkout by this path.
+  ARKIME: /home/ubuntu/arkime
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: rustfmt, clippy
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq python3-dev
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            crates/coordinator
+            crates/spooler
+      - name: rustfmt
+        run: |
+          cargo fmt --all --check
+          (cd crates/coordinator && cargo fmt --check)
+          (cd crates/spooler && cargo fmt --check)
+          rustfmt --check --edition 2024 fuzz/fuzz_targets/*.rs
+      - name: clippy
+        run: |
+          cargo clippy --workspace --all-targets --all-features -- -D warnings
+          (cd crates/coordinator && cargo clippy --all-targets -- -D warnings)
+          (cd crates/spooler && cargo clippy --all-targets -- -D warnings)
+
+  deny:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        manifest: [Cargo.toml, crates/coordinator/Cargo.toml, crates/spooler/Cargo.toml]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          manifest-path: ${{ matrix.manifest }}
+          # global flags (before `check`); deny.toml sets [graph] all-features
+          arguments: --config ${{ github.workspace }}/deny.toml
+          command: check
+
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq python3-dev
+      - name: upstream test corpus (tests/ only)
+        run: |
+          git clone --filter=blob:none --no-checkout https://github.com/arkime/arkime.git "$RUNNER_TEMP/arkime"
+          git -C "$RUNNER_TEMP/arkime" sparse-checkout set tests
+          git -C "$RUNNER_TEMP/arkime" checkout -q "$ARKIME_PIN"
+          sudo mkdir -p "$(dirname "$ARKIME")" && sudo ln -sfn "$RUNNER_TEMP/arkime" "$ARKIME"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            crates/spooler
+      - run: cargo test --release --workspace
+      - run: cd crates/spooler && cargo test --release
+
+  coordinator:
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: arkingest
+          POSTGRES_PASSWORD: arkingest
+          POSTGRES_DB: arkingest
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U arkingest" --health-interval 5s --health-timeout 5s --health-retries 20
+      elasticsearch:
+        image: docker.elastic.co/elasticsearch/elasticsearch:8.15.0
+        env:
+          discovery.type: single-node
+          xpack.security.enabled: "false"
+          ES_JAVA_OPTS: -Xms1g -Xmx1g
+        ports: ["9200:9200"]
+        options: >-
+          --health-cmd "curl -fs http://localhost:9200/_cluster/health" --health-interval 10s --health-timeout 5s
+          --health-retries 30
+    env:
+      ARKCOORD_TEST_DB: postgres://arkingest:arkingest@localhost:5432/arkingest
+      ARKCOORD_TEST_ES: http://localhost:9200
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/coordinator
+      - run: cd crates/coordinator && cargo test --release
+
+  oracle:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+      - name: build upstream capture at the pinned commit
+        run: |
+          ARKIME="$RUNNER_TEMP/arkime" scripts/build-oracle.sh --deps
+          sudo mkdir -p "$(dirname "$ARKIME")" && sudo ln -sfn "$RUNNER_TEMP/arkime" "$ARKIME"
+      - name: goldens are reproducible (upstream capture vs oracle/goldens)
+        run: |
+          oracle/gen-goldens.sh "$RUNNER_TEMP/goldens"
+          python3 oracle/compare.py oracle/goldens "$RUNNER_TEMP/goldens"
+      - run: cargo build --release
+      - name: all oracles (corpus, rules, python, filenameops)
+        run: scripts/all-oracles.sh
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: oracle-logs
+          path: out/all-oracles/
+
+  fuzz-smoke:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - run: cargo install --locked cargo-fuzz
+      - name: seed corpus from the upstream test pcaps
+        run: |
+          git clone --filter=blob:none --no-checkout https://github.com/arkime/arkime.git "$RUNNER_TEMP/arkime"
+          git -C "$RUNNER_TEMP/arkime" sparse-checkout set tests/pcap
+          git -C "$RUNNER_TEMP/arkime" checkout -q "$ARKIME_PIN"
+          python3 fuzz/seeds.py "$RUNNER_TEMP/arkime/tests/pcap" fuzz/corpus
+      - name: 60 s per target
+        run: JOBS=2 fuzz/run-all.sh 60
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts
+          path: |
+            fuzz/artifacts/
+            fuzz/logs/
