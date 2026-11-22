@@ -13,9 +13,9 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../.." && pwd)
 BIN=${BIN:-$ROOT/target/release/ark-ingest}
 SPOOL=${SPOOL:-$ROOT/crates/spooler/target/release/ark-spool}
-# The spooler is its own crate (not a workspace member): build it on a fresh checkout instead of
-# failing later with "connection refused".
-if [ ! -x "$SPOOL" ]; then
+# The spooler is its own crate (not a workspace member): always (incrementally) build it so the test
+# never runs a missing or stale binary. Skipped when SPOOL points elsewhere.
+if [ "$SPOOL" = "$ROOT/crates/spooler/target/release/ark-spool" ]; then
   (cd "$ROOT/crates/spooler" && cargo build --release --quiet)
 fi
 S=$(mktemp -d)
