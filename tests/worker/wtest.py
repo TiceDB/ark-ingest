@@ -997,7 +997,12 @@ def test_rewrite_chaos(kills=12):
         'rwclean': (1, ''), 'rwchaos': (1, ''), 'rwclean2': (2, ''), 'rwchaos2': (2, ''),
         # several pcapDir entries + localPcapIndex (uncompressed outputs, index files beside the first dir)
         'rwcleanix': (1, 'localPcapIndex=true\nsimpleCompression=none\n'), 'rwchaosix': (1, 'localPcapIndex=true\nsimpleCompression=none\n'),
+        # gzip outputs (one gzip stream per file, resumed at a full-flush block boundary)
+        'rwcleangz': (1, 'simpleCompression=gzip\n'), 'rwchaosgz': (1, 'simpleCompression=gzip\n'),
     }
+    only = os.environ.get('RWCHAOS_ONLY')  # e.g. "gz": just rwcleangz + rwchaosgz
+    if only:
+        variants = {k: v for k, v in variants.items() if k in (f'rwclean{only}', f'rwchaos{only}')}
     for name, (pt, extra) in variants.items():
         pcapdir = f'{WORK}/{name}-pcap'
         shutil.rmtree(pcapdir, ignore_errors=True)
@@ -1042,18 +1047,25 @@ def test_rewrite_chaos(kills=12):
             # every packet referenced by a session must be readable at its position: compare the
             # (file, pos) -> record bytes of all docs with the clean run via the doc ids
             pkts = read_session_packets(docs, files)
+            # finished rewritten files: byte-identical to the clean run (multiset of content hashes)
+            fhash = sorted(hashlib.sha256(open(v['name'], 'rb').read()).hexdigest() for v in files.values()
+                           if v['name'].startswith(pcapdir))
             logtxt = open(logp).read() if os.path.exists(logp) else ''
             results[name] = (norm_content(docs, drop=('fileId', 'packetPos', 'node', 'rootId')), pkts, unfinished, n, phases,
                              logtxt.count('removed partial rewritten output'), logtxt.count('progress checkpoint'),
-                             ledger_ok(env, allowed=('done',)), env.deadletters())
+                             ledger_ok(env, allowed=('done',)), env.deadletters(), fhash)
         finally:
             env.cleanup()
-    for name, ref in (('rwchaos', 'rwclean'), ('rwchaos2', 'rwclean2'), ('rwchaosix', 'rwcleanix')):
+    for name, ref in (('rwchaos', 'rwclean'), ('rwchaos2', 'rwclean2'), ('rwchaosix', 'rwcleanix'), ('rwchaosgz', 'rwcleangz')):
+        if name not in results:
+            continue
         want, got = results[ref], results[name]
         a, b = diff_multisets(want[0], got[0])
         same_pkts = want[1] == got[1]
-        ok &= check(f'rewrite-chaos/{name}', a == 0 and b == 0 and same_pkts and not got[2] and not got[7] and got[8] == 0,
+        same_files = want[9] == got[9] and len(got[9]) > 0
+        ok &= check(f'rewrite-chaos/{name}', a == 0 and b == 0 and same_pkts and same_files and not got[2] and not got[7] and got[8] == 0,
                     f'kills={got[3]} {got[4]} docs={len(got[0])} only-clean={a} only-chaos={b} packets_equal={same_pkts} '
+                    f'files_identical={same_files} ({len(got[9])} files) '
                     f'({len(got[1])} sessions) unfinished={got[2][:3]} partial_removed={got[5]} progress_ckpts={got[6]} bad={got[7]}')
     return ok
 
@@ -1109,8 +1121,11 @@ def expand_local_index(pos, node, files):
 
 
 def load_rewritten(fdoc):
-    """Uncompressed content of a writer-simple file (zstd blocks or plain), keyed by block offset."""
+    """Uncompressed content of a writer-simple file (zstd blocks, gzip blocks or plain), keyed by block offset."""
     raw = open(fdoc['name'], 'rb').read()
+    if fdoc.get('compression') == 'gzip':
+        # inflated lazily per block (raw inflate from the block offset, like viewer/pcap.js)
+        return {'gzip': raw, 'blocks': {}}
     if fdoc.get('compression') != 'zstd':
         return {'plain': raw}
     import zstandard
@@ -1133,6 +1148,9 @@ def record_at(data, fdoc, pos):
     else:
         bits = fdoc.get('uncompressedBits', 16)
         boff, off = pos >> bits, pos & ((1 << bits) - 1)
+        if 'gzip' in data and boff not in data['blocks'] and 0 < boff < len(data['gzip']):
+            import zlib
+            data['blocks'][boff] = zlib.decompressobj(-15).decompress(data['gzip'][boff:], (1 << bits) + 70000)
         b = data['blocks'].get(boff)
         if b is None:
             return b'!missing-block'

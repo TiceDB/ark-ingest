@@ -367,11 +367,12 @@ disables wise.so), `oracle/delta.py` (compares the *feature delta* per session, 
 * **Rewritten outputs and crashes**: outputs are keyed per (input, linktype, shard, rotation) and every
   output's number is recorded with the coordinator under that key (`filenum` with `key`, `file_nums`) before the
   file is created, so a replay reuses names and numbers. Progress checkpoints are also taken while rewriting:
-  `Storage::snapshot` flushes and fsyncs each open output and records its durable prefix (complete zstd blocks,
+  `Storage::snapshot` flushes and fsyncs each open output and records its durable prefix (complete zstd/gzip blocks,
   or every byte uncompressed) plus the uncompressed bytes of the open block; `restore` truncates the file to the
   prefix and replays the block with the same write calls, so the continuation is byte-identical (aes-256-ctr:
-  the DEK is unwrapped with the KEK and the counter re-seeked; gzip outputs are not resumable and keep the old
-  replay-the-input behaviour). With several shards each shard writes its own output files, so positions do not
+  the DEK is unwrapped with the KEK and the counter re-seeked; gzip: the file is one gzip stream with a
+  `Z_FULL_FLUSH` per block, after which deflate output depends only on later input, so a raw deflater with the
+  same parameters continues it from the checkpointed CRC-32 and writes the gzip trailer itself). With several shards each shard writes its own output files, so positions do not
   depend on thread interleaving (a mid-file resume needs the same `packetThreads`). At lease start every output
   number recorded for the lease's files (its partition) whose files doc has no `finishTimestamp` and that the
   restored checkpoint does not continue is removed with its pcap file; the replay recreates it. Other writer modes: xor-2048 and

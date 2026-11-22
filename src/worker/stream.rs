@@ -1076,14 +1076,6 @@ impl<'a> Run<'a> {
                 if self.in_late {
                     continue;
                 }
-                // gzip outputs can't be checkpointed mid-file: release and replay the inputs instead
-                let rewriting = !storage.resumable_outputs() && merge.inputs.iter().any(|i| storage.input_rewritten(i.idx));
-                if rewriting && (self.ctx.shutdown.load(Relaxed) || self.budget_stuck()) {
-                    // a partially rewritten input cannot be resumed: release without a new checkpoint
-                    // (the next holder replays from the last one)
-                    let reason = if self.ctx.shutdown.load(Relaxed) { "shutdown" } else { "budget_exhausted" };
-                    return Err(self.release_only(reason));
-                }
                 if self.ctx.shutdown.load(Relaxed) {
                     self.st.group =
                         Some(GroupProg { file_ids: g.iter().map(|f| f.file_id).collect(), acc_start: acc_start.clone(), dedup: merge.state.clone() });
@@ -1096,7 +1088,7 @@ impl<'a> Run<'a> {
                     self.record_positions(&merge);
                     return Err(self.stop_and_release("budget_exhausted").map_or_else(|e| e, Stop::Done));
                 }
-                if !rewriting && (self.last_ck.elapsed() >= self.pol.ck_every || self.bytes_since_ck >= self.pol.ck_bytes) {
+                if (self.last_ck.elapsed() >= self.pol.ck_every || self.bytes_since_ck >= self.pol.ck_bytes) {
                     self.st.group =
                         Some(GroupProg { file_ids: g.iter().map(|f| f.file_id).collect(), acc_start: acc_start.clone(), dedup: merge.state.clone() });
                     self.record_positions(&merge);
@@ -1258,17 +1250,6 @@ impl<'a> Run<'a> {
             }
             Err(CoordError::Stale(_)) => Err(Stop::Fenced),
             Err(e) => Err(Stop::Error(e.to_string())),
-        }
-    }
-
-    fn release_only(&mut self, reason: &str) -> Stop {
-        if reason == "budget_exhausted" {
-            self.ctx.budget_released.lock().unwrap().insert(self.lease_key.clone());
-        }
-        match self.ctx.coord.release(&self.lease.stream, self.lease.generation, self.part_idx, reason, None, None) {
-            Ok(_) => Stop::Done(Outcome::Released(reason.into())),
-            Err(CoordError::Stale(_)) => Stop::Fenced,
-            Err(e) => Stop::Error(e.to_string()),
         }
     }
 
