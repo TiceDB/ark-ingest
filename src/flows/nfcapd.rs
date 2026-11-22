@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 
-use super::{FlowKind, FlowRecord, v4};
+use super::{FlowFields, FlowKind, FlowRecord, ff, v4};
 
 pub const MAGIC: [u8; 2] = [0x0c, 0xa5];
 
@@ -335,18 +335,67 @@ fn common_v1(e: E, r: &[u8], maps: &Maps, exporters: &HashMap<u16, [u8; 16]>) ->
         return None;
     }
     let (mut op, mut ob) = (0u64, 0u64);
+    let mut x = FlowFields::default();
+    x.int(ff::TOS, r[23] as u64);
+    x.int(ff::END_REASON, r[31] as u64);
     for &id in map {
         let sz = ext_size(id)?;
         if o + sz > r.len() {
             return None;
         }
         match id {
+            4 => {
+                x.int(ff::IN_IF, e.u16(r, o) as u64);
+                x.int(ff::OUT_IF, e.u16(r, o + 2) as u64);
+            }
+            5 | 7 => {
+                let (a, b) = if id == 5 { (ff::IN_IF, ff::OUT_IF) } else { (ff::SRC_AS, ff::DST_AS) };
+                x.int(a, e.u32(r, o) as u64);
+                x.int(b, e.u32(r, o + 4) as u64);
+            }
+            6 => {
+                x.int(ff::SRC_AS, e.u16(r, o) as u64);
+                x.int(ff::DST_AS, e.u16(r, o + 2) as u64);
+            }
+            8 => {
+                // dst_tos, dir, src_mask, dst_mask
+                x.int(ff::SRC_MASK, r[o + 2] as u64);
+                x.int(ff::DST_MASK, r[o + 3] as u64);
+            }
+            9 => x.ip(ff::NEXTHOP, e.ip4(r, o)),
+            10 => x.ip(ff::NEXTHOP, e.ip6(r, o)),
+            11 => x.ip(ff::BGP_NEXTHOP, e.ip4(r, o)),
+            12 => x.ip(ff::BGP_NEXTHOP, e.ip6(r, o)),
             13 => {
                 let v = e.u16(r, o);
                 if v != 0 {
                     f.vlan = Some(v & 0xfff);
                 }
+                x.int(ff::IN_VLAN, (v & 0xfff) as u64);
+                x.int(ff::OUT_VLAN, (e.u16(r, o + 2) & 0xfff) as u64);
             }
+            22 => {
+                for k in 0..10 {
+                    x.int(ff::MPLS, (e.u32(r, o + 4 * k) >> 4) as u64);
+                }
+            }
+            26 => {
+                x.int(ff::NEXT_AS, e.u32(r, o) as u64);
+                x.int(ff::PREV_AS, e.u32(r, o + 4) as u64);
+            }
+            38 => {
+                x.int(ff::NAT_SRC_PORT, e.u16(r, o) as u64);
+                x.int(ff::NAT_DST_PORT, e.u16(r, o + 2) as u64);
+            }
+            39 => {
+                x.ip(ff::NAT_SRC_IP, e.ip4(r, o));
+                x.ip(ff::NAT_DST_IP, e.ip4(r, o + 4));
+            }
+            40 => {
+                x.ip(ff::NAT_SRC_IP, e.ip6(r, o));
+                x.ip(ff::NAT_DST_IP, e.ip6(r, o + 16));
+            }
+            46 => x.int(ff::NAT_EVENT, r[o] as u64),
             14 => op = e.u32(r, o) as u64,
             15 => op = e.u64(r, o),
             16 => ob = e.u32(r, o) as u64,
@@ -365,6 +414,9 @@ fn common_v1(e: E, r: &[u8], maps: &Maps, exporters: &HashMap<u16, [u8; 16]>) ->
         f.rev_bytes = ob;
         f.has_rev = true;
     }
+    if !x.v.is_empty() {
+        f.ff = Some(Box::new(x));
+    }
     Some(f)
 }
 
@@ -379,6 +431,7 @@ fn v3(e: E, r: &[u8], exporters: &HashMap<u16, [u8; 16]>) -> Option<FlowRecord> 
     let mut f = FlowRecord { kind: Some(FlowKind::Nfcapd), domain: engine, sampling: 1, ..Default::default() };
     f.exporter = exporters.get(&sysid).copied().unwrap_or([0; 16]);
     let (mut have_ip, mut have_gen) = (false, false);
+    let mut ffx = FlowFields::default();
     let mut o = 12;
     for _ in 0..nel {
         if o + 4 > r.len() {
@@ -401,8 +454,47 @@ fn v3(e: E, r: &[u8], exporters: &HashMap<u16, [u8; 16]>) -> Option<FlowRecord> 
                 f.dport = e.u16(x, 42);
                 f.proto = x[44];
                 f.tcp_flags = if f.proto == 6 { x[45] } else { 0 };
+                ffx.int(ff::TOS, x[47] as u64);
                 have_gen = true;
             }
+            4 if x.len() >= 14 => {
+                // input, output, srcMask, dstMask, dir, dstTos, biFlowDir, flowEndReason
+                ffx.int(ff::IN_IF, e.u32(x, 0) as u64);
+                ffx.int(ff::OUT_IF, e.u32(x, 4) as u64);
+                ffx.int(ff::SRC_MASK, x[8] as u64);
+                ffx.int(ff::DST_MASK, x[9] as u64);
+                ffx.int(ff::END_REASON, x[13] as u64);
+            }
+            7 if x.len() >= 8 => {
+                ffx.int(ff::SRC_AS, e.u32(x, 0) as u64);
+                ffx.int(ff::DST_AS, e.u32(x, 4) as u64);
+            }
+            8 if x.len() >= 4 => ffx.ip(ff::BGP_NEXTHOP, e.ip4(x, 0)),
+            9 if x.len() >= 16 => ffx.ip(ff::BGP_NEXTHOP, e.ip6(x, 0)),
+            10 if x.len() >= 4 => ffx.ip(ff::NEXTHOP, e.ip4(x, 0)),
+            11 if x.len() >= 16 => ffx.ip(ff::NEXTHOP, e.ip6(x, 0)),
+            14 if x.len() >= 40 => {
+                for k in 0..10 {
+                    ffx.int(ff::MPLS, (e.u32(x, 4 * k) >> 4) as u64);
+                }
+            }
+            16 if x.len() >= 8 => {
+                ffx.int(ff::NEXT_AS, e.u32(x, 0) as u64);
+                ffx.int(ff::PREV_AS, e.u32(x, 4) as u64);
+            }
+            20 if x.len() >= 8 => {
+                ffx.ip(ff::NAT_SRC_IP, e.ip4(x, 0));
+                ffx.ip(ff::NAT_DST_IP, e.ip4(x, 4));
+            }
+            21 if x.len() >= 32 => {
+                ffx.ip(ff::NAT_SRC_IP, e.ip6(x, 0));
+                ffx.ip(ff::NAT_DST_IP, e.ip6(x, 16));
+            }
+            22 if x.len() >= 4 => {
+                ffx.int(ff::NAT_SRC_PORT, e.u16(x, 0) as u64);
+                ffx.int(ff::NAT_DST_PORT, e.u16(x, 2) as u64);
+            }
+            25 if x.len() >= 13 => ffx.int(ff::NAT_EVENT, x[12] as u64),
             2 if x.len() >= 8 => {
                 f.src = e.ip4(x, 0);
                 f.dst = e.ip4(x, 4);
@@ -426,6 +518,10 @@ fn v3(e: E, r: &[u8], exporters: &HashMap<u16, [u8; 16]>) -> Option<FlowRecord> 
                 if v != 0 {
                     f.vlan = Some(v & 0xfff);
                 }
+                ffx.int(ff::IN_VLAN, (v & 0xfff) as u64);
+                if x.len() >= 8 {
+                    ffx.int(ff::OUT_VLAN, (e.u32(x, 4) & 0xfff) as u64);
+                }
             }
             15 if x.len() >= 16 => {
                 f.src_mac = e.mac(x, 0);
@@ -433,6 +529,9 @@ fn v3(e: E, r: &[u8], exporters: &HashMap<u16, [u8; 16]>) -> Option<FlowRecord> 
             }
             _ => {}
         }
+    }
+    if !ffx.v.is_empty() {
+        f.ff = Some(Box::new(ffx));
     }
     if have_ip && have_gen { Some(f) } else { None }
 }

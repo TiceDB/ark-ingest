@@ -146,6 +146,7 @@ fn merge_into(f: &mut FlowRecord, r: &FlowRecord) {
         f.dst_mac = r.src_mac;
     }
     super::merge_extra(&mut f.extra, &r.extra);
+    super::merge_ff(&mut f.ff, &r.ff, true);
 }
 
 #[cfg(test)]
@@ -179,8 +180,21 @@ mod tests {
         let mut st = FlowStats::default();
         m.add(rec(1, 2, 1000, 80, 3), 0, &mut out, &mut st);
         assert!(out.is_empty());
-        m.add(rec(2, 1, 80, 1000, 5), 10, &mut out, &mut st);
+        let mut r = rec(2, 1, 80, 1000, 5);
+        let mut x = super::super::FlowFields::default();
+        x.int(super::super::ff::IN_IF, 7);
+        x.int(super::super::ff::SRC_AS, 65001);
+        x.int(super::super::ff::TOS, 8);
+        r.ff = Some(Box::new(x));
+        m.add(r, 10, &mut out, &mut st);
         assert_eq!(out.len(), 1);
+        // the reverse record's input interface / source AS describe the other direction
+        let f = out[0].ff.as_ref().unwrap();
+        use super::super::{FfVal, ff};
+        assert_eq!(f.get(ff::OUT_IF).collect::<Vec<_>>(), vec![&FfVal::Int(7)]);
+        assert_eq!(f.get(ff::DST_AS).collect::<Vec<_>>(), vec![&FfVal::Int(65001)]);
+        assert_eq!(f.get(ff::TOS).collect::<Vec<_>>(), vec![&FfVal::Int(8)]);
+        assert_eq!(f.get(ff::IN_IF).count() + f.get(ff::SRC_AS).count(), 0);
         assert_eq!((out[0].packets, out[0].rev_packets, out[0].rev_bytes), (3, 5, 500));
         out.clear();
         m.add(rec(1, 2, 1000, 80, 1), 20, &mut out, &mut st);
