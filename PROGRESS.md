@@ -105,7 +105,8 @@ cargo test --release            # all pass (213 lib tests + integration tests; t
   --test python_host` (python.t assertions + hazard script); `--test ckpt_python` (11 pcaps split in 4 with
   checkpoints, also with spill-force, = unsplit).
 - `pythonMode=free-threaded` verified on CPython 3.14.4t built from source (`--disable-gil`, docs/DEPLOY.md §2,
-  Docker build arg `PYTHON=ft`; `target-ft/`): oracle 35/35 files, 4657/4657 values with packetThreads 1, 2, 4;
+  Docker build arg `PYTHON=ft`: its CPython stage built and checked GIL-off, the full image not built here;
+  `target-ft/`): oracle 35/35 files, 4657/4657 values with packetThreads 1, 2, 4;
   5 runs with 4 threads give identical document sets (`scripts/rawcmp.py --sorted`-style, order differs);
   `ARK_TEST_PYOPTS="pythonMode=free-threaded packetThreads=1|2|4" cargo test --test python_host` (python.t,
   pyhazard incl. a cross-thread handle, pyrobust) pass repeatedly. Fixes found by it: handles resolve only on
