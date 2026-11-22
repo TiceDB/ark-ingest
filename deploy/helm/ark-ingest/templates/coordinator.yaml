@@ -66,6 +66,7 @@ spec:
             - { name: config, mountPath: /etc/ark-coordinator, readOnly: true }
             - { name: tmp, mountPath: /tmp }
             - { name: shared, mountPath: {{ .Values.sharedFs.mountPath }} }
+            {{- if $.Values.postgres.caSecret }}{{ include "ark.pgCaMount" . | nindent 12 }}{{- end }}
       volumes:
         - name: config
           configMap:
@@ -73,6 +74,7 @@ spec:
         - name: tmp
           emptyDir: { medium: Memory, sizeLimit: 16Mi }
         {{- include "ark.sharedVolume" . | nindent 8 }}
+        {{- if $.Values.postgres.caSecret }}{{ include "ark.pgCaVolume" . | nindent 8 }}{{- end }}
       {{- with .Values.coordinator.nodeSelector }}
       nodeSelector: {{ toYaml . | nindent 8 }}
       {{- end }}

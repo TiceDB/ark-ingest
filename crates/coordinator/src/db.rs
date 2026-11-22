@@ -1,39 +1,38 @@
 //! Postgres pool and embedded migrations.
 
 use crate::config::DatabaseConfig;
+use crate::pgtls::PgTarget;
 use anyhow::Context;
 use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod};
-use tokio_postgres::NoTls;
 
 /// Embedded migrations, applied in order at startup and by `ark-coordinator migrate`.
 pub const MIGRATIONS: &[(i32, &str, &str)] = &[
     (1, "init", include_str!("../migrations/0001_init.sql")),
     (2, "wise_retry", include_str!("../migrations/0002_wise_retry.sql")),
     (3, "partitions", include_str!("../migrations/0003_partitions.sql")),
+    (4, "files_counters", include_str!("../migrations/0004_files_counters.sql")),
 ];
 
 const MIGRATION_LOCK: i64 = 0x41524b4d; // "ARKM"
 
-pub fn pg_config(cfg: &DatabaseConfig) -> anyhow::Result<tokio_postgres::Config> {
-    let mut pc: tokio_postgres::Config = cfg.url.parse().context("database.url")?;
-    pc.options(format!("-c search_path={}", cfg.schema));
-    pc.application_name("ark-coordinator");
-    Ok(pc)
+/// The coordinator database: URL (with libpq `sslmode`/`sslrootcert`, see pgtls.rs), schema as
+/// search_path.
+pub fn pg_target(cfg: &DatabaseConfig) -> anyhow::Result<PgTarget> {
+    let mut t = PgTarget::parse(&cfg.url, false).context("database.url")?;
+    t.config.options(format!("-c search_path={}", cfg.schema));
+    t.config.application_name("ark-coordinator");
+    Ok(t)
 }
 
 pub fn make_pool(cfg: &DatabaseConfig) -> anyhow::Result<Pool> {
-    let mgr = Manager::from_config(pg_config(cfg)?, NoTls, ManagerConfig { recycling_method: RecyclingMethod::Fast });
+    let t = pg_target(cfg)?;
+    let mgr = Manager::from_connect(t.config, t.connector, ManagerConfig { recycling_method: RecyclingMethod::Fast });
     Ok(Pool::builder(mgr).max_size(cfg.max_connections.max(2)).build()?)
 }
 
 /// Open a dedicated (non-pooled) connection, e.g. for the leader advisory lock.
 pub async fn connect_single(cfg: &DatabaseConfig) -> anyhow::Result<tokio_postgres::Client> {
-    let (client, conn) = pg_config(cfg)?.connect(NoTls).await?;
-    tokio::spawn(async move {
-        if let Err(e) = conn.await {
-            tracing::warn!("postgres connection closed: {e}");
-        }
-    });
+    let (client, _conn) = pg_target(cfg)?.connect().await?;
     Ok(client)
 }
 

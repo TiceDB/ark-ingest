@@ -1,6 +1,8 @@
 #![allow(dead_code)]
 //! Test helpers: per-test Postgres schema, pcap writers.
 
+pub mod counters;
+
 use ark_coordinator::{AppState, Config};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -165,5 +167,12 @@ pub fn reg(interface: &str, path: &Path) -> ark_coordinator::registry::RegisterR
 }
 
 pub fn lease_req(worker: &str, class: &str) -> ark_coordinator::lease::LeaseRequest {
-    ark_coordinator::lease::LeaseRequest { worker_id: worker.into(), class: class.into(), capacity: 1, max_files: None, max_bytes: None }
+    ark_coordinator::lease::LeaseRequest {
+        worker_id: worker.into(),
+        class: class.into(),
+        capacity: 1,
+        max_files: None,
+        max_bytes: None,
+        cluster_db: None,
+    }
 }

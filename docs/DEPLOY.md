@@ -118,7 +118,15 @@ Key values (all documented in `values.yaml`):
   `max(ceil(backlog streams / streamsPerWorker), ceil(backlog bytes / targetBytesPerReplica))`.
 - `postgres.url` — with KEDA enabled the operator runs the backlog query with this DSN from **its own
   namespace**, so use a fully qualified host (`pg.db.svc.cluster.local`), not a short service name.
-  The coordinator connects without TLS in this build; allow non-SSL connections from the namespace.
+  TLS (coordinator and workers) follows libpq `sslmode` (disable/allow/prefer/require/verify-ca/
+  verify-full, default `prefer`: TLS whenever the server offers it) and `sslrootcert` (a PEM file, or
+  `system`) in the DSN. CloudNativePG serves TLS by default with its own CA (Secret `<cluster>-ca`, key
+  `ca.crt`; the server certificate names `<cluster>-rw`, `<cluster>-rw.<ns>`, `<cluster>-rw.<ns>.svc`):
+  `postgres.caSecret=<fullname>-pg-ca` mounts it at `/etc/pg-ca` in the coordinator, workers and
+  re-enrich jobs, and `?sslmode=verify-full&sslrootcert=/etc/pg-ca/ca.crt` verifies it. The KEDA
+  `postgresql` scaler runs in the KEDA operator pod with the same DSN (the worker's `ARK_PG_URL`), so a
+  `sslrootcert` path there must exist in that pod too; without mounting the CA into KEDA use
+  `sslmode=require` (encrypted, not verified), which every party accepts.
 - `postgres.cnpg.enabled` — CloudNativePG cluster (operator must be installed); DSN from the
   generated `<fullname>-pg-app` Secret.
 - `serviceMonitor.enabled` — prometheus-operator scraping of the coordinator `/metrics`.
@@ -127,9 +135,12 @@ Key values (all documented in `values.yaml`):
   `fn-<node>` sequence in tables `<elasticsearch.prefix><name>`, created at startup) and
   `sessionsDbUrl=clusterDb.sessionsDbUrl` (default `elasticsearch.url`; `clickhouse://...` for ClickHouse
   sessions, then without drafts, re-parse and re-enrich), the coordinator `elasticsearch.clusterDbUrl` for
-  its delete jobs. The DSN reaches the pods as `ARK_CLUSTER_DB_URL` from a Secret. Worker TLS follows
+  its delete jobs and the merged session counters of partitioned batches. The DSN reaches the pods as `ARK_CLUSTER_DB_URL` from a Secret. Worker TLS follows
   libpq (`?sslmode=verify-full&sslrootcert=system`, or a CA file the worker image has); a remote host without `sslmode` is verified against the system store like dev7.
-  The coordinator connects to it without TLS (as to its own database). The viewer must be an Arkime 7
+  The coordinator uses the same TLS rules for it (including the remote `verify-full` default), so a
+  `sslrootcert` file must exist in the coordinator pod too. Without a coordinator `clusterDbUrl` the
+  merged counters are written by workers (recorded durably by the coordinator, handed out until a worker
+  acknowledges them). The viewer must be an Arkime 7
   viewer configured with the same `dbUrl`; ES sessions need db.pl schema >= 88 for multi-section pcapng in
   place. Example:
 

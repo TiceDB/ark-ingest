@@ -329,12 +329,12 @@ class Env:
         assert r.status_code in (200, 201), r.text
         return r.json()
 
-    def start_worker(self, wid, *opts, streams=1):
+    def start_worker(self, wid, *opts, streams=1, env_extra=None):
         logf = open(f'{self.dir}/logs/{wid}.log', 'a')
         cmd = [BIN, 'worker', '-c', f'{self.dir}/worker.ini', '--coordinator', self.url, '--worker-id', wid,
                '--class', 'standard', '--checkpoint-dir', f'{self.dir}/ckpt', '--spill-dir', f'{self.dir}/spill/{wid}',
                '--streams', str(streams), '--no-metrics', *opts]
-        p = subprocess.Popen(cmd, stdout=logf, stderr=logf)
+        p = subprocess.Popen(cmd, stdout=logf, stderr=logf, env=dict(os.environ, **(env_extra or {})))
         self.workers[wid] = p
         return p
 
@@ -1032,17 +1032,27 @@ def test_wise():
                 e.cleanup()
 
 
-def part_run(name, prefix, k, streams_files, kill=False, extra_cfg='timeoutMode=exact\nmaxStreams=16000000\n', workers=2, pg=False, pg_coord=True):
-    """One env, every interface with `partitions: k`; optional kill -9 of a partition worker."""
+def part_run(name, prefix, k, streams_files, kill=False, extra_cfg='timeoutMode=exact\nmaxStreams=16000000\n', workers=2, pg=False, pg_coord=True,
+             kill_after_merge=False):
+    """One env, every interface with `partitions: k`; optional kill -9 of a partition worker;
+    `kill_after_merge`: every worker kills itself (SIGKILL) right after the complete that merged a
+    partitioned batch, before writing the merged files doc counters, and is restarted."""
     ifaces = [i for i, _ in streams_files]
     pol = {i: {'policies': {'partitions': k}} for i in ifaces}
-    env = Env(name, prefix, ttl=3, extra_cfg=extra_cfg, coord_extra={'interfaces': pol}, pg=pg, pg_coord=pg_coord)
+    coord_extra = {'interfaces': pol, 'leases': {'ttlSeconds': 3, 'filesCountersResendSeconds': 2}}
+    env = Env(name, prefix, ttl=3, extra_cfg=extra_cfg, coord_extra=coord_extra, pg=pg, pg_coord=pg_coord)
     for iface, files in streams_files:
         for i, p in enumerate(files):
             env.submit(iface, p, final=i == len(files) - 1)
     opts = ('-o', 'checkpointEvery=0.5')
+    fault = {'ARK_WORKER_FAULT': 'kill-after-merge'} if kill_after_merge else None
     for w in range(workers):
-        env.start_worker(f'w{w}', *opts, streams=2)
+        env.start_worker(f'w{w}', *opts, streams=2, env_extra=fault)
+
+    def restart_dead():
+        for w in range(workers):
+            if kill_after_merge and env.workers[f'w{w}'].poll() is not None:
+                env.start_worker(f'w{w}', *opts, streams=2, env_extra=fault)
     kills = 0
     if kill:
         rnd = random.Random(k)
@@ -1056,7 +1066,12 @@ def part_run(name, prefix, k, streams_files, kill=False, extra_cfg='timeoutMode=
             kills += 1
             time.sleep(rnd.uniform(0, 1.0))
             env.start_worker(victim, *opts, streams=2)
-    env.wait_idle(ifaces, timeout=1200)
+    env.wait_idle(ifaces, timeout=1200, while_fn=restart_dead)
+    # merged files doc counters are applied after the batch commit (coordinator or a worker)
+    t0 = time.time()
+    while requests.get(f'{env.url}/v1/status').json().get('files_counters_pending') and time.time() - t0 < 120:
+        restart_dead()
+        time.sleep(0.5)
     files = section_named(pg_files(prefix)) if pg else es_files(prefix)
     docs = norm_full(es_docs(prefix), files)
     parts = sum(1 for l in open(f'{env.dir}/logs/w0.log') if ' partition ' in l and 'INFO - lease' in l)
@@ -1328,17 +1343,23 @@ def test_pg_split():
 
 def test_pg_part():
     """Postgres cluster db, hash-partitioned streams: K=2 (with kill -9; the coordinator writes the
-    summed session counters through elasticsearch.clusterDbUrl) and K=2 without it (the worker
-    completing the last partition writes them) == K=1: sessions by _id and _source, files docs (per
-    section) with the summed session counters."""
+    summed session counters through elasticsearch.clusterDbUrl), K=2 without it (the worker
+    completing the last partition writes them) and K=2 without it where that worker is killed right
+    after the merging complete (a later lease answer hands the counters to a worker) == K=1: sessions
+    by _id and _source, files docs (per section) with the summed session counters, none pending."""
     _, _, nfiles, cfiles, _ = pg_inputs()
     streams = [('qn', nfiles), ('qc', cfiles)]
     env1, want, files1, _, _ = part_run('pgpart1', 'wkpgpart1', 1, streams, pg=True)
     env1.cleanup()
     ok = True
-    for tag, kill, coord in (('kill', True, True), ('workerwrites', False, False)):
-        env, got, files, kills, _ = part_run(f'pgpart2{tag}', f'wkpgpart2{tag}', 2, streams, kill=kill, pg=True, pg_coord=coord)
+    for tag, kill, coord, kam in (('kill', True, True, False), ('workerwrites', False, False, False), ('killmerge', False, False, True)):
+        env, got, files, kills, _ = part_run(f'pgpart2{tag}', f'wkpgpart2{tag}', 2, streams, kill=kill, pg=True, pg_coord=coord, kill_after_merge=kam)
         try:
+            pending = requests.get(f'{env.url}/v1/status').json().get('files_counters_pending')
+            logs = ''.join(open(p).read() for p in glob.glob(f'{env.dir}/logs/w*.log'))
+            faults, handed = logs.count('ARK_WORKER_FAULT=kill-after-merge'), logs.count('merged files doc counters handed out')
+            ok &= check(f'pgpart/K2/{tag}/counters', pending == 0 and (not kam or (faults > 0 and handed > 0)),
+                        f'pending={pending} kills after merge={faults} handed-out writes={handed}')
             diff = [i for i in want if i in got and want[i] != got[i]]
             ok &= check(f'pgpart/K2/{tag}', set(want) == set(got) and not diff and not ledger_ok(env, allowed=('done',)) and env.deadletters() == 0,
                         f'docs K1={len(want)} K2={len(got)} missing={len(set(want) - set(got))} extra={len(set(got) - set(want))} '

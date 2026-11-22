@@ -15,7 +15,8 @@ scripts/all-oracles.sh          # ALL PASS on final-gaps
   arkime7      203/203 files   1020/1020 sessions 60720/60720 values (arkimeVersion=7 vs dev7 b4ebe088a goldens)
 cargo test --release            # all pass (213 lib tests + integration tests; tests/sinks.rs with ES/ClickHouse/Postgres,
                                 #   tests/pg_tls.rs with a TLS Postgres)
-(cd crates/coordinator && cargo test --release)   # all pass (needs Postgres; ES for delete tests: ARKCOORD_TEST_ES)
+(cd crates/coordinator && cargo test --release)   # all pass (needs Postgres; ES for delete tests: ARKCOORD_TEST_ES;
+                                #   tests/pg_tls.rs with a TLS Postgres: ARKCOORD_TEST_PG_TLS*)
 ```
 
 ## Phase 0 — Foundations and the oracle: done
@@ -252,6 +253,17 @@ cargo test --release            # all pass (213 lib tests + integration tests; t
   == a clean run (44979 docs, 20 files docs); Postgres files docs/sequence consistent with the ledger, the
   input files (packet blocks inside each doc's section) and every session's fileId; coordinator
   `delete_interface_job_pg_cluster`.
+- Coordinator Postgres TLS (`crates/coordinator/src/pgtls.rs`, tokio-rustls): its own `database.url` and
+  `elasticsearch.clusterDbUrl` with the worker's libpq `sslmode`/`sslrootcert` semantics (cluster db: remote
+  default verify-full); helm `postgres.caSecret` (CNPG CA). Verified by `crates/coordinator/tests/pg_tls.rs`
+  against a temporary pg_createcluster (`ssl = on`, `hostssl`-only, self-signed CA): require/prefer/allow/
+  verify-ca/verify-full succeed, disable refused, verify-full by IP and a wrong CA refused, migrations, pool
+  and the cluster-db counter writes over verify-full.
+- Durable merged partition counters: recorded in `files_counters` in the batch-commit transaction, applied
+  by the coordinator (ES, or Postgres via `clusterDbUrl`; job runner retries) or, without `clusterDbUrl`, by
+  the completing worker and else by any Postgres worker on a later lease answer until acknowledged.
+  Verified by `crates/coordinator/tests/counters.rs` and `wtest.py --only pgpart,partition` (K=2 with the
+  merging worker SIGKILLed before writing them: files docs == K=1, nothing pending).
 
 ## Benchmark (bench/RESULTS.md, bench/NOTES.md)
 2-core ARM box, same config for both tools. Parse only (`--dryrun`, 1 thread): scan 4.4 vs 9.1 s, mixed 12.2 vs

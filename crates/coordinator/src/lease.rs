@@ -26,6 +26,9 @@ pub struct LeaseRequest {
     /// Override `leases.maxBatchFiles` / `maxBatchBytes` (can only lower them).
     pub max_files: Option<u32>,
     pub max_bytes: Option<u64>,
+    /// `postgres`: the worker can write files docs of the Postgres cluster db; the answer then carries
+    /// pending merged files doc counters (`files_counters`, counters.rs) to apply and acknowledge.
+    pub cluster_db: Option<String>,
 }
 fn one() -> u32 {
     1
@@ -689,8 +692,9 @@ pub struct CompleteRequest {
     pub wise_retry: Vec<crate::reenrich::WiseRetryItem>,
     /// Partition index of a partition lease.
     pub partition: Option<i32>,
-    /// The worker's cluster db: `elasticsearch` (default; the coordinator writes the merged files doc
-    /// counters) or `postgres` (the worker that completes the last partition writes them).
+    /// The worker's cluster db: `elasticsearch` (default) or `postgres`. The merged files doc counters
+    /// are written by the coordinator, or (`postgres` without `clusterDbUrl`) handed to workers
+    /// (counters.rs).
     #[serde(default)]
     pub cluster_db: Option<String>,
 }
@@ -917,37 +921,34 @@ async fn complete_partition(
     if merged.state == "finalized" {
         tx.execute("UPDATE stream_partitions SET checkpoint_ref = NULL WHERE interface_id = $1", &[&stream]).await?;
     }
-    let node: String = tx.query_one("SELECT node_name FROM interfaces WHERE id = $1", &[&stream]).await?.get(0);
-    tx.commit().await?;
-    inc(&st.metrics.completes);
-    tracing::info!(stream, generation = p.batch_gen, partitions = nparts, files = updated, returned, state = %merged.state, "partitioned batch completed");
-    // in-place files docs: sessions counters summed over the partitions (best effort); with a
-    // Postgres cluster db the completing worker writes them (returned as files_docs)
+    // in-place files docs: sessions counters summed over the partitions, recorded in this
+    // transaction and applied afterwards (counters.rs): by the coordinator (Elasticsearch cluster
+    // db, or Postgres through clusterDbUrl), else by the completing worker (`files_counters`)
     let docs: Vec<Value> = merged
         .files
         .iter()
         .filter_map(|f| f.files_doc.as_ref())
         .flat_map(|fd| if let Some(a) = fd.as_array() { a.clone() } else { vec![fd.clone()] })
         .collect();
-    let pg_cluster = parts.iter().any(|p| p.cluster_db.as_deref() == Some("postgres"));
-    let pg_url = st.cfg.elasticsearch.cluster_db_url.as_deref().filter(|u| u.starts_with("postgres"));
-    let written = !pg_cluster || pg_url.is_some();
-    if pg_cluster
-        && let Some(url) = pg_url
-        && let Err(e) = crate::jobs::pg_cluster_files_sessions(url, &st.cfg.elasticsearch.prefix, &node, &docs).await
-    {
-        tracing::warn!(stream, "files doc session counters (Postgres cluster db): {e:#}");
-    }
-    for fd in docs.iter().filter(|_| !pg_cluster) {
-        let (Some(num), Some(a), Some(b)) = (fd["num"].as_i64(), fd["started"].as_i64(), fd["present"].as_i64()) else { continue };
-        let path = format!("{}files/_update/{}-{num}", st.cfg.elasticsearch.prefix, node);
-        let body = json!({"doc": {"sessionsStarted": a, "sessionsPresent": b}});
-        if let Err(e) = st.es.req(reqwest::Method::POST, &path, Some(&body)).await {
-            tracing::warn!(stream, num, "files doc session counters: {e}");
+    let cluster_db = if parts.iter().any(|p| p.cluster_db.as_deref() == Some("postgres")) { "postgres" } else { "elasticsearch" };
+    let written = crate::counters::coordinator_applies(st, cluster_db);
+    let node: String = tx.query_one("SELECT node_name FROM interfaces WHERE id = $1", &[&stream]).await?.get(0);
+    let counters = crate::counters::record(&tx, stream, &node, cluster_db, &docs, !written).await?;
+    tx.commit().await?;
+    inc(&st.metrics.completes);
+    tracing::info!(stream, generation = p.batch_gen, partitions = nparts, files = updated, returned, state = %merged.state, "partitioned batch completed");
+    if written && !counters.is_empty() {
+        let ids: Vec<i64> = counters.iter().filter_map(|c| c["id"].as_i64()).collect();
+        if let Err(e) = crate::counters::apply_pending(st, Some(&ids), ids.len() as i64).await {
+            tracing::warn!(stream, "files doc session counters (retried by the job runner): {e:#}");
         }
     }
-    Ok(json!({"ok": true, "partition": part, "partitions_pending": 0, "files_updated": updated, "files_returned": returned, "state": merged.state,
-              "files_docs": docs, "files_docs_written": written}))
+    let mut out = json!({"ok": true, "partition": part, "partitions_pending": 0, "files_updated": updated, "files_returned": returned,
+                         "state": merged.state, "files_docs": docs, "files_docs_written": written});
+    if !written {
+        out["files_counters"] = Value::from(counters);
+    }
+    Ok(out)
 }
 
 /// Merge the partition results of one batch (PLAN §8.1 accounting: `packets_read` once, sessions and

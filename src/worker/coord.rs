@@ -126,13 +126,24 @@ impl Coordinator {
         }
     }
 
-    pub fn lease(&self, class: &str, capacity: u32, max_files: Option<u32>) -> Result<Vec<Lease>, CoordError> {
+    /// Leases, and (`pg_cluster`: this worker writes a Postgres cluster db) merged files doc counters
+    /// to apply and acknowledge (`counters_applied`).
+    pub fn lease(&self, class: &str, capacity: u32, max_files: Option<u32>, pg_cluster: bool) -> Result<(Vec<Lease>, Vec<Value>), CoordError> {
         let mut b = json!({"worker_id": self.worker_id, "class": class, "capacity": capacity});
         if let Some(m) = max_files {
             b["max_files"] = m.into();
         }
+        if pg_cluster {
+            b["cluster_db"] = "postgres".into();
+        }
         let v = self.post_once("/v1/lease", &b)?;
-        serde_json::from_value(v["leases"].clone()).map_err(|e| CoordError::Status(200, format!("bad lease JSON: {e}")))
+        let leases = serde_json::from_value(v["leases"].clone()).map_err(|e| CoordError::Status(200, format!("bad lease JSON: {e}")))?;
+        Ok((leases, v["files_counters"].as_array().cloned().unwrap_or_default()))
+    }
+
+    /// Merged files doc counters this worker wrote (best effort: unacknowledged rows come back).
+    pub fn counters_applied(&self, ids: &[i64]) -> Result<(), CoordError> {
+        self.post("/v1/files_counters/applied", &json!({"ids": ids}), Some(Duration::from_secs(30))).map(|_| ())
     }
 
     pub fn heartbeat(&self, stream: &str, generation: i64, part: Option<i32>, checkpoint_ref: Option<&str>) -> Result<(), CoordError> {

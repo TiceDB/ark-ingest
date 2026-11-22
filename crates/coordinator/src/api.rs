@@ -26,6 +26,7 @@ pub fn router(st: AppState) -> Router {
         .route("/v1/lease/{stream}/complete", post(post_complete))
         .route("/v1/lease/{stream}/release", post(post_release))
         .route("/v1/lease/{stream}/filenum", post(post_filenum))
+        .route("/v1/files_counters/applied", post(post_counters_applied))
         .route("/v1/status", get(status))
         .route("/v1/reparse", post(post_reparse))
         .route("/v1/interfaces", get(list_interfaces))
@@ -132,7 +133,15 @@ async fn get_file(State(st): State<AppState>, Path(id): Path<i64>) -> Result<Jso
 async fn post_lease(State(st): State<AppState>, body: axum::body::Bytes) -> Result<Json<Value>> {
     let req: LeaseRequest = parse(&body)?;
     let leases = lease::acquire(&st, &req).await?;
-    Ok(Json(json!({"leases": leases})))
+    let mut out = json!({"leases": leases});
+    if req.cluster_db.as_deref() == Some("postgres") {
+        match crate::counters::hand_out(&st, 256).await {
+            Ok(c) if !c.is_empty() => out["files_counters"] = Value::from(c),
+            Ok(_) => {}
+            Err(e) => tracing::warn!("files counters hand-out: {e:#}"),
+        }
+    }
+    Ok(Json(out))
 }
 
 async fn post_heartbeat(State(st): State<AppState>, Path(s): Path<String>, body: axum::body::Bytes) -> Result<Json<Value>> {
@@ -148,6 +157,19 @@ async fn post_complete(State(st): State<AppState>, Path(s): Path<String>, body: 
 async fn post_filenum(State(st): State<AppState>, Path(s): Path<String>, body: axum::body::Bytes) -> Result<Json<Value>> {
     let req: FileNumRequest = parse(&body)?;
     Ok(Json(lease::set_file_num(&st, &s, &req).await?))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CountersApplied {
+    ids: Vec<i64>,
+}
+
+/// A worker wrote these handed-out files doc counters (counters.rs).
+async fn post_counters_applied(State(st): State<AppState>, body: axum::body::Bytes) -> Result<Json<Value>> {
+    let req: CountersApplied = parse(&body)?;
+    let n = crate::counters::mark_applied(&st, &req.ids).await?;
+    Ok(Json(json!({"ok": true, "applied": n})))
 }
 
 async fn post_release(State(st): State<AppState>, Path(s): Path<String>, body: axum::body::Bytes) -> Result<Json<Value>> {
@@ -194,10 +216,11 @@ pub async fn status_snapshot(st: &AppState) -> Result<Value> {
         jobs.insert(r.get(0), json!(r.get::<_, i64>(1)));
     }
     let wise_retry = crate::reenrich::counts(&**c).await?;
+    let files_counters_pending = crate::counters::pending(&**c).await?;
     Ok(json!({
         "backlog": backlog, "oldest_backlog_age_seconds": oldest, "files_by_status": by_status,
         "streams_by_state": streams, "active_leases": active, "finalize_pending": finalize_pending, "jobs": jobs,
-        "wise_retry": wise_retry,
+        "wise_retry": wise_retry, "files_counters_pending": files_counters_pending,
     }))
 }
 
