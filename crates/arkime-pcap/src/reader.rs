@@ -10,6 +10,8 @@ pub struct PcapReader {
     data: Vec<u8>,
     compression: Option<&'static str>,
     bits: u32,
+    /// simpleShortHeader base second (`thiszone`), like viewer/pcap.js `shortHeader`.
+    short_base: Option<u32>,
 }
 
 impl PcapReader {
@@ -18,9 +20,14 @@ impl PcapReader {
         if let Some(enc) = &meta.encryption {
             let kek = kek.ok_or_else(|| io::Error::other("encrypted file needs kek"))?;
             let dek = crypto::unwrap_dek(kek, enc)?;
-            crypto::decrypt_all(&dek, &enc.iv, &mut data)?;
+            crypto::decrypt_all(enc.encoding, &dek, &enc.iv, &mut data)?;
         }
-        Ok(PcapReader { data, compression: meta.compression, bits: meta.uncompressed_bits.unwrap_or(0) })
+        let mut r = PcapReader { data, compression: meta.compression, bits: meta.uncompressed_bits.unwrap_or(0), short_base: None };
+        let h = r.header()?;
+        if h[0..4] == 0xa1b2c3d5u32.to_le_bytes() {
+            r.short_base = Some(u32::from_le_bytes(h[8..12].try_into().unwrap()));
+        }
+        Ok(r)
     }
 
     /// Decompress starting at compressed offset `start`, at least `want` bytes.
@@ -64,7 +71,8 @@ impl PcapReader {
         Ok(h)
     }
 
-    /// Return the 16 byte record header + data stored at `pos`.
+    /// Return the 16 byte record header + data stored at `pos` (short header records are
+    /// expanded to a normal 16 byte header like viewer/pcap.js `readPacket`).
     pub fn read_packet(&self, pos: u64) -> io::Result<Vec<u8>> {
         let owned;
         let (buf, off): (&[u8], usize) = if self.compression.is_some() {
@@ -76,6 +84,23 @@ impl PcapReader {
             (&self.data, pos as usize)
         };
         let rec = buf.get(off..).ok_or_else(|| io::Error::other("pos past end of block"))?;
+        if let Some(base) = self.short_base {
+            if rec.len() < 6 {
+                return Err(io::Error::other("short record header"));
+            }
+            let caplen = u16::from_le_bytes(rec[0..2].try_into().unwrap()) as usize;
+            if rec.len() < 6 + caplen {
+                return Err(io::Error::other("record does not fit in block"));
+            }
+            let t = u32::from_le_bytes(rec[2..6].try_into().unwrap());
+            let mut out = Vec::with_capacity(16 + caplen);
+            out.extend_from_slice(&((t >> 20).wrapping_add(base)).to_le_bytes());
+            out.extend_from_slice(&(t & 0xfffff).to_le_bytes());
+            out.extend_from_slice(&(caplen as u32).to_le_bytes());
+            out.extend_from_slice(&(caplen as u32).to_le_bytes());
+            out.extend_from_slice(&rec[6..6 + caplen]);
+            return Ok(out);
+        }
         if rec.len() < 16 {
             return Err(io::Error::other("short record header"));
         }

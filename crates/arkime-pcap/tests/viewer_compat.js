@@ -1,6 +1,6 @@
 // Reads files written by arkime-pcap with the UNMODIFIED Arkime viewer code:
 //   - viewer/pcap.js Pcap.open()/readPacket() for every packet position
-//   - viewer/db.js fixPacketPos (extracted verbatim from source) for gap0
+//   - viewer/db.js fixPacketPos (extracted verbatim from source) for gap0 and localIndex
 // Usage: node viewer_compat.js manifest.json   (cwd: <arkime>/viewer)
 'use strict';
 
@@ -17,12 +17,19 @@ const start = dbSrc.indexOf('async function fixPacketPos');
 const end = dbSrc.indexOf('async function fixFileIds');
 if (start < 0 || end < start) { throw new Error('fixPacketPos not found in db.js'); }
 const fileInfos = new Map();
+// node 'testidx': the same files, but with packetPosEncoding localIndex + indexFilename
 const Db = {
-  fileIdToFile: async (node, num) => fileInfos.get(num),
-  isLocalView: async () => false
+  fileIdToFile: async (node, num) => {
+    const info = fileInfos.get(num);
+    if (node !== 'testidx') { return info; }
+    return Object.assign({}, info, { packetPosEncoding: 'localIndex', indexFilename: manifest.indexFiles[num] });
+  },
+  isLocalView: async () => true
 };
+// the viewer's own `async` library (localIndex decoding uses async.forEachOfSeries)
+const asyncLib = require(require.resolve('async', { paths: [path.join(arkimeDir, 'viewer')] }));
 const fixPacketPos = new Function('Db', 'internals', 'async', 'fs',
-  dbSrc.slice(start, end) + '\nreturn fixPacketPos;')(Db, { debug: 0 }, null, fs);
+  dbSrc.slice(start, end) + '\nreturn fixPacketPos;')(Db, { debug: 0 }, asyncLib, fs);
 
 let failures = 0;
 function fail (msg) { failures++; if (failures < 20) { console.log('FAIL', msg); } }
@@ -36,6 +43,7 @@ async function main () {
     pcap.open(info);
     pcaps.set(info.num, pcap);
     if (pcap.linkType !== 1) { fail(`${f.mode} linkType ${pcap.linkType}`); }
+    if (f.mode.startsWith('short') !== (pcap.shortHeader !== undefined)) { fail(`${f.mode} shortHeader ${pcap.shortHeader}`); }
     let ok = 0;
     for (const p of f.packets) {
       const buf = await pcap.readPacket(p.pos);
@@ -68,6 +76,27 @@ async function main () {
     }
   }
   console.log(`gap0 session: ${manifest.session.packetPos.length} encoded values -> ${ok}/${manifest.session.records.length} packets ok`);
+
+  // localPcapIndex sessions: [-file, offset, length] triples resolved through the index files
+  for (const [si, s] of manifest.indexSessions.entries()) {
+    const f2 = { node: 'testidx', packetPos: s.packetPos.slice() };
+    await fixPacketPos(f2);
+    if (JSON.stringify(f2.packetPos) !== JSON.stringify(s.expected)) {
+      fail(`localIndex session ${si} decode mismatch`);
+    }
+    let file2 = 0; let idx2 = 0; let ok2 = 0;
+    for (const v of f2.packetPos) {
+      if (v < 0) { file2 = -v; continue; }
+      const [efile, epos, ehex] = s.records[idx2++];
+      const buf = await pcaps.get(file2).readPacket(v);
+      if (efile !== file2 || epos !== v || !buf || !buf.equals(Buffer.from(ehex, 'hex'))) {
+        fail(`localIndex session ${si} packet ${idx2} file ${file2} pos ${v}`);
+      } else {
+        ok2++;
+      }
+    }
+    console.log(`localIndex session ${si}: ${s.packetPos.length / 3} index runs -> ${ok2}/${s.records.length} packets ok`);
+  }
 
   if (failures) {
     console.log(`FAILED ${failures}`);
