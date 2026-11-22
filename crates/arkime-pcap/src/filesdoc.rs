@@ -25,6 +25,9 @@ pub struct FileDocParams<'a> {
     pub packet_pos_encoding: Option<&'a str>,
     /// `startTimestamp` in ms; None = now.
     pub start_timestamp_ms: Option<u64>,
+    /// `localPcapIndex`: path of this file's index (`indexFilename`; set `packet_pos_encoding` to
+    /// `Some("localIndex")`).
+    pub index_filename: Option<&'a str>,
 }
 
 fn now_ms() -> u64 {
@@ -50,7 +53,9 @@ pub fn files_doc(p: &FileDocParams, meta: &FileMeta) -> Value {
     m.insert("locked".into(), json!(p.locked as u8));
     if let Some(e) = &meta.encryption {
         m.insert("encoding".into(), json!(e.encoding));
-        m.insert("iv".into(), json!(e.iv));
+        if !e.iv.is_empty() {
+            m.insert("iv".into(), json!(e.iv));
+        }
         m.insert("dek".into(), json!(e.dek));
         m.insert("kekId".into(), json!(e.kek_id));
         if let Some(de) = e.dek_encoding {
@@ -68,6 +73,9 @@ pub fn files_doc(p: &FileDocParams, meta: &FileMeta) -> Value {
     }
     if let Some(c) = meta.compression {
         m.insert("compression".into(), json!(c));
+    }
+    if let Some(f) = p.index_filename {
+        m.insert("indexFilename".into(), json!(f));
     }
     m.insert("startTimestamp".into(), json!(p.start_timestamp_ms.unwrap_or_else(now_ms)));
     m.insert("firstTimestamp".into(), json!(p.first_sec * 1000 + p.first_usec as u64 / 1000));
