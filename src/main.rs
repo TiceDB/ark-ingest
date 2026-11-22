@@ -256,7 +256,9 @@ fn run_output(cfg: Config, files: &[String], mode: Mode, stats_json: Option<&str
     {
         let st = storage.clone();
         let wf: ark_ingest::engine::WriterFactory = Arc::new(move || Box::new(st.clone()));
-        engine.set_output(Some(wf), DocCtx::new(id_mode, &node, true));
+        let mut ctx = DocCtx::new(id_mode, &node, true);
+        ctx.packet_pos_hook = storage.packet_pos_hook();
+        engine.set_output(Some(wf), ctx);
     }
 
     let live = Arc::new(LiveCounters::default());

@@ -89,6 +89,9 @@ pub struct DecoderState {
     pub dropped_frags: u64,
     pub discards: Vec<u64>,
     pub emitted: u64,
+    /// `enablePacketDedup` window.
+    #[serde(default)]
+    pub dedup: Option<crate::dedup::DedupState>,
 }
 
 impl Decoder {
@@ -112,6 +115,7 @@ impl Decoder {
             dropped_frags: self.stats.dropped_frags,
             discards: self.stats.discards.to_vec(),
             emitted: self.stats.emitted,
+            dedup: self.dedup.as_ref().map(|d| d.export()),
         }
     }
 
@@ -134,5 +138,8 @@ impl Decoder {
         }
         self.stats.dropped_frags = st.dropped_frags;
         self.stats.emitted = st.emitted;
+        if let (Some(d), Some(ds)) = (&mut self.dedup, &st.dedup) {
+            d.import(ds);
+        }
     }
 }

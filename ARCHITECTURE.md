@@ -23,6 +23,7 @@ The Arkime C sources at `da152a668` are the spec; every module names the C file 
 | `parsers/` | `parsers.c` + parsers | Classifier/parser framework and protocol parsers |
 | `engine.rs` | `main.c` | Wiring: reader -> decoder -> dispatcher -> shard(s) -> `DocSink`; shard threads; admission control; global init |
 | `writer.rs` | `writer-simple.c`, `writer-inplace.c` | PCAP storage: `Storage` (the shard's `PcapWriter`) decides per input file in place vs rewrite (`pcapWriteMethod` inplace/rewrite/auto) and writes Arkime writer-simple files through `crates/arkime-pcap` |
+| `dedup.rs` | `dedup.c` | Packet dedup (`enablePacketDedup`, off by default): same MD5 key, slot ring and bucket capacity as Arkime, clock = highest packet time seen; called from the decoder's TCP/UDP branches (`Rc::DuplicateDropped`), window checkpointed in `DecoderState` |
 | `mem.rs` | `db.c` (maxMemPercentage) | Tracking allocator, subsystem tags, RSS/cgroup limit, budget and pressure levels |
 | `spill.rs` | - | Session codec (postcard), parser/object type registry, per-shard spill file |
 | `fieldops.rs` | `field.c` 1639-1966 | Field ops (`FieldExpr=value`), pseudo-fields `_dontSaveSPI` ... `_maxPackets`, int ops `=N`/`<N`/`>N`/`min`/`max`, `[custom-fields-remap]`, internal rule fields (`ip.src`, `port.dst`, `tcpflags.*`, `<f>.cnt`, parser-registered `cert.alt`/`dns.host`...), `_dropBy*` drop hash |
@@ -49,6 +50,15 @@ fsync(file, dir) -> files close `_update`; only then does the input count as don
 without `finishTimestamp`/`packets` (detectable partial file; the re-ingest allocates fresh numbers).
 Records with caplen > 65535 (read only when storage may rewrite, `Engine::keep_oversize`) are stored cut to
 65535 and the session is tagged `pcap-truncated-for-viewer`.
+Compressed/encrypted bytes go into `pcapWriteSize` buffers that a single disk thread writes (`DiskQueue`, a
+`sync_channel(simpleMaxQ)`: a full queue blocks the writing shard — back-pressure where writer-simple drops
+packets); close queues the tail plus a sync job (fsync file + dir) and waits for it. Output directory per new
+file: `pcapDir` entries by `pcapDirAlgorithm` (round-robin rotating after the pick, or most free
+percent/bytes, like db.c). `simpleEncoding=xor-2048` (256 byte DEK, xor by file offset) and `simpleShortHeader`
+(magic a1b2c3d5, 6 byte records; a packet whose time doesn't fit the 12 bit seconds field rotates the file) are
+in `crates/arkime-pcap`. `localPcapIndex` (rewrite mode only): `Storage::packet_pos_hook` is installed in
+`DocCtx`; `save_session` passes the raw positions through it, which appends one varint run per file to
+`<first pcapDir>/<node>-<num>.index` and stores `[-num, offset, len]` triples (dry run: offsets only).
 
 Data flow: `PcapReader::next_record` -> `Decoder::batch` (may hold fragments) -> `Engine::packet` (dispatcher:
 sequence number, file-number reservation, stream clock) -> `Shard::on_packet` (timeouts, then

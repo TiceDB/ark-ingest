@@ -1,10 +1,11 @@
 //! Pcap-mode hook: when `flowCollectorPorts` is configured, UDP datagrams to those ports are also
 //! decoded as flow exports (the export traffic itself still becomes a normal session, so packet
-//! accounting and pcap-mode output are unchanged).
+//! accounting and pcap-mode output are unchanged). TCP and SCTP streams to those ports are reassembled
+//! as IPFIX-over-TCP / IPFIX-or-NetFlow-v9-over-SCTP exports.
 
 use std::sync::Arc;
 
-use super::{Collector, udp_of};
+use super::{Collector, transport_of, udp_of};
 use crate::config::Config;
 use crate::engine::{DocSink, PacketTap};
 use crate::packet::Packet;
@@ -30,6 +31,12 @@ impl PacketTap for FlowTap {
         {
             let ms = p.ts_sec * 1000 + p.ts_usec / 1000;
             self.col.datagram(src, payload, ms, sink);
+        } else if let Some((src, dst, proto, dport, l4)) = transport_of(p)
+            && self.col.wants_port(dport)
+        {
+            // IPFIX over TCP / SCTP: reassembled per connection (the packets stay a normal session)
+            let ms = p.ts_sec * 1000 + p.ts_usec / 1000;
+            self.col.transport(src, dst, proto, l4, ms, sink);
         }
     }
 

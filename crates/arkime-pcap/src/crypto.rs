@@ -1,4 +1,4 @@
-//! aes-256-ctr data encryption and DEK wrapping, as in writer-simple.c
+//! aes-256-ctr / xor-2048 data encryption and DEK wrapping, as in writer-simple.c
 //! (`writer_simple_encrypt_key`, `simpleDEKEncoding=aes-256-gcm` or the
 //! Arkime default `aes-192-cbc`) and unwrapping as in common/arkimeUtil.js
 //! (`decryptDEKWithGCM`, `createDecipherAES192NoIV`).
@@ -48,14 +48,42 @@ impl DekEncoding {
     }
 }
 
-/// Fields a files doc carries for an aes-256-ctr file (all hex lowercase).
+/// Data cipher (`simpleEncoding`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum DataCipher {
+    /// `aes-256-ctr`: 32 byte DEK, 12 byte IV + 32 bit block counter from file offset 0.
+    #[default]
+    Aes256Ctr,
+    /// `xor-2048`: byte at file offset `o` is xored with `dek[o % 256]` (NOT secure; Arkime warns too).
+    Xor2048,
+}
+
+impl DataCipher {
+    /// Parse a `simpleEncoding` value (None for unknown values).
+    pub fn parse(s: &str) -> Option<DataCipher> {
+        match s {
+            "aes-256-ctr" => Some(DataCipher::Aes256Ctr),
+            "xor-2048" => Some(DataCipher::Xor2048),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            DataCipher::Aes256Ctr => "aes-256-ctr",
+            DataCipher::Xor2048 => "xor-2048",
+        }
+    }
+}
+
+/// Fields a files doc carries for an encrypted file (all hex lowercase).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EncryptionInfo {
-    /// Always `aes-256-ctr`.
+    /// `aes-256-ctr` or `xor-2048`.
     pub encoding: &'static str,
-    /// 12 byte CTR IV (counter = 4 zero bytes appended by the viewer).
+    /// 12 byte CTR IV (counter = 4 zero bytes appended by the viewer); empty for xor-2048 (no `iv` field).
     pub iv: String,
-    /// The 32 byte DEK wrapped with the KEK.
+    /// The DEK (32 bytes for aes-256-ctr, 256 for xor-2048) wrapped with the KEK.
     pub dek: String,
     pub kek_id: String,
     /// `Some("aes-256-gcm")`, or None for aes-192-cbc (field omitted, like Arkime).
@@ -73,13 +101,15 @@ pub struct KeyMaterial {
     pub iv: [u8; 12],
     pub dek_salt: [u8; 16],
     pub dek_iv: [u8; 12],
+    /// The xor-2048 DEK (only used with [`DataCipher::Xor2048`]).
+    pub xor_dek: Vec<u8>,
 }
 
 impl KeyMaterial {
     pub fn random() -> io::Result<Self> {
-        let mut m = KeyMaterial { dek: [0; 32], iv: [0; 12], dek_salt: [0; 16], dek_iv: [0; 12] };
+        let mut m = KeyMaterial { dek: [0; 32], iv: [0; 12], dek_salt: [0; 16], dek_iv: [0; 12], xor_dek: vec![0; 256] };
         // Same order of RAND_bytes calls is irrelevant; all independent.
-        for b in [&mut m.iv[..], &mut m.dek[..], &mut m.dek_salt[..], &mut m.dek_iv[..]] {
+        for b in [&mut m.iv[..], &mut m.dek[..], &mut m.dek_salt[..], &mut m.dek_iv[..], &mut m.xor_dek[..]] {
             getrandom::fill(b).map_err(|e| io::Error::other(e.to_string()))?;
         }
         Ok(m)
@@ -183,39 +213,65 @@ pub fn unwrap_dek(passphrase: &str, info: &EncryptionInfo) -> io::Result<Vec<u8>
     Ok(dek)
 }
 
-/// Key material of an existing file from its files-doc fields (unwraps the DEK with the KEK).
-pub fn material_from_info(passphrase: &str, info: &EncryptionInfo) -> io::Result<KeyMaterial> {
-    let dek = unwrap_dek(passphrase, info)?;
-    let h = |s: &str| hex::decode(s).map_err(io::Error::other);
-    let mut m = KeyMaterial { dek: [0; 32], iv: [0; 12], dek_salt: [0; 16], dek_iv: [0; 12] };
-    let cp = |dst: &mut [u8], src: Vec<u8>| -> io::Result<()> {
-        if src.is_empty() {
-            return Ok(());
-        }
-        if src.len() != dst.len() {
-            return Err(io::Error::other("bad key material length"));
-        }
-        dst.copy_from_slice(&src);
-        Ok(())
-    };
-    cp(&mut m.dek, dek)?;
-    cp(&mut m.iv, h(&info.iv)?)?;
-    cp(&mut m.dek_salt, h(&info.dek_salt)?)?;
-    cp(&mut m.dek_iv, h(&info.dek_iv)?)?;
-    Ok(m)
+/// The cipher applied to every byte written, keyed by file offset.
+pub(crate) enum FileCipher {
+    Ctr(Box<Aes256Ctr>),
+    Xor(Box<[u8; 256]>),
 }
 
-/// Build the stream cipher and the files-doc fields for a new file.
-pub(crate) fn setup(kek: &Kek, m: &KeyMaterial, de: DekEncoding) -> (Aes256Ctr, EncryptionInfo) {
+impl FileCipher {
+    /// Encrypt `data`, which starts at file offset `pos` (CTR keeps its own position: callers feed
+    /// every byte in order).
+    pub(crate) fn apply(&mut self, pos: u64, data: &mut [u8]) {
+        match self {
+            FileCipher::Ctr(c) => c.apply_keystream(data),
+            FileCipher::Xor(k) => {
+                for (i, b) in data.iter_mut().enumerate() {
+                    *b ^= k[((pos + i as u64) % 256) as usize];
+                }
+            }
+        }
+    }
+}
+
+/// The data cipher of an existing file, positioned at file offset `pos` (resume after a checkpoint):
+/// the DEK is unwrapped from the files-doc fields with the KEK.
+pub(crate) fn resume_cipher(passphrase: &str, info: &EncryptionInfo, pos: u64) -> io::Result<FileCipher> {
+    let dek = unwrap_dek(passphrase, info)?;
+    if info.encoding == "xor-2048" {
+        let k: [u8; 256] = dek.as_slice().try_into().map_err(|_| io::Error::other("xor-2048 DEK must be 256 bytes"))?;
+        return Ok(FileCipher::Xor(Box::new(k)));
+    }
+    let iv = hex::decode(&info.iv).map_err(io::Error::other)?;
+    if dek.len() != 32 || iv.len() > 16 {
+        return Err(io::Error::other("bad dek/iv length"));
+    }
     let mut iv16 = [0u8; 16];
-    iv16[..12].copy_from_slice(&m.iv);
-    let cipher = Aes256Ctr::new(&m.dek.into(), &iv16.into());
+    iv16[..iv.len()].copy_from_slice(&iv);
+    let mut c = Aes256Ctr::new(dek.as_slice().into(), &iv16.into());
+    ctr::cipher::StreamCipherSeek::try_seek(&mut c, pos).map_err(|e| io::Error::other(e.to_string()))?;
+    Ok(FileCipher::Ctr(Box::new(c)))
+}
+
+/// Build the data cipher and the files-doc fields for a new file.
+pub(crate) fn setup(kek: &Kek, m: &KeyMaterial, de: DekEncoding, dc: DataCipher) -> io::Result<(FileCipher, EncryptionInfo)> {
+    let (cipher, dek, iv): (FileCipher, &[u8], String) = match dc {
+        DataCipher::Aes256Ctr => {
+            let mut iv16 = [0u8; 16];
+            iv16[..12].copy_from_slice(&m.iv);
+            (FileCipher::Ctr(Box::new(Aes256Ctr::new(&m.dek.into(), &iv16.into()))), &m.dek[..], hex::encode(m.iv))
+        }
+        DataCipher::Xor2048 => {
+            let k: [u8; 256] = m.xor_dek.as_slice().try_into().map_err(|_| io::Error::other("xor-2048 DEK must be 256 bytes"))?;
+            (FileCipher::Xor(Box::new(k)), &m.xor_dek[..], String::new())
+        }
+    };
     let info = match de {
         DekEncoding::Aes256Gcm => {
-            let (wrapped, tag) = wrap_dek(&kek.passphrase, &m.dek, &m.dek_salt, &m.dek_iv);
+            let (wrapped, tag) = wrap_dek(&kek.passphrase, dek, &m.dek_salt, &m.dek_iv);
             EncryptionInfo {
-                encoding: "aes-256-ctr",
-                iv: hex::encode(m.iv),
+                encoding: dc.name(),
+                iv,
                 dek: hex::encode(wrapped),
                 kek_id: kek.id.clone(),
                 dek_encoding: Some("aes-256-gcm"),
@@ -225,9 +281,9 @@ pub(crate) fn setup(kek: &Kek, m: &KeyMaterial, de: DekEncoding) -> (Aes256Ctr, 
             }
         }
         DekEncoding::Aes192Cbc => EncryptionInfo {
-            encoding: "aes-256-ctr",
-            iv: hex::encode(m.iv),
-            dek: hex::encode(wrap_dek_cbc(&kek.passphrase, &m.dek)),
+            encoding: dc.name(),
+            iv,
+            dek: hex::encode(wrap_dek_cbc(&kek.passphrase, dek)),
             kek_id: kek.id.clone(),
             dek_encoding: None,
             dek_salt: String::new(),
@@ -235,11 +291,20 @@ pub(crate) fn setup(kek: &Kek, m: &KeyMaterial, de: DekEncoding) -> (Aes256Ctr, 
             dek_tag: String::new(),
         },
     };
-    (cipher, info)
+    Ok((cipher, info))
 }
 
-/// Decrypt a whole file (CTR from offset 0) in place.
-pub(crate) fn decrypt_all(dek: &[u8], iv_hex: &str, data: &mut [u8]) -> io::Result<()> {
+/// Decrypt a whole file (from offset 0) in place.
+pub(crate) fn decrypt_all(encoding: &str, dek: &[u8], iv_hex: &str, data: &mut [u8]) -> io::Result<()> {
+    if encoding == "xor-2048" {
+        if dek.len() != 256 {
+            return Err(io::Error::other("bad xor-2048 dek length"));
+        }
+        for (i, b) in data.iter_mut().enumerate() {
+            *b ^= dek[i % 256];
+        }
+        return Ok(());
+    }
     let iv = hex::decode(iv_hex).map_err(io::Error::other)?;
     if dek.len() != 32 || iv.len() > 16 {
         return Err(io::Error::other("bad dek/iv length"));

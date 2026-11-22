@@ -1,9 +1,9 @@
 //! Byte-for-byte port of the output path of Arkime capture's writer-simple
 //! (`capture/writer-simple.c`: writer_simple_write, writer_simple_write_output,
-//! writer_simple_{gzip,zstd}_make_new_block, writer_simple_process_buf).
+//! writer_simple_{gzip,zstd}_make_new_block, writer_simple_process_buf), including
+//! `simpleEncoding=aes-256-ctr|xor-2048` and `simpleShortHeader`.
 
-use crate::crypto::{self, Aes256Ctr, DekEncoding, EncryptionInfo, Kek, KeyMaterial};
-use ctr::cipher::{StreamCipher, StreamCipherSeek};
+use crate::crypto::{self, DataCipher, DekEncoding, EncryptionInfo, FileCipher, Kek, KeyMaterial};
 use libz_sys as z;
 use std::ffi::{c_int, c_void};
 use std::io::{self, Write};
@@ -29,11 +29,12 @@ impl Compression {
     pub const ZSTD: Compression = Compression::Zstd { level: 0 };
 }
 
-/// `simpleEncoding=aes-256-ctr` (DEK wrapped per `simpleDEKEncoding`).
+/// `simpleEncoding=aes-256-ctr|xor-2048` (DEK wrapped per `simpleDEKEncoding`).
 #[derive(Clone, Debug)]
 pub struct Encryption {
     pub kek: Kek,
     pub dek_encoding: DekEncoding,
+    pub cipher: DataCipher,
     /// Fixed key material (tests); `None` = random like writer-simple.
     pub material: Option<KeyMaterial>,
 }
@@ -48,11 +49,14 @@ pub struct WriterOptions {
     /// decremented, as writer-simple does.
     pub block_size: u32,
     pub encryption: Option<Encryption>,
+    /// `simpleShortHeader`: `Some(first packet ts_sec)`. The file gets magic `a1b2c3d5`, `thiszone` =
+    /// that second - 60, and 6 byte records (u16 caplen, u32 `(sec - thiszone) << 20 | usec`).
+    pub short_header: Option<u32>,
 }
 
 impl WriterOptions {
     pub fn new(linktype: u32, snaplen: u32) -> Self {
-        WriterOptions { linktype, snaplen, compression: Compression::None, block_size: DEFAULT_BLOCK_SIZE, encryption: None }
+        WriterOptions { linktype, snaplen, compression: Compression::None, block_size: DEFAULT_BLOCK_SIZE, encryption: None, short_header: None }
     }
 }
 
@@ -63,13 +67,16 @@ pub struct FileMeta {
     pub compression: Option<&'static str>,
     pub uncompressed_bits: Option<u32>,
     pub encryption: Option<EncryptionInfo>,
+    /// `simpleShortHeader` layout.
+    pub short_header: bool,
 }
 
 impl FileMeta {
-    /// File name suffix writer-simple uses (simpleShortHeader not supported).
+    /// File name suffix writer-simple uses.
     pub fn extension(&self) -> &'static str {
         match (&self.encryption, self.compression) {
             (Some(_), _) => ".arkime",
+            _ if self.short_header => ".arkime",
             (None, Some("gzip")) => ".pcap.gz",
             (None, Some("zstd")) => ".pcap.zst",
             _ => ".pcap",
@@ -94,13 +101,14 @@ pub struct PacketWrite {
 pub struct FileStats {
     /// Bytes on disk (`filesize`).
     pub filesize: u64,
-    /// Uncompressed bytes incl. the 24 byte file header (`packetsSize`).
+    /// Uncompressed bytes incl. the 24 byte file header and record headers (`packetsSize`).
     pub packets_size: u64,
     pub packets: u32,
     pub first_packet: Option<(u32, u32)>,
     pub last_packet: Option<(u32, u32)>,
 }
 
+// ---------------------------------------------------------------------------
 /// Resumable state of a writer (mid-file progress checkpoints, see [`PcapWriter::snapshot`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WriterState {
@@ -111,14 +119,15 @@ pub struct WriterState {
     pub block: Vec<u8>,
     /// Totals including the open block.
     pub stats: FileStats,
-    /// aes-256-ctr: the files-doc key fields (the DEK is unwrapped with the KEK on resume).
+    /// Encrypted files: the files-doc key fields (the DEK is unwrapped with the KEK on resume).
     pub encryption: Option<EncryptionInfo>,
+    /// simpleShortHeader base second.
+    pub short_base: Option<u32>,
 }
 
-// ---------------------------------------------------------------------------
 struct Sink<W: Write> {
     out: W,
-    cipher: Option<Aes256Ctr>,
+    cipher: Option<FileCipher>,
     pos: u64,
     tmp: Vec<u8>,
 }
@@ -132,7 +141,7 @@ impl<W: Write> Sink<W> {
             Some(c) => {
                 self.tmp.clear();
                 self.tmp.extend_from_slice(data);
-                c.apply_keystream(&mut self.tmp);
+                c.apply(self.pos, &mut self.tmp);
                 self.out.write_all(&self.tmp)?;
             }
             None => self.out.write_all(data)?,
@@ -280,48 +289,40 @@ pub struct PcapWriter<W: Write> {
     pos_in_block: u32,
     meta: FileMeta,
     stats: FileStats,
+    /// simpleShortHeader base second (`thiszone`).
+    short_base: Option<u32>,
     /// Keep the uncompressed bytes of the open block (`set_resumable`).
     resumable: bool,
     block_buf: Vec<u8>,
-}
-
-/// block size / uncompressedBits like writer-simple.
-fn block_params(opts: &WriterOptions) -> io::Result<(u32, u32)> {
-    let mut block_size = opts.block_size;
-    let mut uncompressed_bits = 0;
-    if opts.compression != Compression::None {
-        if !(8191..=0xfffff).contains(&block_size) {
-            return Err(io::Error::other("block_size must be 8191..=1048575"));
-        }
-        uncompressed_bits = (block_size as f64).log2().ceil() as u32;
-        if 1u32 << uncompressed_bits == block_size {
-            block_size -= 1;
-        }
-    }
-    Ok((block_size, uncompressed_bits))
-}
-
-fn new_comp(c: Compression) -> io::Result<Comp> {
-    Ok(match c {
-        Compression::None => Comp::None,
-        Compression::Gzip { level } => Comp::Gzip(Gz::new(level)?),
-        Compression::Zstd { level } => Comp::Zstd(Zs::new(level)?),
-    })
 }
 
 impl<W: Write> PcapWriter<W> {
     /// Creates the writer and writes the file header (and, when compressed,
     /// closes the header's own block like writer-simple does).
     pub fn new(out: W, opts: WriterOptions) -> io::Result<Self> {
-        let (block_size, uncompressed_bits) = block_params(&opts)?;
-        let comp = new_comp(opts.compression)?;
+        let mut block_size = opts.block_size;
+        let mut uncompressed_bits = 0;
+        let comp = match opts.compression {
+            Compression::None => Comp::None,
+            Compression::Gzip { level } => Comp::Gzip(Gz::new(level)?),
+            Compression::Zstd { level } => Comp::Zstd(Zs::new(level)?),
+        };
+        if !matches!(comp, Comp::None) {
+            if !(8191..=0xfffff).contains(&block_size) {
+                return Err(io::Error::other("block_size must be 8191..=1048575"));
+            }
+            uncompressed_bits = (block_size as f64).log2().ceil() as u32;
+            if 1u32 << uncompressed_bits == block_size {
+                block_size -= 1;
+            }
+        }
         let (cipher, enc) = match &opts.encryption {
             Some(e) => {
                 let m = match &e.material {
                     Some(m) => m.clone(),
                     None => KeyMaterial::random()?,
                 };
-                let (c, info) = crypto::setup(&e.kek, &m, e.dek_encoding);
+                let (c, info) = crypto::setup(&e.kek, &m, e.dek_encoding, e.cipher)?;
                 (Some(c), Some(info))
             }
             None => (None, None),
@@ -334,7 +335,10 @@ impl<W: Write> PcapWriter<W> {
             },
             uncompressed_bits: (uncompressed_bits != 0).then_some(uncompressed_bits),
             encryption: enc,
+            short_header: opts.short_header.is_some(),
         };
+        // writer-simple: firstPacket = packet->ts.tv_sec - 60 ("allow slightly out of sync clocks").
+        let short_base = opts.short_header.map(|s| s.wrapping_sub(60));
         let mut w = PcapWriter {
             sink: Sink { out, cipher, pos: 0, tmp: Vec::new() },
             comp,
@@ -344,15 +348,19 @@ impl<W: Write> PcapWriter<W> {
             pos_in_block: 0,
             meta,
             stats: FileStats::default(),
+            short_base,
             resumable: false,
             block_buf: Vec::new(),
         };
 
         let mut hdr = [0u8; 20];
-        hdr[0..4].copy_from_slice(&0xa1b2c3d4u32.to_ne_bytes());
+        hdr[0..4].copy_from_slice(&(if short_base.is_some() { 0xa1b2c3d5u32 } else { 0xa1b2c3d4u32 }).to_ne_bytes());
         hdr[4..6].copy_from_slice(&2u16.to_ne_bytes());
         hdr[6..8].copy_from_slice(&4u16.to_ne_bytes());
-        // thiszone = 0, sigfigs = 0
+        // thiszone = 0 (short header: the base second), sigfigs = 0
+        if let Some(b) = short_base {
+            hdr[8..12].copy_from_slice(&b.to_ne_bytes());
+        }
         hdr[16..20].copy_from_slice(&opts.snaplen.to_ne_bytes());
         w.write_output(&hdr)?;
         w.write_output(&opts.linktype.to_ne_bytes())?;
@@ -362,12 +370,22 @@ impl<W: Write> PcapWriter<W> {
         Ok(w)
     }
 
+    /// Short header files: can a packet at `ts_sec` be stored with its exact time? The viewer
+    /// decodes `base + (t >> 20)`, so 12 bits of seconds after the base second are available.
+    /// Always true for normal records.
+    pub fn short_header_fits(&self, ts_sec: u32) -> bool {
+        match self.short_base {
+            None => true,
+            Some(b) => (ts_sec as i64 - b as i64) >= 0 && (ts_sec as i64 - b as i64) < 4096,
+        }
+    }
+
     pub fn meta(&self) -> &FileMeta {
         &self.meta
     }
 
     /// Keep the uncompressed bytes of the open block so that [`snapshot`](Self::snapshot) can
-    /// capture a resumable state (costs one copy of the data and at most one block of memory).
+    /// capture a resumable state (one copy of the data, at most one block of memory).
     pub fn set_resumable(&mut self, on: bool) {
         self.resumable = on;
         if !on {
@@ -380,47 +398,65 @@ impl<W: Write> PcapWriter<W> {
         &mut self.sink.out
     }
 
+    /// Can this writer be snapshotted? gzip streams are not resumable (zlib state).
+    pub fn resumable(&self) -> bool {
+        match self.comp {
+            Comp::None => true,
+            Comp::Zstd(_) => self.resumable,
+            Comp::Gzip(_) => false,
+        }
+    }
+
     /// Flush `W` and return the state [`resume`](Self::resume) continues from. The bytes after
-    /// `durable` that `W` already received are rewritten by the resumed writer. gzip streams are
-    /// not resumable (zlib state); needs `set_resumable(true)` before the first packet.
+    /// `durable` that `W` already received are rewritten by the resumed writer.
     pub fn snapshot(&mut self) -> io::Result<WriterState> {
-        if matches!(self.comp, Comp::Gzip(_)) || (!self.resumable && !matches!(self.comp, Comp::None)) {
+        if !self.resumable() {
             return Err(io::Error::other("writer state is not resumable (gzip, or not set_resumable)"));
         }
         self.sink.out.flush()?;
         let durable = if matches!(self.comp, Comp::None) { self.sink.pos } else { self.block_start };
-        Ok(WriterState { durable, block: self.block_buf.clone(), stats: self.stats, encryption: self.meta.encryption.clone() })
+        Ok(WriterState {
+            durable,
+            block: self.block_buf.clone(),
+            stats: self.stats,
+            encryption: self.meta.encryption.clone(),
+            short_base: self.short_base,
+        })
     }
 
     /// Continue a file from a [`snapshot`](Self::snapshot). `out` must be positioned at
     /// `st.durable` (the caller truncates the file there). The output is byte-identical to a writer
     /// that was never interrupted (same blocks, same positions).
     pub fn resume(out: W, opts: WriterOptions, st: &WriterState) -> io::Result<Self> {
-        let (block_size, uncompressed_bits) = block_params(&opts)?;
-        let comp = new_comp(opts.compression)?;
-        if matches!(comp, Comp::Gzip(_)) {
-            return Err(io::Error::other("gzip output can't be resumed"));
+        let mut block_size = opts.block_size;
+        let mut uncompressed_bits = 0;
+        let comp = match opts.compression {
+            Compression::None => Comp::None,
+            Compression::Gzip { .. } => return Err(io::Error::other("gzip output can't be resumed")),
+            Compression::Zstd { level } => Comp::Zstd(Zs::new(level)?),
+        };
+        if !matches!(comp, Comp::None) {
+            if !(8191..=0xfffff).contains(&block_size) {
+                return Err(io::Error::other("block_size must be 8191..=1048575"));
+            }
+            uncompressed_bits = (block_size as f64).log2().ceil() as u32;
+            if 1u32 << uncompressed_bits == block_size {
+                block_size -= 1;
+            }
         }
         let cipher = match (&opts.encryption, &st.encryption) {
-            (Some(e), Some(info)) => {
-                let m = crypto::material_from_info(&e.kek.passphrase, info)?;
-                let mut iv16 = [0u8; 16];
-                iv16[..12].copy_from_slice(&m.iv);
-                let mut c = <crypto::Aes256Ctr as ctr::cipher::KeyIvInit>::new(&m.dek.into(), &iv16.into());
-                c.try_seek(st.durable).map_err(|e| io::Error::other(e.to_string()))?;
-                Some(c)
-            }
+            (Some(e), Some(info)) => Some(crypto::resume_cipher(&e.kek.passphrase, info, st.durable)?),
             (None, None) => None,
             _ => return Err(io::Error::other("encryption settings differ from the checkpointed file")),
         };
         let meta = FileMeta {
             compression: match opts.compression {
-                Compression::None => None,
-                Compression::Gzip { .. } => Some("gzip"),
                 Compression::Zstd { .. } => Some("zstd"),
+                _ => None,
             },
             uncompressed_bits: (uncompressed_bits != 0).then_some(uncompressed_bits),
             encryption: st.encryption.clone(),
+            short_header: st.short_base.is_some(),
         };
         let mut w = PcapWriter {
             sink: Sink { out, cipher, pos: st.durable, tmp: Vec::new() },
@@ -431,24 +467,30 @@ impl<W: Write> PcapWriter<W> {
             pos_in_block: 0,
             meta,
             stats: st.stats,
+            short_base: st.short_base,
             resumable: true,
             block_buf: Vec::new(),
         };
         if !matches!(w.comp, Comp::None) {
             // replay the open block with the same write calls (record header, record data)
             let b = &st.block;
+            let hl = if st.short_base.is_some() { 6 } else { 16 };
             let mut i = 0;
             while i < b.len() {
-                if i + 16 > b.len() {
+                if i + hl > b.len() {
                     return Err(io::Error::other("corrupt checkpointed block"));
                 }
-                let caplen = u32::from_ne_bytes(b[i + 8..i + 12].try_into().unwrap()) as usize;
-                let end = i + 16 + caplen;
+                let caplen = if hl == 6 {
+                    u16::from_ne_bytes(b[i..i + 2].try_into().unwrap()) as usize
+                } else {
+                    u32::from_ne_bytes(b[i + 8..i + 12].try_into().unwrap()) as usize
+                };
+                let end = i + hl + caplen;
                 if end > b.len() {
                     return Err(io::Error::other("corrupt checkpointed block"));
                 }
-                w.feed_block(&b[i..i + 16])?;
-                w.feed_block(&b[i + 16..end])?;
+                w.feed_block(&b[i..i + hl])?;
+                w.feed_block(&b[i + hl..end])?;
                 i = end;
             }
         } else if !st.block.is_empty() {
@@ -518,6 +560,9 @@ impl<W: Write> PcapWriter<W> {
     /// Append one record. `data` longer than 65535 bytes is truncated.
     /// The record header gets incl_len = written length and
     /// orig_len = max(orig_len, incl_len) (writer-simple writes pktlen in both).
+    /// Short header records carry only the length (orig_len is lost, like writer-simple); a
+    /// timestamp before the file's base second is stored as `usec` only, as writer-simple does
+    /// (callers should rotate instead, see [`PcapWriter::short_header_fits`]).
     pub fn write_packet(&mut self, ts_sec: u32, ts_usec: u32, data: &[u8], orig_len: u32) -> io::Result<PacketWrite> {
         let truncated = data.len() > MAX_RECORD_CAPLEN as usize;
         let data = &data[..data.len().min(MAX_RECORD_CAPLEN as usize)];
@@ -538,12 +583,20 @@ impl<W: Write> PcapWriter<W> {
         self.stats.last_packet = Some((ts_sec, ts_usec));
         self.stats.packets += 1;
 
-        let mut hdr = [0u8; 16];
-        hdr[0..4].copy_from_slice(&ts_sec.to_ne_bytes());
-        hdr[4..8].copy_from_slice(&ts_usec.to_ne_bytes());
-        hdr[8..12].copy_from_slice(&caplen.to_ne_bytes());
-        hdr[12..16].copy_from_slice(&orig_len.max(caplen).to_ne_bytes());
-        self.write_output(&hdr)?;
+        if let Some(base) = self.short_base {
+            let mut hdr = [0u8; 6];
+            hdr[0..2].copy_from_slice(&(caplen as u16).to_ne_bytes());
+            let t = if base as i64 > ts_sec as i64 { ts_usec } else { (((ts_sec as i64 - base as i64) << 20) as u32) | ts_usec };
+            hdr[2..6].copy_from_slice(&t.to_ne_bytes());
+            self.write_output(&hdr)?;
+        } else {
+            let mut hdr = [0u8; 16];
+            hdr[0..4].copy_from_slice(&ts_sec.to_ne_bytes());
+            hdr[4..8].copy_from_slice(&ts_usec.to_ne_bytes());
+            hdr[8..12].copy_from_slice(&caplen.to_ne_bytes());
+            hdr[12..16].copy_from_slice(&orig_len.max(caplen).to_ne_bytes());
+            self.write_output(&hdr)?;
+        }
         self.write_output(data)?;
         Ok(PacketWrite { pos, caplen, truncated })
     }
