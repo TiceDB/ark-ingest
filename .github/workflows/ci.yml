@@ -78,10 +78,10 @@ jobs:
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq python3-dev libpcap-dev
       - name: upstream test corpus (tests/ only)
         run: |
-          git clone --filter=blob:none --no-checkout https://github.com/arkime/arkime.git "$RUNNER_TEMP/arkime"
-          git -C "$RUNNER_TEMP/arkime" sparse-checkout set tests
-          git -C "$RUNNER_TEMP/arkime" checkout -q "$ARKIME_PIN"
-          scripts/ci-link-arkime.sh "$RUNNER_TEMP/arkime"
+          scripts/ci-arkime-dir.sh
+          git clone --filter=blob:none --no-checkout https://github.com/arkime/arkime.git "$ARKIME"
+          git -C "$ARKIME" sparse-checkout set tests
+          git -C "$ARKIME" checkout -q "$ARKIME_PIN"
           scripts/fetch-test-data.sh
       - uses: Swatinem/rust-cache@v2
         with:
@@ -136,8 +136,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: build upstream capture at the pinned commit
         run: |
-          ARKIME="$RUNNER_TEMP/arkime" scripts/build-oracle.sh --deps
-          scripts/ci-link-arkime.sh "$RUNNER_TEMP/arkime"
+          scripts/ci-arkime-dir.sh
+          scripts/build-oracle.sh --deps
           scripts/fetch-test-data.sh
       - name: goldens are reproducible (upstream capture vs oracle/goldens)
         run: |
