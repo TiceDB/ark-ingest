@@ -415,6 +415,10 @@ impl FieldRegistry {
 
 static REGISTRY: std::sync::atomic::AtomicPtr<FieldRegistry> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 static RUNTIME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Snapshots replaced by [`define_runtime`]. They are never freed (`&'static` references may still point
+/// into them); keeping the pointers here makes the retention explicit and keeps them reachable, so leak
+/// checkers (LeakSanitizer in the fuzz targets) do not report them. Bounded by [`RUNTIME_FIELDS_MAX`].
+static RETIRED: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
 
 /// Install the frozen registry. The first install wins (registries are deterministic per config).
 pub fn install(reg: FieldRegistry) {
@@ -446,7 +450,7 @@ pub fn on_new_field(f: NewFieldHook) {
 
 /// Define fields after the registry was installed (WISE `/fields` and `/get` replies, Arkime defines
 /// them at runtime too). The registry is copy-on-write: a new snapshot is published and the old one is
-/// leaked, so `&'static` references held by running code stay valid. Positions of existing fields never change.
+/// retained (never freed, see `RETIRED`), so `&'static` references held by running code stay valid. Positions of existing fields never change.
 pub fn define_runtime(f: impl FnOnce(&mut FieldRegistry) -> FieldId) -> FieldId {
     let _g = RUNTIME_LOCK.lock().unwrap();
     let Some(cur) = try_registry() else { return FieldId::NONE };
@@ -469,7 +473,8 @@ pub fn define_runtime(f: impl FnOnce(&mut FieldRegistry) -> FieldId) -> FieldId 
     }
     next.finalize();
     let new_infos: Vec<FieldInfo> = next.infos[before..].to_vec();
-    REGISTRY.store(Box::into_raw(Box::new(next)), std::sync::atomic::Ordering::Release);
+    let old = REGISTRY.swap(Box::into_raw(Box::new(next)), std::sync::atomic::Ordering::AcqRel);
+    RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push(old as usize);
     let hooks = NEW_FIELD_HOOKS.lock().unwrap();
     for i in &new_infos {
         for h in hooks.iter() {

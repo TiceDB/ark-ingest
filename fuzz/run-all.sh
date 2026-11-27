@@ -14,11 +14,9 @@ mkdir -p logs
 fail=0
 run() {
   t=$1
-  # WISE field definitions publish a new field registry snapshot and leak the old one by design
-  # (src/field.rs define_runtime; capped at 1024 fields), which LeakSanitizer would report.
-  extra=""
-  [ "$t" = wise_reply ] && extra="-detect_leaks=0"
-  ASAN_OPTIONS=${extra:+detect_leaks=0} cargo +nightly fuzz run -O "$t" -- -max_total_time="$SECS" -timeout=20 -rss_limit_mb=3072 -max_len=65536 $extra \
+  # Leak detection stays on for every target: replaced field registry snapshots (src/field.rs define_runtime)
+  # are kept reachable in field::RETIRED, so LeakSanitizer does not report them.
+  cargo +nightly fuzz run -O "$t" -- -max_total_time="$SECS" -timeout=20 -rss_limit_mb=3072 -max_len=65536 \
     >"logs/$t.log" 2>&1
   rc=$?
   echo "$t: rc=$rc $(grep -a -E '^Done' "logs/$t.log" | tail -1)"

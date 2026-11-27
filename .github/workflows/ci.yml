@@ -61,8 +61,10 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           manifest-path: ${{ matrix.manifest }}
-          # global flags (before `check`); deny.toml sets [graph] all-features
-          arguments: --config ${{ github.workspace }}/deny.toml
+          # global flags (before `check`); deny.toml sets [graph] all-features. The action runs in a container
+          # whose working directory is the checkout (/github/workspace), so the path must be relative:
+          # ${{ github.workspace }} is the host path and does not exist inside the container.
+          arguments: --config deny.toml
           command: check
 
   test:
@@ -79,7 +81,7 @@ jobs:
           git clone --filter=blob:none --no-checkout https://github.com/arkime/arkime.git "$RUNNER_TEMP/arkime"
           git -C "$RUNNER_TEMP/arkime" sparse-checkout set tests
           git -C "$RUNNER_TEMP/arkime" checkout -q "$ARKIME_PIN"
-          sudo mkdir -p "$(dirname "$ARKIME")" && sudo ln -sfn "$RUNNER_TEMP/arkime" "$ARKIME"
+          scripts/ci-link-arkime.sh "$RUNNER_TEMP/arkime"
           scripts/fetch-test-data.sh
       - uses: Swatinem/rust-cache@v2
         with:
@@ -135,7 +137,7 @@ jobs:
       - name: build upstream capture at the pinned commit
         run: |
           ARKIME="$RUNNER_TEMP/arkime" scripts/build-oracle.sh --deps
-          sudo mkdir -p "$(dirname "$ARKIME")" && sudo ln -sfn "$RUNNER_TEMP/arkime" "$ARKIME"
+          scripts/ci-link-arkime.sh "$RUNNER_TEMP/arkime"
           scripts/fetch-test-data.sh
       - name: goldens are reproducible (upstream capture vs oracle/goldens)
         run: |
