@@ -306,8 +306,8 @@ end of input waits for all answers.
 WISE requests run on `wiseMaxConns` worker threads (ureq); a failing request (connect error, non-200, malformed reply)
 is retried with exponential backoff (100 ms .. 5 s) until `wiseMaxHold` seconds (default 600) since it was created,
 then its waiters get `wise-failed`. Field definitions in replies create fields at runtime: the registry is
-copy-on-write (`field::define_runtime`, old snapshots retained in `field::RETIRED`, never freed, so `&'static` references stay valid); ES mode registers
-them in `<prefix>fields` through `field::on_new_field`.
+copy-on-write (`field::define_runtime`; old snapshots are never freed, so `&'static` references stay valid, and
+stay reachable in `field::RETIRED`); ES mode registers them in `<prefix>fields` through `field::on_new_field`.
 
 Parity tooling: `oracle/rules/gen.sh golden|ours` (upstream `--tests` with `oracle/rules/rules.ini.in`),
 `oracle/wise/run-wise.sh start` (stock wiseService.js with file sources in `oracle/wise/data`),

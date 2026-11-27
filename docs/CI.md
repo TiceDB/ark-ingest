@@ -1,9 +1,10 @@
 # CI
 
 `.github/workflows/ci.yml` (jobs and local equivalents: README.md "CI, fuzzing and the dev stack").
-The repository has not been pushed, so the workflow has not run on GitHub; it has been run job by job
-with [nektos/act](https://github.com/nektos/act), which executes the real workflow file (the same
-actions, services and steps) in containers.
+All six jobs pass on GitHub-hosted runners (ubuntu-24.04, x86_64) since 2026-11-27; see "GitHub-hosted
+runners" below for the fixes the first hosted runs needed. Before that the workflow was run job by job with
+[nektos/act](https://github.com/nektos/act), which executes the real workflow file (the same actions,
+services and steps) in containers.
 
 ## Running CI locally with act
 
@@ -59,3 +60,27 @@ Workflow bugs act found (would also fail on GitHub), fixed on ci-act:
 5. oracle: the magic suite compared against goldens made with the dev box's libmagic (file-5.46);
    ubuntu-24.04 has 5.45 (4/219 files differed). CI now regenerates the magic goldens with the freshly
    built upstream capture on the runner before `scripts/all-oracles.sh`.
+
+## GitHub-hosted runners (2026-11-27)
+
+The first runs on GitHub failed three jobs that passed under act; none of the failures were in ark-ingest's
+output, all were environment differences act does not reproduce:
+
+1. deny: `cargo-deny-action` runs in a Docker container whose working directory is the checkout
+   (`/github/workspace`); `--config ${{ github.workspace }}/deny.toml` named the host path, which does not
+   exist in the container, so cargo-deny used its default policy (every license rejected). Under act the
+   host and container paths are the same. Fixed: `--config deny.toml`.
+2. test, oracle: on an AWS-hosted runner (the same job passed on an Azure-hosted one) the runner user could
+   not reach `/home/ubuntu/arkime/tests` through the symlink; most likely that image has an `ubuntu` user
+   whose home is mode 0750 (not confirmed). A symlink to a checkout elsewhere is not enough either:
+   `oracle/filenameops` matches filenameOps regexes against the pcap's real path, and with the checkout under
+   `/home/runner/...` the `(\w)\1` rule tagged the "nn" in "runner" (6/12 files differed). `scripts/ci-arkime-dir.sh` creates a runner-owned `/home/ubuntu/arkime`
+   (search permission on the parent) and the jobs check out into it.
+3. fuzz-smoke: LeakSanitizer reported the field registry snapshots that `field::define_runtime` replaces
+   (25 flow fields defined on the first `flow_export` input). They are never freed by design; they are now
+   kept reachable in `field::RETIRED`, so leak detection is on for every target (`wise_reply` no longer
+   needs `detect_leaks=0`). The act run did not report it (most likely LeakSanitizer could not run in act's container); a local
+   run outside containers reproduces it on the old code.
+
+Open: `flow_export` runs at ~14 inputs/s (about 850 per 60 s smoke run, against 24k-270k for the other
+targets), so the smoke run covers little of it.
