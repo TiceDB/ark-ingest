@@ -328,6 +328,6 @@ Viewer at thousands of nodes (stock viewer, no code change; docs/DEPLOY.md §4)
   to the group viewers until then). Needs Parliament >= Arkime 6.9.0 (older ones stall on thousands of issues).
 - With `dstatsNode` the per-interface Capture Graphs rows are flat (per-interface rates in Grafana).
 Project infrastructure
-  That instance has no Actions runner; per the user (2026-11-22) local verification is sufficient: CI
+- CI has not run on a hosted Actions runner; per the user (2026-11-22) local verification is sufficient: CI
   (`.github/workflows/ci.yml`) passes all six jobs under nektos/act 0.2.97 (docs/CI.md) and every suite passes
   locally. act ran on aarch64 with a cold cache, so x86_64 runner timing and caching are unverified.
