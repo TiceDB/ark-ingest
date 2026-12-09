@@ -111,7 +111,7 @@ struct Ldap {
 impl Ldap {
     /// `ldap_process`: parse everything buffered for `which`, then stop that direction.
     fn process(&mut self, s: &mut Session, which: usize) {
-        let buf = std::mem::take(&mut self.pb.buf[which]);
+        let buf = self.pb.take(which);
         self.stopped[which] = true;
         let ff = f();
         let mut obsb = Bsb::new(&buf);
@@ -236,7 +236,7 @@ impl Parser for Ldap {
         }
         if !self.pb.add(which, data) {
             self.stopped[which] = true;
-            self.pb.buf[which].clear();
+            self.pb.clear(which);
             if self.stopped[which ^ 1] {
                 return ParserRc::Unregister;
             }
@@ -331,7 +331,7 @@ mod tests {
             l.parse(s, d, 0);
             l.save(s, false);
             let mut l = Ldap::default();
-            l.pb.buf[1] = d.to_vec();
+            l.pb.set(1, d.to_vec());
             l.process(s, 1);
         });
     }

@@ -41,7 +41,7 @@ use crate::session::Session;
 /// Upstream Arkime version these modules emulate (`arkime.VERSION`).
 pub const ARKIME_VERSION: &str = "6.9.3-GIT";
 pub const CONFIG_PREFIX: &str = "/opt/arkime";
-pub const API_VERSION: i32 = 608;
+pub const API_VERSION: i32 = 609;
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static HAS_PRE_SAVE: AtomicBool = AtomicBool::new(false);

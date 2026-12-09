@@ -324,13 +324,20 @@ fn which_ok(which: i32) -> PyResult<usize> {
 #[pyfunction]
 fn parser_buf_del(pb: u64, which: i32, length: i32) -> PyResult<()> {
     let w = which_ok(which)?;
-    with_pb(pb, |b| b.del(w, length.max(0) as usize))
+    with_pb(pb, |b| {
+        b.del(w, length.max(0) as usize);
+        // API 609: keep the callback's window at the start of the allocation (arkime_parser_buf_compact)
+        b.compact(w);
+    })
 }
 
 #[pyfunction]
 fn parser_buf_skip(pb: u64, which: i32, skip: i32) -> PyResult<()> {
     let w = which_ok(which)?;
-    with_pb(pb, |b| b.skip(w, skip.max(0) as usize))
+    with_pb(pb, |b| {
+        b.skip(w, skip.max(0) as usize);
+        b.compact(w);
+    })
 }
 
 #[pyfunction]

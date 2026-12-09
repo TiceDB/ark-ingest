@@ -100,7 +100,7 @@ cargo test --release            # all pass (213 lib tests + integration tests; t
 
 ## Phase 4 — Python host: done (`pythonMode=single`, `per-shard`; `free-threaded` on a free-threaded build)
 - `src/python` (cargo feature `python`, default on): modules `arkime`, `arkime_session`, `arkime_packet`
-  (API 608), scripts from `parsersDir`/`plugins=`, heap accounting; per-session state pickled into spill
+  (API 609; dev7 host 703), scripts from `parsersDir`/`plugins=`, heap accounting; per-session state pickled into spill
   records and checkpoints (unpicklable state pinned and counted).
 - Verified by: `oracle/python/run.sh compare` (Arkime's `tests/plugins/python*.py` + `oracle/python/plugins`,
   `oracle/python/python.ini` disables only `arp.so`): 35/35 files, 4657/4657 values in `single` and in

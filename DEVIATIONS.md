@@ -30,7 +30,7 @@ or where Arkime behaviour looks like a bug that we currently *match*.
 | `--tests` document id stand-in (`rootId`) | random | sha1 over the session id, first packet time and the stream sequence number of its first packet |
 | `@timestamp` | wall clock | wall clock (unchanged) |
 | PCAP storage default | offline `-r`: in place (`--copy` = writer-simple) | `pcapWriteMethod=auto`: in place for uncompressed classic pcap, writer-simple rewrite for pcapng, `.gz`/`.zst` inputs and (from that record on) inputs with caplen > 65535; `inplace`/`rewrite` force one. Viewer can't read pcapng or compressed originals, so Arkime's in-place output for those is unreadable |
-| Records with caplen > 65535 | skipped | `auto`/`rewrite`: kept, decoded and stored cut to 65535, session tagged `pcap-truncated-for-viewer` (`inplace`/`--tests`: skipped like Arkime) |
+| Records with caplen > 65535 | skipped; `packetLen` clamped at 65535, not wrapped (6.9.3 #4511) | `auto`/`rewrite`: kept, decoded and stored cut to 65535, session tagged `pcap-truncated-for-viewer` (`inplace`/`--tests`: skipped like Arkime) |
 | Rewritten record header | writer-simple writes `pktlen` as caplen and orig_len | orig_len from the input record kept (lossless; caplen==len gives identical bytes) |
 | Rewrite file layout | one file per packet thread, rotates by `maxFileSizeG` / wall-clock `maxFileTimeM` | one file per (input file, linktype) (pcapng with several linktypes -> several files), rotation by `maxFileSizeG` and *packet-time* `maxFileTimeM`; `<pcapDir>/<node>/` (`rewriteNodeDir=false` = `<pcapDir>/`); `pcapDir` entries chosen per file by `pcapDirAlgorithm` |
 | Rewrite durability | close update "droppable", no fsync | per input: finish stream -> fsync file + dir -> files close update (retried) before the input is done; partial files = files doc without `finishTimestamp` |
@@ -58,10 +58,20 @@ or where Arkime behaviour looks like a bug that we currently *match*.
 | `arkimeVersion=7` | dev7 capture | the profile matches dev7 b4ebe088a's documents, incl. the raw UTF-8 DNS labels |
 | dev7 raw UTF-8 DNS labels (glib) | `g_unichar_type`, `g_utf8_strdown`, `g_hostname_to_unicode` (nameprep: NFKC + prohibited characters) of the linked glib | tables generated from glib 2.88 (`scripts/gen-glib-unicode.c`): identical for that glib's Unicode version; a capture linked against another glib may classify newly assigned characters differently. The nameprep check is per character (a character is rejected when its NFKC form has a prohibited one), which is what glib's whole-label NFKC amounts to since composition never creates prohibited characters |
 
+## Parser buffer (Arkime 6.9.3 #4547)
+
+`ParserBuf` mirrors the post-#4547 `ArkimeParserBuf_t`: an allocation (`mem`) plus a parse cursor
+(`head`) into it, with `memSize` (was `bufSize`) as the logical size. `del`/`skip` advance the cursor
+in O(1); `compact` slides the window back to the start and `add` calls it. Output is unchanged (corpus,
+rules, python and arkime7 goldens stay byte-identical) — only the defence against crafted,
+repeatedly-drained, buffer-filling traffic changed (upstream: "Fix crafted traffic being able to use
+excessive CPU"). Python parsers reach the window through `buf`/`parser_buf_*`; the callback memoryview
+is still a private copy (see below).
+
 ## Arkime behaviours matched for parity that look like bugs
 * IPv4 session-id address ordering compares addresses as little-endian u32 (affects nothing visible except tie cases).
 * `session->consumed[]` is a uint8 that wraps; classification re-runs only when `totalDatabytes == consumed`.
-* TCP flag counters are uint16 and wrap; `packetLen` is `16 + pktlen` as uint16 (wraps for jumbo frames).
+* TCP flag counters are uint16 and wrap; `packetLen` is `16 + pktlen` clamped at 65535 (6.9.3 #4511; older Arkime wrapped as uint16).
 * MAC/OUI fields use the innermost ethernet header, but VLAN/ethertype are read from the outermost frame start.
 * Re-decoded reassembled fragments keep tunnel/offset state from the first decode pass (we replicate by reusing `Meta`).
 * `firstPacket` < 10 s is shifted by +10 s at save time (and permanently for later segments).
@@ -151,7 +161,7 @@ with more than one shard. Otherwise `exact` (shard-count independent, uncapped) 
 WISE, Python holds or `_dropBy*` rules, which act asynchronously or across sessions, strict mode is only as
 deterministic as one shard is.
 
-## Python host (`src/python`, API 608)
+## Python host (`src/python`, API 609; dev7 API 703)
 Parity: `oracle/python/run.sh compare` (upstream capture with `disablePython=false` on Arkime's own
 `tests/plugins/python*.py` + our parsers in `oracle/python/plugins`) — 35/35 files identical in every mode (`single`; `per-shard` and `free-threaded` with packetThreads 1, 2, 4).
 

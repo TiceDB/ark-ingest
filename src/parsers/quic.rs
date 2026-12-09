@@ -199,7 +199,7 @@ impl Parser for FbZero {
         if self.pb.len(0) < 7 {
             return ParserRc::Continue;
         }
-        let b = &self.pb.buf[0];
+        let b = self.pb.data(0);
         let len = ((b[6] as usize) << 8) | b[5] as usize;
         if len + 9 > self.pb.buf_max {
             return ParserRc::Unregister;

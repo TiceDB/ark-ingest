@@ -17,7 +17,7 @@ Parity with upstream `capture --tests` (`scripts/all-oracles.sh`, all identical)
 |---|---|---|---|
 | corpus (all Arkime test pcaps) | 198/198 | 905/905 | 54176/54176 |
 | rules, field ops, custom fields | 198/198 | 880/880 | 58561/58561 |
-| Python parsers (API 608) | 28/28 | | 4140/4140 |
+| Python parsers (API 609) | 28/28 | | 4140/4140 |
 | filenameOps | 6/6 | | 959/959 |
 | Arkime 7 profile (`arkimeVersion=7`) vs dev7 capture | 203/203 | 1020/1020 | 60720/60720 |
 

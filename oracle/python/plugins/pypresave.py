@@ -10,7 +10,7 @@ summaryField = arkime.field_define("pyhook.summary", "kind:termfield;db:pyhook.s
 ratioField = arkime.field_define("pyhook.ratio", "kind:integer;db:pyhook.ratio")
 cidField = arkime.field_define("pyhook.cid", "kind:termfield;db:pyhook.cid")
 protoPos = arkime.field_get("protocols")
-assert arkime.API_VERSION == 608
+assert arkime.API_VERSION == 609
 assert arkime.PORT_TCP_DST == 0x08 and arkime.PORT_UDP_SRC == 0x01
 
 FLAGS = ["syn", "syn-ack", "ack", "psh", "rst", "fin", "urg", "ece", "cwr", "ae"]

@@ -173,7 +173,7 @@ fn fragment(pb: &mut ParserBuf, which: usize, typ: u8, seq: u16, hlen: u32, off:
     }
     let key = (((seq as i32) << 8) | typ as i32) + 1;
     if pb.state[which] != key {
-        pb.buf[which].clear();
+        pb.clear(which);
         pb.state[which] = key;
     }
     let len = pb.len(which);
@@ -217,7 +217,7 @@ impl Parser for Dtls {
                 if off == 0 && flen >= hlen {
                     handshake(s, typ, &w[..flen as usize]);
                 } else if fragment(&mut self.pb, which, typ, seq, hlen, off, w, flen) {
-                    let m = std::mem::take(&mut self.pb.buf[which]);
+                    let m = self.pb.take(which);
                     handshake(s, typ, &m[..(hlen as usize).min(m.len())]);
                     self.pb.state[which] = 0;
                 }
@@ -263,7 +263,7 @@ mod tests {
         assert!(!fragment(&mut b, 0, 1, 0, 10, 0, b"abcde", 5));
         assert!(!fragment(&mut b, 0, 1, 0, 10, 7, b"hij", 3)); // gap
         assert!(fragment(&mut b, 0, 1, 0, 10, 3, b"defghij", 7));
-        assert_eq!(b.buf[0], b"abcdefghij");
+        assert_eq!(b.data(0), b"abcdefghij");
         assert!(!fragment(&mut b, 0, 1, 0, 10, 8, b"xxxx", 4)); // past end
     }
 

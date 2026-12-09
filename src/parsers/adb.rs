@@ -271,7 +271,7 @@ impl Adb {
                 let v = u32::from_str_radix(std::str::from_utf8(h).unwrap_or("0"), 16).unwrap_or(0);
                 self.expected_len[which] = v;
                 if v > 4096 {
-                    self.pb.buf[which].clear();
+                    self.pb.clear(which);
                     self.expected_len[which] = 0;
                     return;
                 }
@@ -322,11 +322,11 @@ impl Parser for Adb {
         while self.pb.len(which) >= 24 {
             let (command, arg0, arg1, data_length, magic) = header(self.pb.data(which));
             if magic != command ^ 0xffff_ffff {
-                self.pb.buf[which].clear();
+                self.pb.clear(which);
                 return ParserRc::Continue;
             }
             if data_length as u64 > self.pb.buf_max as u64 - 24 {
-                self.pb.buf[which].clear();
+                self.pb.clear(which);
                 return ParserRc::Continue;
             }
             let total = 24 + data_length as usize;

@@ -631,35 +631,68 @@ struct Tls {
 }
 
 impl Tls {
-    /// tls_merge_next_record: 1 merged, 0 nothing to merge, -1 need more data.
-    fn merge_next_record(&mut self, which: usize, need: usize) -> i32 {
-        let max = self.pb.buf_max;
-        let buf = &mut self.pb.buf[which];
+    /// tls_merge_records (Arkime #4547): a Client Hello longer than its record continues in the
+    /// following records; once they have all arrived, join their payloads onto the first record.
+    /// Returns the length of the joined record to process, or 0 if more data is needed.
+    fn merge_records(&mut self, s: &mut Session, which: usize, need: usize) -> usize {
+        const TLS_MAX_MERGE: usize = 2048;
+        let buf_max = self.pb.buf_max;
+        let len = self.pb.len(which);
         if need < 9 {
-            return 0;
+            return need;
         }
+        let buf = self.pb.data_mut(which);
         let hs_len = (((buf[6] as usize) << 16) | ((buf[7] as usize) << 8) | buf[8] as usize) + 4;
-        if hs_len <= need - 5 || hs_len + 5 > max {
-            return 0;
+        if hs_len <= need - 5 || hs_len + 5 > buf_max {
+            return need;
         }
-        if buf.len() < need + 5 {
-            return -1;
+        let mut total = need; // length of the joined record
+        let mut end = need; // end of the records being joined
+        let mut cnt = 0usize;
+        while cnt < TLS_MAX_MERGE && hs_len > total - 5 {
+            if len < end + 5 {
+                return 0;
+            }
+            if buf[end] != 0x16 || buf[end + 1] != 0x03 || buf[end + 2] > 0x03 {
+                break;
+            }
+            let rec_len = ((buf[end + 3] as usize) << 8) | buf[end + 4] as usize;
+            if total + rec_len > buf_max {
+                break;
+            }
+            if len < end + 5 + rec_len {
+                return 0;
+            }
+            total += rec_len;
+            end += 5 + rec_len;
+            cnt += 1;
         }
-        if buf[need] != 0x16 || buf[need + 1] != 0x03 || buf[need + 2] > 0x03 {
-            return 0;
+        if cnt == 0 {
+            return need;
         }
-        let rec_len = need - 5 + (((buf[need + 3] as usize) << 8) | buf[need + 4] as usize);
-        if rec_len + 5 > max {
-            return 0;
+        if cnt == TLS_MAX_MERGE && hs_len > total - 5 {
+            s.add_tag("tls:too-many-records");
         }
-        buf.drain(need..need + 5);
-        buf[3] = (rec_len >> 8) as u8;
-        buf[4] = (rec_len & 0xff) as u8;
-        1
+        // Slide each payload down over the record headers in front of it
+        let mut dst = need;
+        let mut src = need;
+        for _ in 0..cnt {
+            let rec_len = ((buf[src + 3] as usize) << 8) | buf[src + 4] as usize;
+            buf.copy_within(src + 5..src + 5 + rec_len, dst);
+            dst += rec_len;
+            src += 5 + rec_len;
+        }
+        buf[3] = ((total - 5) >> 8) as u8;
+        buf[4] = ((total - 5) & 0xff) as u8;
+        // Then move the joined record up against what follows, so the rest of the buffer stays put
+        let gap = end - total;
+        buf.copy_within(0..total, gap);
+        self.pb.del(which, gap);
+        total
     }
 
     fn side_done(&mut self, which: usize) -> ParserRc {
-        self.pb.buf[which].clear();
+        self.pb.clear(which);
         self.pb.flags |= 1 << which;
         if self.pb.flags & 3 == 3 {
             return ParserRc::Unregister;
@@ -678,45 +711,55 @@ impl Parser for Tls {
             return ParserRc::Unregister;
         }
         while self.pb.len(which) >= 5 {
-            let b = &self.pb.buf[which];
-            if b[0] != 0x16 {
+            // The window can move (del/compact), so lift the fixed bytes out before acting on the buffer.
+            let (b0, b3, b4, b5, b6, blen) = {
+                let b = self.pb.data(which);
+                (
+                    b[0],
+                    b[3],
+                    b[4],
+                    if b.len() >= 6 { b[5] } else { 0 },
+                    if b.len() >= 7 { b[6] } else { 0 },
+                    b.len(),
+                )
+            };
+            if b0 != 0x16 {
                 // dev7: alerts before ChangeCipherSpec are in the clear
-                if b[0] == 0x15
-                    && b.len() >= 7
-                    && b[3] == 0
-                    && b[4] == 2
+                if b0 == 0x15
+                    && blen >= 7
+                    && b3 == 0
+                    && b4 == 2
                     && f().alert != FieldId::NONE
-                    && let Some(n) = alert_name(b[6])
+                    && let Some(n) = alert_name(b6)
                 {
                     s.add_str(f().alert, n);
                 }
                 return self.side_done(which);
             }
-            let need = (((b[3] as usize) << 8) | b[4] as usize) + 5;
+            let mut need = (((b3 as usize) << 8) | b4 as usize) + 5;
             if need > self.pb.buf_max {
                 s.add_tag("tls:record-too-long");
                 return ParserRc::Unregister;
             }
-            if need > b.len() {
+            if need > blen {
                 return ParserRc::Continue;
             }
-            if need >= 6 && (b[5] == 1 || b[5] == 2) {
+            if need >= 6 && (b5 == 1 || b5 == 2) {
                 s.add_protocol("tls");
             }
             if self.pb.server_which == -1 && need >= 6 {
-                self.pb.server_which = if b[5] == 1 { ((which + 1) % 2) as i32 } else { which as i32 };
+                self.pb.server_which = if b5 == 1 { ((which + 1) % 2) as i32 } else { which as i32 };
             }
             if which as i32 == self.pb.server_which {
-                if server_handshake_record(s, &self.pb.buf[which][5..need]) {
+                if server_handshake_record(s, &self.pb.data(which)[5..need]) {
                     return self.side_done(which);
                 }
-            } else if need >= 6 && self.pb.buf[which][5] == 1 {
-                match self.merge_next_record(which, need) {
-                    -1 => return ParserRc::Continue,
-                    1 => continue,
-                    _ => {}
+            } else if need >= 6 && b5 == 1 {
+                need = self.merge_records(s, which, need);
+                if need == 0 {
+                    return ParserRc::Continue;
                 }
-                process_client(s, &self.pb.buf[which][..need]);
+                process_client(s, &self.pb.data(which)[..need]);
             }
             self.pb.del(which, need);
         }
@@ -729,17 +772,23 @@ impl Parser for Tls {
         }
         let mut which = self.pb.server_which as usize;
         let l = self.pb.len(which);
-        if l > 5 && self.pb.buf[which][0] == 0x16 {
-            server_handshake_record(s, &self.pb.buf[which][5..l]);
-            self.pb.buf[which].clear();
+        if l > 5 && self.pb.data(which)[0] == 0x16 {
+            server_handshake_record(s, &self.pb.data(which)[5..l]);
+            self.pb.clear(which);
         }
         which = (which + 1) % 2;
-        let b = &self.pb.buf[which];
-        if final_ && b.len() >= 6 && b[0] == 0x16 && b[5] == 1 {
-            let need = (((b[3] as usize) << 8) | b[4] as usize) + 5;
-            if need <= b.len() {
-                process_client(s, &self.pb.buf[which][..need]);
-                self.pb.buf[which].clear();
+        let (b0, b5, blen) = {
+            let b = self.pb.data(which);
+            (b.first().copied().unwrap_or(0), b.get(5).copied().unwrap_or(0), b.len())
+        };
+        if final_ && blen >= 6 && b0 == 0x16 && b5 == 1 {
+            let need = {
+                let b = self.pb.data(which);
+                (((b[3] as usize) << 8) | b[4] as usize) + 5
+            };
+            if need <= blen {
+                process_client(s, &self.pb.data(which)[..need]);
+                self.pb.clear(which);
             }
         }
     }

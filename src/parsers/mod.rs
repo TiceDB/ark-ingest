@@ -512,11 +512,22 @@ pub fn classify_sctp(s: &mut Session, proto: u32, data: &[u8], which: usize) {
 }
 
 /// `ArkimeParserBuf_t`: per-direction reassembly buffer for framed protocols.
+///
+/// Arkime 6.9.3 / PR #4547 split the C struct's single `buf` into an allocation (`mem`) plus a parse
+/// cursor (`buf`) inside it and renamed `bufSize` to `memSize`. We mirror that: `mem` is the
+/// allocation, `head` is the cursor offset, and `data(which)` is the unconsumed window (`mem[head..]`).
+/// `del` only advances the cursor (O(1)) instead of `memmove`-ing the remainder down; `compact` slides
+/// the window back to the start and is called by `add`. This keeps crafted, repeatedly-drained,
+/// buffer-filling traffic from costing O(n^2) (the "excessive CPU" the upstream PR fixed).
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct ParserBuf {
-    pub buf: [Vec<u8>; 2],
+    /// The allocation per direction; the parse window is `mem[head..]`.
+    pub mem: [Vec<u8>; 2],
+    /// Cursor offset of the parse window inside `mem` (`ArkimeParserBuf_t.buf - .mem`).
+    head: [usize; 2],
     pub skipping: [usize; 2],
-    pub buf_size: [usize; 2],
+    /// Logical size of `mem` (Arkime's `memSize`).
+    pub mem_size: [usize; 2],
     pub buf_max: usize,
     pub state: [i32; 2],
     pub server_which: i32,
@@ -536,9 +547,10 @@ impl ParserBuf {
         let initial = initial.max(1);
         let max = max.max(initial);
         ParserBuf {
-            buf: [Vec::with_capacity(initial), Vec::with_capacity(initial)],
+            mem: [Vec::with_capacity(initial), Vec::with_capacity(initial)],
+            head: [0; 2],
             skipping: [0; 2],
-            buf_size: [initial; 2],
+            mem_size: [initial; 2],
             buf_max: max,
             state: [0; 2],
             server_which: 0,
@@ -548,31 +560,51 @@ impl ParserBuf {
     }
 
     pub fn len(&self, which: usize) -> usize {
-        self.buf[which].len()
+        self.mem[which].len() - self.head[which]
     }
 
     pub fn is_empty(&self, which: usize) -> bool {
-        self.buf[which].is_empty()
+        self.head[which] == self.mem[which].len()
     }
 
+    /// The unconsumed window (`ArkimeParserBuf_t.buf`).
     pub fn data(&self, which: usize) -> &[u8] {
-        &self.buf[which]
+        &self.mem[which][self.head[which]..]
+    }
+
+    /// The window as a mutable slice (for in-place record splicing, e.g. TLS record merging).
+    pub fn data_mut(&mut self, which: usize) -> &mut [u8] {
+        &mut self.mem[which][self.head[which]..]
     }
 
     fn grow(&mut self, which: usize, needed: usize) {
-        if needed <= self.buf_size[which] {
+        if needed <= self.mem_size[which] {
             return;
         }
-        let mut n = self.buf_size[which];
+        let mut n = self.mem_size[which];
         while n < needed {
             n *= 2;
         }
         if n > self.buf_max {
             n = self.buf_max.max(needed);
         }
-        if n > self.buf_size[which] {
-            self.buf_size[which] = n;
+        if n > self.mem_size[which] {
+            self.mem_size[which] = n;
         }
+    }
+
+    /// `arkime_parser_buf_compact`: slide the unconsumed window back to the start of `mem`.
+    pub fn compact(&mut self, which: usize) {
+        let h = self.head[which];
+        if h == 0 {
+            return;
+        }
+        if h < self.mem[which].len() {
+            self.mem[which].drain(..h);
+        } else {
+            self.mem[which].clear();
+        }
+        self.head[which] = 0;
     }
 
     /// `arkime_parser_buf_add`: returns false (-1 in C) when the data didn't fit.
@@ -588,24 +620,27 @@ impl ParserBuf {
             data = &data[self.skipping[which]..];
             self.skipping[which] = 0;
         }
-        if self.buf[which].len() >= self.buf_max + 16 {
+        self.compact(which);
+        let cur = self.mem[which].len();
+        if cur >= self.buf_max + 16 {
             return false;
         }
-        if self.buf[which].len() + data.len() > self.buf_size[which] {
-            self.grow(which, self.buf[which].len() + data.len());
+        if cur + data.len() > self.mem_size[which] {
+            self.grow(which, cur + data.len());
         }
-        let available = self.buf_size[which] - self.buf[which].len();
+        let available = self.mem_size[which] - cur;
         let n = data.len().min(available);
-        self.buf[which].extend_from_slice(&data[..n]);
+        self.mem[which].extend_from_slice(&data[..n]);
         available >= data.len()
     }
 
-    /// `arkime_parser_buf_del`
+    /// `arkime_parser_buf_del`: advances the window (O(1)); the bytes stay in `mem` until `compact`.
     pub fn del(&mut self, which: usize, len: usize) {
-        if len >= self.buf[which].len() {
-            self.buf[which].clear();
+        if len >= self.len(which) {
+            self.mem[which].clear();
+            self.head[which] = 0;
         } else {
-            self.buf[which].drain(..len);
+            self.head[which] += len;
         }
     }
 
@@ -614,12 +649,44 @@ impl ParserBuf {
         if skip == 0 {
             return;
         }
-        if skip <= self.buf[which].len() {
+        let cur = self.len(which);
+        if skip <= cur {
             self.del(which, skip);
         } else {
-            self.skipping[which] += skip - self.buf[which].len();
-            self.buf[which].clear();
+            self.skipping[which] += skip - cur;
+            self.mem[which].clear();
+            self.head[which] = 0;
         }
+    }
+
+    /// Consume the whole window (C: `pb->buf[which]` reset to empty).
+    pub fn clear(&mut self, which: usize) {
+        self.del(which, self.len(which));
+    }
+
+    /// Take the window as an owned `Vec` and reset the buffer (C parsers did `x = pb->buf[which]; pb->buf[which] = empty`).
+    pub fn take(&mut self, which: usize) -> Vec<u8> {
+        let v = self.mem[which].split_off(self.head[which]);
+        self.mem[which].clear();
+        self.head[which] = 0;
+        v
+    }
+
+    /// Replace the window contents wholesale.
+    pub fn set(&mut self, which: usize, v: Vec<u8>) {
+        self.mem[which] = v;
+        self.head[which] = 0;
+    }
+
+    /// In-place: overwrite one byte of the window (used by TLS record merging).
+    pub fn set_byte(&mut self, which: usize, idx: usize, b: u8) {
+        self.mem[which][self.head[which] + idx] = b;
+    }
+
+    /// In-place: remove `start..end` from the window, sliding the tail down (used by TLS record merging).
+    pub fn remove(&mut self, which: usize, start: usize, end: usize) {
+        let h = self.head[which];
+        self.mem[which].drain(h + start..h + end);
     }
 }
 

@@ -51,7 +51,7 @@ const UNREG: i32 = -1;
 impl OpenVpn {
     fn consume_tls(&mut self, s: &mut Session, which: usize) -> i32 {
         while self.tls.len(which) >= 5 {
-            let buf = &self.tls.buf[which];
+            let buf = self.tls.data(which);
             let ctype = buf[0];
             let reclen = ((buf[3] as usize) << 8) | buf[4] as usize;
             if ctype != 0x16 {
@@ -127,7 +127,7 @@ impl Parser for OpenVpn {
                 return ParserRc::Unregister;
             }
             while tcp.len(which) >= 2 {
-                let buf = &tcp.buf[which];
+                let buf = tcp.data(which);
                 let rlen = ((buf[0] as usize) << 8) | buf[1] as usize;
                 if rlen == 0 {
                     return ParserRc::Unregister;

@@ -1357,7 +1357,7 @@ impl Shard {
                 }
             }
             // without a writer (--tests): writerFileNum is always 0, so no fileId/negative markers
-            s.pos.push(pos, plen(16u16.wrapping_add(p.m.pktlen)));
+            s.pos.push(pos, plen(16u16.saturating_add(p.m.pktlen)));
             if packets >= s.max_packets as u32 || s.mid_save {
                 self.mid_save(i, p.ts_sec);
             }
